@@ -22,6 +22,7 @@ const context: ApiContext = {
     userAgent: null,
     userId: "user-1",
   },
+  apiKey: { id: "api-key-1", name: "Owner", scope: "prepare" },
   rateLimit: { limit: 600, remaining: 599, resetSeconds: 60 },
   request: new Request(`${APP_URL}/api/mcp`),
 };
