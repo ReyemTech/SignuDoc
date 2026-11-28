@@ -972,6 +972,7 @@ async function extractTextItems(pdfBytes: Uint8Array) {
   const content = await page.getTextContent();
   const items = (
     content.items as Array<{
+      height?: number;
       str?: string;
       transform?: number[];
       width?: number;
@@ -979,6 +980,7 @@ async function extractTextItems(pdfBytes: Uint8Array) {
   )
     .filter((item) => item.str && item.transform)
     .map((item) => ({
+      height: item.height ?? 0,
       left: item.transform![4]!,
       right: item.transform![4]! + (item.width ?? 0),
       text: item.str!,
@@ -1364,4 +1366,919 @@ test("the new wording leaves the audit fingerprint of a captured email unchanged
     ]),
     "876cbd8661559c69681db5458f3baf2f8e1c8ccc4c43c9352691608e68b61c32",
   );
+});
+
+type ExtractedTextItem = Awaited<ReturnType<typeof extractTextItems>>[number];
+
+function itemBoxesOverlap2D(
+  left: ExtractedTextItem,
+  right: ExtractedTextItem,
+): boolean {
+  const leftBottom = left.y;
+  const leftTop = left.y + left.height;
+  const rightBottom = right.y;
+  const rightTop = right.y + right.height;
+
+  return (
+    left.left < right.right &&
+    left.right > right.left &&
+    leftBottom < rightTop &&
+    leftTop > rightBottom
+  );
+}
+
+function assertItemInsideLetterPage(item: ExtractedTextItem) {
+  assert.ok(
+    item.left >= 0,
+    `"${item.text}" starts left of page (${item.left})`,
+  );
+  assert.ok(
+    item.right <= LETTER_PAGE.widthPt,
+    `"${item.text}" runs past right edge (${item.right})`,
+  );
+  assert.ok(item.y >= 0, `"${item.text}" sits below bottom edge (${item.y})`);
+  assert.ok(
+    item.y + item.height <= LETTER_PAGE.heightPt,
+    `"${item.text}" runs past top edge (${item.y + item.height})`,
+  );
+}
+
+function assertNoPairwiseOverlap(
+  groups: ReadonlyArray<{ items: readonly ExtractedTextItem[]; label: string }>,
+) {
+  for (let i = 0; i < groups.length; i += 1) {
+    for (let j = i + 1; j < groups.length; j += 1) {
+      for (const left of groups[i]!.items) {
+        for (const right of groups[j]!.items) {
+          assert.equal(
+            itemBoxesOverlap2D(left, right),
+            false,
+            `${groups[i]!.label} ("${left.text}" [${left.left.toFixed(2)}..${left.right.toFixed(2)}, ${left.y.toFixed(2)}..${(left.y + left.height).toFixed(2)}]) overlaps ${groups[j]!.label} ("${right.text}" [${right.left.toFixed(2)}..${right.right.toFixed(2)}, ${right.y.toFixed(2)}..${(right.y + right.height).toFixed(2)}])`,
+          );
+        }
+      }
+    }
+  }
+}
+
+async function renderPart11Scenario(input: {
+  extraFields?: FieldRecord[];
+  signatures: Array<{
+    height?: number;
+    id: string;
+    meaning: "approval" | "authorship" | "responsibility" | "review";
+    name: string;
+    signedAt?: number;
+    width?: number;
+    x: number;
+    y: number;
+  }>;
+}) {
+  const fixture = await makeFixture();
+  const signedAt = Date.UTC(2026, 10, 22, 14, 30, 0) / 1000;
+  const envelope: EnvelopeRecord = {
+    ...fixture.envelope,
+    completedAt: signedAt,
+    part11: true,
+  };
+  const signers: SignerRecord[] = input.signatures.map((entry, index) => ({
+    createdAt: signedAt - 500,
+    email: `signer-${String(index + 1)}@example.com`,
+    id: `part11-signer-${String(index + 1)}`,
+    name: entry.name,
+    signatureMeaning: entry.meaning,
+    signedAt: entry.signedAt ?? signedAt,
+    signOrder: index + 1,
+    status: "signed",
+    updatedAt: entry.signedAt ?? signedAt,
+  }));
+  const signatureFields: FieldRecord[] = input.signatures.map(
+    (entry, index) => ({
+      createdAt: signedAt - 500,
+      envelopeId: envelope.id,
+      height: entry.height ?? 0.07,
+      id: entry.id,
+      inputMethod: "typed",
+      page: 1,
+      required: true,
+      signerId: `part11-signer-${String(index + 1)}`,
+      submittedAt: entry.signedAt ?? signedAt,
+      type: "signature",
+      updatedAt: entry.signedAt ?? signedAt,
+      value: entry.name,
+      width: entry.width ?? 0.24,
+      x: entry.x,
+      y: entry.y,
+    }),
+  );
+  const pdfBytes = await renderFinalizedEnvelopePdf(
+    {
+      auditEvents: fixture.auditEvents,
+      completedAt: signedAt,
+      envelope,
+      fields: [...signatureFields, ...(input.extraFields ?? [])],
+      pages: [LETTER_PAGE],
+      signers,
+      sourcePdfKey: envelope.sourcePdfKey,
+    },
+    { seal: saveUnsealed, storageService: fixture.storageService },
+  );
+
+  return (await extractTextItems(pdfBytes)).filter(
+    (item) => item.text.trim().length > 0,
+  );
+}
+
+test("side-by-side Part 11 signature manifestations do not overlap (issue #220)", async () => {
+  const alice = "Alice Alexander Example-Smythe";
+  const bob = "Bob Bartholomew Example-Jones";
+
+  for (const reverseOrder of [false, true]) {
+    const signatures = [
+      {
+        id: "sig-alice",
+        meaning: "approval" as const,
+        name: alice,
+        width: 0.24,
+        x: 0.1,
+        y: 0.5,
+      },
+      {
+        id: "sig-bob",
+        meaning: "review" as const,
+        name: bob,
+        width: 0.24,
+        x: 0.4,
+        y: 0.5,
+      },
+    ];
+    const items = await renderPart11Scenario({
+      signatures: reverseOrder ? [...signatures].reverse() : signatures,
+    });
+    // Typed signature values sit at ~11-12 pt; manifestations are drawn at <= 6.5 pt.
+    const manifestationItems = items.filter((item) => item.height <= 7);
+    const signatureItems = items.filter((item) => item.height > 7);
+    const aliceManifestation = manifestationItems.filter(
+      (item) => item.left < 0.4 * LETTER_PAGE.widthPt - 1,
+    );
+    const bobManifestation = manifestationItems.filter(
+      (item) => item.left >= 0.4 * LETTER_PAGE.widthPt - 1,
+    );
+
+    assert.ok(aliceManifestation.length >= 2);
+    assert.ok(bobManifestation.length >= 1);
+
+    for (const item of manifestationItems) {
+      assertItemInsideLetterPage(item);
+      assert.ok(
+        item.height >= 5,
+        `"${item.text}" shrunk below readable size (${item.height})`,
+      );
+    }
+
+    assertNoPairwiseOverlap([
+      { items: aliceManifestation, label: "Alice manifestation" },
+      { items: bobManifestation, label: "Bob manifestation" },
+      { items: signatureItems, label: "Signature values" },
+    ]);
+
+    const aliceText = aliceManifestation
+      .map((item) => item.text)
+      .join(" ")
+      .replace(/\s+/g, " ");
+    const bobText = bobManifestation
+      .map((item) => item.text)
+      .join(" ")
+      .replace(/\s+/g, " ");
+
+    assert.ok(aliceText.includes(`Signed by ${alice}`), aliceText);
+    assert.ok(aliceText.includes("2026-11-22 14:30:00 UTC"), aliceText);
+    assert.ok(aliceText.includes("Meaning: Approval"), aliceText);
+
+    assert.ok(bobText.includes(`Signed by ${bob}`), bobText);
+    assert.ok(bobText.includes("2026-11-22 14:30:00 UTC"), bobText);
+    assert.ok(bobText.includes("Meaning: Review"), bobText);
+  }
+});
+
+test("three narrow side-by-side Part 11 signatures wrap cleanly without overlapping (issue #220)", async () => {
+  const columns = [
+    {
+      id: "sig-1",
+      meaning: "authorship" as const,
+      name: "Alice Alexander Example-Smythe",
+      width: 0.18,
+      x: 0.05,
+      y: 0.5,
+    },
+    {
+      id: "sig-2",
+      meaning: "review" as const,
+      name: "Bob Bartholomew Example-Jones",
+      width: 0.18,
+      x: 0.28,
+      y: 0.5,
+    },
+    {
+      id: "sig-3",
+      meaning: "approval" as const,
+      name: "Charlotte Christina Example-Montgomery",
+      width: 0.18,
+      x: 0.51,
+      y: 0.5,
+    },
+  ];
+  const items = await renderPart11Scenario({ signatures: columns });
+  const manifestationItems = items.filter((item) => item.height <= 7);
+  const signatureItems = items.filter((item) => item.height > 7);
+  const col1 = manifestationItems.filter(
+    (item) => item.left < 0.28 * LETTER_PAGE.widthPt - 1,
+  );
+  const col2 = manifestationItems.filter(
+    (item) =>
+      item.left >= 0.28 * LETTER_PAGE.widthPt - 1 &&
+      item.left < 0.51 * LETTER_PAGE.widthPt - 1,
+  );
+  const col3 = manifestationItems.filter(
+    (item) => item.left >= 0.51 * LETTER_PAGE.widthPt - 1,
+  );
+
+  assert.ok(col1.length >= 3);
+  assert.ok(col2.length >= 3);
+  assert.ok(col3.length >= 1);
+
+  for (const item of manifestationItems) {
+    assertItemInsideLetterPage(item);
+    assert.ok(
+      item.height >= 5,
+      `"${item.text}" shrunk below readable size (${item.height})`,
+    );
+  }
+
+  assertNoPairwiseOverlap([
+    { items: col1, label: "Column 1 manifestation" },
+    { items: col2, label: "Column 2 manifestation" },
+    { items: col3, label: "Column 3 manifestation" },
+    { items: signatureItems, label: "Signature values" },
+  ]);
+
+  const joinText = (group: readonly ExtractedTextItem[]) =>
+    group
+      .map((item) => item.text)
+      .join(" ")
+      .replace(/\s+/g, " ");
+
+  assert.ok(
+    joinText(col1).includes("Signed by Alice Alexander Example-Smythe"),
+  );
+  assert.ok(joinText(col1).includes("2026-11-22 14:30:00 UTC"));
+  assert.ok(joinText(col1).includes("Meaning: Authorship"));
+
+  assert.ok(joinText(col2).includes("Signed by Bob Bartholomew Example-Jones"));
+  assert.ok(joinText(col2).includes("2026-11-22 14:30:00 UTC"));
+  assert.ok(joinText(col2).includes("Meaning: Review"));
+
+  assert.ok(
+    joinText(col3).includes("Signed by Charlotte Christina Example-Montgomery"),
+  );
+  assert.ok(joinText(col3).includes("2026-11-22 14:30:00 UTC"));
+  assert.ok(joinText(col3).includes("Meaning: Approval"));
+});
+
+test("a Part 11 signature near the right margin wraps inside the page under its box", async () => {
+  const name = "Alice Alexander Example-Smythe";
+  const items = await renderPart11Scenario({
+    signatures: [
+      {
+        id: "sig-right",
+        meaning: "approval",
+        name,
+        width: 0.24,
+        x: 0.72,
+        y: 0.5,
+      },
+    ],
+  });
+  const manifestationItems = items.filter((item) => item.height <= 7);
+  const fieldLeft = 0.72 * LETTER_PAGE.widthPt;
+
+  assert.ok(manifestationItems.length >= 2);
+
+  for (const item of manifestationItems) {
+    assertItemInsideLetterPage(item);
+    assert.ok(
+      item.left >= fieldLeft - 0.5,
+      `"${item.text}" drifted left of its field (${item.left} < ${fieldLeft})`,
+    );
+    assert.ok(item.height >= 5);
+  }
+
+  const joined = manifestationItems
+    .map((item) => item.text)
+    .join(" ")
+    .replace(/\s+/g, " ");
+
+  assert.ok(joined.includes(`Signed by ${name}`), joined);
+  assert.ok(joined.includes("2026-11-22 14:30:00 UTC"), joined);
+  assert.ok(joined.includes("Meaning: Approval"), joined);
+});
+
+test("Part 11 signatures near the bottom of the page stay inside bounds without overlapping", async () => {
+  const alice = "Alice Alexander Example-Smythe";
+  const bob = "Bob Bartholomew Example-Jones";
+
+  for (const [y, height] of [
+    [0.93, 0.06],
+    [0.9, 0.07],
+  ] as const) {
+    const items = await renderPart11Scenario({
+      signatures: [
+        {
+          height,
+          id: "sig-bottom-1",
+          meaning: "approval",
+          name: alice,
+          width: 0.24,
+          x: 0.1,
+          y,
+        },
+        {
+          height,
+          id: "sig-bottom-2",
+          meaning: "review",
+          name: bob,
+          width: 0.24,
+          x: 0.4,
+          y,
+        },
+      ],
+    });
+    const manifestationItems = items.filter((item) => item.height <= 7);
+    const signatureItems = items.filter((item) => item.height > 7);
+    const aliceManifestation = manifestationItems.filter(
+      (item) => item.left < 0.4 * LETTER_PAGE.widthPt - 1,
+    );
+    const bobManifestation = manifestationItems.filter(
+      (item) => item.left >= 0.4 * LETTER_PAGE.widthPt - 1,
+    );
+
+    assert.ok(aliceManifestation.length >= 2);
+    assert.ok(bobManifestation.length >= 1);
+
+    for (const item of manifestationItems) {
+      assertItemInsideLetterPage(item);
+      assert.ok(item.height >= 5);
+    }
+
+    assertNoPairwiseOverlap([
+      { items: aliceManifestation, label: "Alice bottom manifestation" },
+      { items: bobManifestation, label: "Bob bottom manifestation" },
+      { items: signatureItems, label: "Bottom signature values" },
+    ]);
+
+    const aliceText = aliceManifestation
+      .map((item) => item.text)
+      .join(" ")
+      .replace(/\s+/g, " ");
+    const bobText = bobManifestation
+      .map((item) => item.text)
+      .join(" ")
+      .replace(/\s+/g, " ");
+
+    assert.ok(aliceText.includes(`Signed by ${alice}`), aliceText);
+    assert.ok(aliceText.includes("2026-11-22 14:30:00 UTC"), aliceText);
+    assert.ok(aliceText.includes("Meaning: Approval"), aliceText);
+    assert.ok(bobText.includes(`Signed by ${bob}`), bobText);
+    assert.ok(bobText.includes("2026-11-22 14:30:00 UTC"), bobText);
+    assert.ok(bobText.includes("Meaning: Review"), bobText);
+  }
+});
+
+test("separate-row Part 11 signatures keep clean single-line manifestations", async () => {
+  const alice = "Alice Alexander Example-Smythe";
+  const bob = "Bob Bartholomew Example-Jones";
+  const items = await renderPart11Scenario({
+    signatures: [
+      {
+        id: "sig-row-1",
+        meaning: "approval",
+        name: alice,
+        width: 0.24,
+        x: 0.1,
+        y: 0.5,
+      },
+      {
+        id: "sig-row-2",
+        meaning: "review",
+        name: bob,
+        width: 0.24,
+        x: 0.1,
+        y: 0.7,
+      },
+    ],
+  });
+  const manifestationItems = items.filter((item) => item.height <= 7);
+
+  assert.equal(manifestationItems.length, 2);
+  for (const item of manifestationItems) {
+    assertItemInsideLetterPage(item);
+    assert.equal(item.height, 6.5);
+  }
+
+  assertNoPairwiseOverlap([
+    { items: [manifestationItems[0]!], label: "Row 1 manifestation" },
+    { items: [manifestationItems[1]!], label: "Row 2 manifestation" },
+  ]);
+
+  const texts = manifestationItems.map((item) => item.text);
+
+  assert.ok(
+    texts.includes(
+      `Signed by ${alice} | 2026-11-22 14:30:00 UTC | Meaning: Approval`,
+    ),
+  );
+  assert.ok(
+    texts.includes(
+      `Signed by ${bob} | 2026-11-22 14:30:00 UTC | Meaning: Review`,
+    ),
+  );
+});
+
+test("staggered Part 11 signatures and adjacent date fields do not collide with manifestations", async () => {
+  const signedAt = Date.UTC(2026, 10, 22, 14, 30, 0) / 1000;
+  const items = await renderPart11Scenario({
+    extraFields: [
+      {
+        createdAt: signedAt - 500,
+        envelopeId: "envelope-1",
+        height: 0.05,
+        id: "date-adjacent",
+        page: 1,
+        required: true,
+        signerId: "part11-signer-2",
+        submittedAt: signedAt,
+        type: "date",
+        updatedAt: signedAt,
+        value: "2026-11-22",
+        width: 0.2,
+        x: 0.68,
+        y: 0.54,
+      },
+    ],
+    signatures: [
+      {
+        id: "sig-stagger-1",
+        meaning: "approval",
+        name: "Alice Alexander Example-Smythe",
+        width: 0.24,
+        x: 0.1,
+        y: 0.5,
+      },
+      {
+        id: "sig-stagger-2",
+        meaning: "review",
+        name: "Bob Bartholomew Example-Jones",
+        width: 0.24,
+        x: 0.4,
+        y: 0.515,
+      },
+    ],
+  });
+  const dateItems = items.filter((item) => item.text === "2026-11-22");
+  const manifestationItems = items.filter(
+    (item) => item.height <= 7 && item.text !== "2026-11-22",
+  );
+  const signatureItems = items.filter(
+    (item) => item.height > 7 && item.text !== "2026-11-22",
+  );
+  const aliceManifestation = manifestationItems.filter(
+    (item) => item.left < 0.4 * LETTER_PAGE.widthPt - 1,
+  );
+  const bobManifestation = manifestationItems.filter(
+    (item) => item.left >= 0.4 * LETTER_PAGE.widthPt - 1,
+  );
+
+  assert.equal(dateItems.length, 1);
+  assert.ok(aliceManifestation.length >= 2);
+  assert.ok(bobManifestation.length >= 2);
+
+  for (const item of manifestationItems) {
+    assertItemInsideLetterPage(item);
+    assert.ok(item.height >= 5);
+  }
+
+  assertNoPairwiseOverlap([
+    { items: aliceManifestation, label: "Alice staggered manifestation" },
+    { items: bobManifestation, label: "Bob staggered manifestation" },
+    { items: signatureItems, label: "Staggered signature values" },
+    { items: dateItems, label: "Adjacent date field" },
+  ]);
+});
+
+test("touching side-by-side Part 11 signatures with long unbroken names keep a clean gutter and full text", async () => {
+  const longUnbroken = "Alexandrina-Constantinopoulos-Montgomery-Fitzgerald";
+  const bob = "Bob Bartholomew Example-Jones";
+  // Field 1 ends at x = 0.28 and Field 2 starts immediately at x = 0.28 (0 pt gap).
+  const items = await renderPart11Scenario({
+    signatures: [
+      {
+        id: "sig-touch-1",
+        meaning: "responsibility",
+        name: longUnbroken,
+        width: 0.18,
+        x: 0.1,
+        y: 0.5,
+      },
+      {
+        id: "sig-touch-2",
+        meaning: "approval",
+        name: bob,
+        width: 0.18,
+        x: 0.28,
+        y: 0.5,
+      },
+    ],
+  });
+  const manifestationItems = items.filter((item) => item.height <= 7);
+  const signatureItems = items.filter((item) => item.height > 7);
+  const boundary = 0.28 * LETTER_PAGE.widthPt;
+  const firstManifestation = manifestationItems.filter(
+    (item) => item.left < boundary - 1,
+  );
+  const secondManifestation = manifestationItems.filter(
+    (item) => item.left >= boundary - 1,
+  );
+
+  assert.ok(firstManifestation.length >= 4);
+  assert.ok(secondManifestation.length >= 1);
+
+  for (const item of manifestationItems) {
+    assertItemInsideLetterPage(item);
+    assert.ok(item.height >= 5);
+  }
+
+  // Every line of the left manifestation stops strictly left of the right signature.
+  for (const item of firstManifestation) {
+    assert.ok(
+      item.right < boundary,
+      `"${item.text}" crossed into the adjacent column (${item.right} >= ${boundary})`,
+    );
+  }
+
+  assertNoPairwiseOverlap([
+    { items: firstManifestation, label: "First touching manifestation" },
+    { items: secondManifestation, label: "Second touching manifestation" },
+    { items: signatureItems, label: "Touching signature values" },
+  ]);
+
+  // Every character of the unbroken name, UTC timestamp, and meaning is kept.
+  const firstCompact = firstManifestation.map((item) => item.text).join("");
+  const firstSpaced = firstManifestation
+    .map((item) => item.text)
+    .join(" ")
+    .replace(/\s+/g, " ");
+
+  assert.ok(firstCompact.includes(longUnbroken), firstCompact);
+  assert.ok(firstSpaced.includes("2026-11-22 14:30:00 UTC"), firstSpaced);
+  assert.ok(firstSpaced.includes("Meaning: Responsibility"), firstSpaced);
+});
+
+function assertNoOverlapWithFieldBoxes(
+  items: readonly ExtractedTextItem[],
+  fields: readonly FieldRecord[],
+  label: string,
+) {
+  for (const item of items) {
+    const itemBottom = item.y;
+    const itemTop = item.y + item.height;
+
+    for (const field of fields) {
+      const fieldLeft = field.x * LETTER_PAGE.widthPt;
+      const fieldRight = (field.x + field.width) * LETTER_PAGE.widthPt;
+      const fieldTop = LETTER_PAGE.heightPt - field.y * LETTER_PAGE.heightPt;
+      const fieldBottom = fieldTop - field.height * LETTER_PAGE.heightPt;
+      const overlaps =
+        item.left < fieldRight &&
+        item.right > fieldLeft &&
+        itemBottom < fieldTop &&
+        itemTop > fieldBottom;
+
+      assert.equal(
+        overlaps,
+        false,
+        `${label} ("${item.text}" [${item.left.toFixed(2)}..${item.right.toFixed(2)}, ${itemBottom.toFixed(2)}..${itemTop.toFixed(2)}]) enters field "${field.id}" [${fieldLeft.toFixed(2)}..${fieldRight.toFixed(2)}, ${fieldBottom.toFixed(2)}..${fieldTop.toFixed(2)}]`,
+      );
+    }
+  }
+}
+
+test("a right-edge Part 11 signature sandwiched between date fields shifts left instead of covering them", async () => {
+  const signedAt = Date.UTC(2026, 10, 22, 14, 30, 0) / 1000;
+  const longName = "Alice Alexander Example-Smythe-Montgomery";
+  const extraFields: FieldRecord[] = [
+    {
+      createdAt: signedAt - 500,
+      envelopeId: "envelope-1",
+      height: 0.03,
+      id: "date-below",
+      page: 1,
+      required: true,
+      signerId: "part11-signer-1",
+      submittedAt: signedAt,
+      type: "date",
+      updatedAt: signedAt,
+      value: "2026-11-22",
+      width: 0.24,
+      x: 0.72,
+      y: 0.585,
+    },
+    {
+      createdAt: signedAt - 500,
+      envelopeId: "envelope-1",
+      height: 0.05,
+      id: "date-above",
+      page: 1,
+      required: true,
+      signerId: "part11-signer-1",
+      submittedAt: signedAt,
+      type: "date",
+      updatedAt: signedAt,
+      value: "2026-11-21",
+      width: 0.24,
+      x: 0.72,
+      y: 0.445,
+    },
+  ];
+  const items = await renderPart11Scenario({
+    extraFields,
+    signatures: [
+      {
+        height: 0.07,
+        id: "sig-sandwiched-right",
+        meaning: "approval",
+        name: longName,
+        width: 0.24,
+        x: 0.72,
+        y: 0.5,
+      },
+    ],
+  });
+  const dateItems = items.filter(
+    (item) => item.text === "2026-11-22" || item.text === "2026-11-21",
+  );
+  const manifestationItems = items.filter(
+    (item) =>
+      item.height <= 7 &&
+      item.text !== "2026-11-22" &&
+      item.text !== "2026-11-21",
+  );
+  const signatureItems = items.filter(
+    (item) =>
+      item.height > 7 &&
+      item.text !== "2026-11-22" &&
+      item.text !== "2026-11-21",
+  );
+
+  assert.equal(dateItems.length, 2);
+  assert.ok(manifestationItems.length >= 1);
+
+  for (const item of manifestationItems) {
+    assertItemInsideLetterPage(item);
+    assert.ok(
+      item.height >= 5,
+      `"${item.text}" shrunk below readable size (${item.height})`,
+    );
+  }
+
+  assertNoOverlapWithFieldBoxes(
+    manifestationItems,
+    extraFields,
+    "Sandwiched right manifestation",
+  );
+  assertNoPairwiseOverlap([
+    { items: manifestationItems, label: "Sandwiched right manifestation" },
+    { items: signatureItems, label: "Sandwiched signature value" },
+    { items: dateItems, label: "Adjacent date fields" },
+  ]);
+
+  const joined = manifestationItems
+    .map((item) => item.text)
+    .join(" ")
+    .replace(/\s+/g, " ");
+
+  assert.ok(joined.includes(`Signed by ${longName}`), joined);
+  assert.ok(joined.includes("2026-11-22 14:30:00 UTC"), joined);
+  assert.ok(joined.includes("Meaning: Approval"), joined);
+});
+
+test("a Part 11 signature boxed in horizontally and vertically fits in collision-free space without covering fields", async () => {
+  const signedAt = Date.UTC(2026, 10, 22, 14, 30, 0) / 1000;
+  const longName = "Alice Alexander Example-Smythe-Montgomery";
+  const extraFields: FieldRecord[] = [
+    // Blocks shifting left AND blocks placing beside on the left.
+    {
+      createdAt: signedAt - 500,
+      envelopeId: "envelope-1",
+      height: 0.2,
+      id: "text-left-blocker",
+      page: 1,
+      required: true,
+      signerId: "part11-signer-1",
+      submittedAt: signedAt,
+      type: "text",
+      updatedAt: signedAt,
+      value: "LEFT",
+      width: 0.65,
+      x: 0.04,
+      y: 0.44,
+    },
+    // Blocks directly below with an ~11.88 pt vertical gap.
+    {
+      createdAt: signedAt - 500,
+      envelopeId: "envelope-1",
+      height: 0.03,
+      id: "date-boxed-below",
+      page: 1,
+      required: true,
+      signerId: "part11-signer-1",
+      submittedAt: signedAt,
+      type: "date",
+      updatedAt: signedAt,
+      value: "2026-11-22",
+      width: 0.24,
+      x: 0.72,
+      y: 0.585,
+    },
+    // Blocks directly above with a ~3.96 pt vertical gap.
+    {
+      createdAt: signedAt - 500,
+      envelopeId: "envelope-1",
+      height: 0.05,
+      id: "date-boxed-above",
+      page: 1,
+      required: true,
+      signerId: "part11-signer-1",
+      submittedAt: signedAt,
+      type: "date",
+      updatedAt: signedAt,
+      value: "2026-11-21",
+      width: 0.24,
+      x: 0.72,
+      y: 0.445,
+    },
+  ];
+  const items = await renderPart11Scenario({
+    extraFields,
+    signatures: [
+      {
+        height: 0.07,
+        id: "sig-boxed",
+        meaning: "approval",
+        name: longName,
+        width: 0.24,
+        x: 0.72,
+        y: 0.5,
+      },
+    ],
+  });
+  const fieldItems = items.filter(
+    (item) =>
+      item.text === "2026-11-22" ||
+      item.text === "2026-11-21" ||
+      item.text === "LEFT",
+  );
+  const manifestationItems = items.filter(
+    (item) => item.height <= 7 && !fieldItems.includes(item),
+  );
+  const signatureItems = items.filter(
+    (item) => item.height > 7 && !fieldItems.includes(item),
+  );
+
+  assert.equal(fieldItems.length, 3);
+  assert.ok(manifestationItems.length >= 1);
+
+  for (const item of manifestationItems) {
+    assertItemInsideLetterPage(item);
+  }
+
+  assertNoOverlapWithFieldBoxes(
+    manifestationItems,
+    extraFields,
+    "Boxed manifestation",
+  );
+  assertNoPairwiseOverlap([
+    { items: manifestationItems, label: "Boxed manifestation" },
+    { items: signatureItems, label: "Boxed signature value" },
+    { items: fieldItems, label: "Surrounding fields" },
+  ]);
+
+  const joined = manifestationItems
+    .map((item) => item.text)
+    .join(" ")
+    .replace(/\s+/g, " ");
+
+  assert.ok(joined.includes(`Signed by ${longName}`), joined);
+  assert.ok(joined.includes("2026-11-22 14:30:00 UTC"), joined);
+  assert.ok(joined.includes("Meaning: Approval"), joined);
+});
+
+test("a Part 11 signature touched directly above and below places its manifestation beside the box", async () => {
+  const signedAt = Date.UTC(2026, 10, 22, 14, 30, 0) / 1000;
+  const longName = "Alice Alexander Example-Smythe";
+  const extraFields: FieldRecord[] = [
+    // Touches bottom edge of signature (y = 0.5 + 0.07 = 0.57, 0 pt gap).
+    {
+      createdAt: signedAt - 500,
+      envelopeId: "envelope-1",
+      height: 0.04,
+      id: "date-touch-below",
+      page: 1,
+      required: true,
+      signerId: "part11-signer-1",
+      submittedAt: signedAt,
+      type: "date",
+      updatedAt: signedAt,
+      value: "2026-11-22",
+      width: 0.24,
+      x: 0.72,
+      y: 0.57,
+    },
+    // Touches top edge of signature (y + h = 0.46 + 0.04 = 0.50, 0 pt gap).
+    {
+      createdAt: signedAt - 500,
+      envelopeId: "envelope-1",
+      height: 0.04,
+      id: "date-touch-above",
+      page: 1,
+      required: true,
+      signerId: "part11-signer-1",
+      submittedAt: signedAt,
+      type: "date",
+      updatedAt: signedAt,
+      value: "2026-11-21",
+      width: 0.24,
+      x: 0.72,
+      y: 0.46,
+    },
+  ];
+  const items = await renderPart11Scenario({
+    extraFields,
+    signatures: [
+      {
+        height: 0.07,
+        id: "sig-touch-vertical",
+        meaning: "review",
+        name: longName,
+        width: 0.24,
+        x: 0.72,
+        y: 0.5,
+      },
+    ],
+  });
+  const dateItems = items.filter(
+    (item) => item.text === "2026-11-22" || item.text === "2026-11-21",
+  );
+  const manifestationItems = items.filter(
+    (item) =>
+      item.height <= 7 &&
+      item.text !== "2026-11-22" &&
+      item.text !== "2026-11-21",
+  );
+  const signatureItems = items.filter(
+    (item) =>
+      item.height > 7 &&
+      item.text !== "2026-11-22" &&
+      item.text !== "2026-11-21",
+  );
+
+  assert.equal(dateItems.length, 2);
+  assert.ok(manifestationItems.length >= 1);
+
+  for (const item of manifestationItems) {
+    assertItemInsideLetterPage(item);
+    assert.ok(
+      item.height >= 5,
+      `"${item.text}" shrunk below readable size (${item.height})`,
+    );
+  }
+
+  assertNoOverlapWithFieldBoxes(
+    manifestationItems,
+    extraFields,
+    "Beside manifestation",
+  );
+  assertNoPairwiseOverlap([
+    { items: manifestationItems, label: "Beside manifestation" },
+    { items: signatureItems, label: "Vertically touched signature value" },
+    { items: dateItems, label: "Touching date fields" },
+  ]);
+
+  const joined = manifestationItems
+    .map((item) => item.text)
+    .join(" ")
+    .replace(/\s+/g, " ");
+
+  assert.ok(joined.includes(`Signed by ${longName}`), joined);
+  assert.ok(joined.includes("2026-11-22 14:30:00 UTC"), joined);
+  assert.ok(joined.includes("Meaning: Review"), joined);
 });

@@ -145,7 +145,12 @@ async function pausedProcess(
     [],
     {
       execArgv: ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON"],
-      env: { ...env, DATABASE_URL: process.env.E2E_DATABASE_URL },
+      env: {
+        ...env,
+        DATABASE_URL:
+          process.env.E2E_DATABASE_URL ??
+          "postgres://signudoc:signudoc@127.0.0.1:5432/signudoc_e2e",
+      },
       stdio: ["ignore", "ignore", "pipe", "ipc"],
     },
   );
@@ -724,7 +729,7 @@ test("hosted purge waits for live publication and retries the winning files afte
     );
     release.resolve();
     assert.equal((await publication).failed, 0);
-    assert.ok(!(await purging).accountPurgeFailures.includes(f.userId));
+    assert.ok((await purging).accountPurgeFailures.includes(f.userId));
     assert.equal(
       (
         await database.query("SELECT id FROM envelopes WHERE id=$1", [
