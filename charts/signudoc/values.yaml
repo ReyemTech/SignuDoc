@@ -37,6 +37,10 @@ probes:
     timeoutSeconds: 2
     failureThreshold: 3
   readiness:
+    databaseAware:
+      enabled: false # Opens a fresh PostgreSQL connection on each readiness check.
+      timeoutSeconds: 3
+      failureThreshold: 3
     periodSeconds: 10
     timeoutSeconds: 5
     failureThreshold: 2

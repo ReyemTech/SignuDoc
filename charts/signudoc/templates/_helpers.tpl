@@ -41,6 +41,34 @@ capabilities:
   drop: [ALL]
 {{- end -}}
 
+{{- define "signudoc.databaseReadinessCommand" -}}
+const { Client } = require("pg");
+const timeoutMs = 1500;
+const client = new Client({
+  connectionString: process.env.DATABASE_URL,
+  connectionTimeoutMillis: timeoutMs,
+});
+const deadline = setTimeout(() => process.exit(1), 2500);
+client
+  .connect()
+  .then(() =>
+    client.query({
+      text: "SELECT 1",
+      query_timeout: timeoutMs,
+      statement_timeout: timeoutMs,
+    }),
+  )
+  .then(() => client.end())
+  .then(() => {
+    process.exitCode = 0;
+  })
+  .catch(async () => {
+    await client.end().catch(() => undefined);
+    process.exitCode = 1;
+  })
+  .finally(() => clearTimeout(deadline));
+{{- end -}}
+
 {{- define "signudoc.validate" -}}
 {{- if not (has .Values.storage.driver (list "local" "blob" "s3")) -}}
   {{- fail "storage.driver must be local, blob, or s3" -}}

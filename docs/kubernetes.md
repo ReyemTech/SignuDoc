@@ -66,7 +66,16 @@ helm upgrade --install signudoc ./charts/signudoc \
 
 The Service is internal to the cluster. Configure your ingress to set `X-Forwarded-For` from trusted proxy hops and remove untrusted client-supplied forwarding headers. Use `imagePullSecrets` for private registries. `config` adds nonsecret environment values to the app ConfigMap. The app loads the existing Secret as environment variables, so restart it after changing that Secret. The `extraEnv`, `extraVolumes` and `extraVolumeMounts` lists apply to both app and migration pods. For example, use them to reference a database URL from another Secret and mount a PostgreSQL CA for certificate and hostname verification. Pre-create all referenced Secrets, ConfigMaps and registry credentials before the migration hook runs.
 
-Visit `/setup` to create the first administrator. The startup and liveness probes use `/api/health/live`. The readiness probe uses `/api/health/ready`, which returns 204 after a successful `SELECT 1` and 503 if PostgreSQL is unavailable. Check the migration Job to confirm the schema was applied.
+Visit `/setup` to create the first administrator. The startup and liveness probes use `/api/health/live`. By default, readiness uses `/api/health/ready`, which checks PostgreSQL through the app's shared connection pool. To make each pod test DNS, authentication and a new PostgreSQL connection, enable the fresh-connection readiness check:
+
+```yaml
+probes:
+  readiness:
+    databaseAware:
+      enabled: true
+```
+
+This mode runs a Kubernetes exec probe inside the app container, opens a short-lived connection, and runs `SELECT 1` with a 1.5-second connection/query timeout. The probe process exits after 2.5 seconds at the latest; Kubernetes allows 3 seconds and requires 3 consecutive failures before removing the pod from Service endpoints. It opens one connection every 10 seconds per pod by default, so include that traffic in the database connection budget. Liveness remains independent of PostgreSQL to avoid restart loops during database outages. Check the migration Job to confirm the schema was applied.
 
 ## Choose document storage
 

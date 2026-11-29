@@ -71,6 +71,41 @@ for (const path of ["/app/.next/cache", "/tmp"]) {
 }
 assert.equal(app.livenessProbe.httpGet.path, "/api/health/live");
 assert.equal(app.readinessProbe.httpGet.path, "/api/health/ready");
+const databaseAware = render(
+  ...s3,
+  "--set",
+  "probes.readiness.databaseAware.enabled=true",
+);
+const databaseAwareApp = workload(databaseAware, "Deployment").spec.template.spec
+  .containers[0];
+assert.equal(databaseAwareApp.livenessProbe.httpGet.path, "/api/health/live");
+assert.equal(databaseAwareApp.readinessProbe.httpGet, undefined);
+assert.deepEqual(databaseAwareApp.readinessProbe.exec.command.slice(0, 2), [
+  "node",
+  "-e",
+]);
+assert.match(databaseAwareApp.readinessProbe.exec.command[2], /require\("pg"\)/);
+assert.match(databaseAwareApp.readinessProbe.exec.command[2], /SELECT 1/);
+assert.match(
+  databaseAwareApp.readinessProbe.exec.command[2],
+  /connectionTimeoutMillis: timeoutMs/,
+);
+assert.match(
+  databaseAwareApp.readinessProbe.exec.command[2],
+  /query_timeout: timeoutMs/,
+);
+assert.match(
+  databaseAwareApp.readinessProbe.exec.command[2],
+  /statement_timeout: timeoutMs/,
+);
+assert.match(databaseAwareApp.readinessProbe.exec.command[2], /1500/);
+assert.match(databaseAwareApp.readinessProbe.exec.command[2], /2500/);
+execFileSync("node", ["--check"], {
+  encoding: "utf8",
+  input: databaseAwareApp.readinessProbe.exec.command[2],
+});
+assert.equal(databaseAwareApp.readinessProbe.timeoutSeconds, 3);
+assert.equal(databaseAwareApp.readinessProbe.failureThreshold, 3);
 assert.ok(!local.some(({ kind }) => kind === "CronJob"));
 assert.ok(
   !local.some(({ kind }) => kind === "Secret" || kind === "StatefulSet"),

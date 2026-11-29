@@ -108,10 +108,23 @@ spec:
               port: http
             {{- toYaml .Values.probes.liveness | nindent 12 }}
           readinessProbe:
+            {{- if .Values.probes.readiness.databaseAware.enabled }}
+            exec:
+              command:
+                - node
+                - -e
+                - {{ include "signudoc.databaseReadinessCommand" . | quote }}
+            {{- else }}
             httpGet:
               path: /api/health/ready
               port: http
-            {{- toYaml .Values.probes.readiness | nindent 12 }}
+            {{- end }}
+            {{- $readiness := omit .Values.probes.readiness "databaseAware" }}
+            {{- if .Values.probes.readiness.databaseAware.enabled }}
+              {{- $_ := set $readiness "timeoutSeconds" .Values.probes.readiness.databaseAware.timeoutSeconds }}
+              {{- $_ := set $readiness "failureThreshold" .Values.probes.readiness.databaseAware.failureThreshold }}
+            {{- end }}
+            {{- toYaml $readiness | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
