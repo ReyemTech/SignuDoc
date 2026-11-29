@@ -41,6 +41,37 @@ capabilities:
   drop: [ALL]
 {{- end -}}
 
+{{- define "signudoc.databaseReadinessCommand" -}}
+import { Client } from "pg";
+const { resolveDatabaseUrl, normalizeDatabaseUrl } = await import("/app/db/database-url.mjs");
+const timeoutMs = 1500;
+const resolved = resolveDatabaseUrl();
+if (!resolved) process.exit(1);
+const client = new Client({
+  connectionString: normalizeDatabaseUrl(resolved.value),
+  connectionTimeoutMillis: timeoutMs,
+});
+const deadline = setTimeout(() => process.exit(1), 2500);
+client
+  .connect()
+  .then(() =>
+    client.query({
+      text: "SELECT 1",
+      query_timeout: timeoutMs,
+      statement_timeout: timeoutMs,
+    }),
+  )
+  .then(() => client.end())
+  .then(() => {
+    process.exitCode = 0;
+  })
+  .catch(async () => {
+    await client.end().catch(() => undefined);
+    process.exitCode = 1;
+  })
+  .finally(() => clearTimeout(deadline));
+{{- end -}}
+
 {{- define "signudoc.validate" -}}
 {{- if not (has .Values.storage.driver (list "local" "blob" "s3")) -}}
   {{- fail "storage.driver must be local, blob, or s3" -}}
