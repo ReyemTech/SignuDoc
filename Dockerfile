@@ -35,6 +35,7 @@ FROM base AS runner
 ENV NODE_ENV=production HOSTNAME=0.0.0.0 PORT=3000
 COPY --from=build /app/.next/standalone ./
 COPY --from=build /app/.next/static ./.next/static
+COPY --from=build /app/db/database-url.mjs ./db/database-url.mjs
 COPY --from=build /app/public ./public
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
 COPY LICENSES/Apache-2.0.txt LICENSES/HarfBuzz-COPYING.txt ./LICENSES/

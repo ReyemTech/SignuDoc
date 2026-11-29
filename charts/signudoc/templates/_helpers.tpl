@@ -42,10 +42,13 @@ capabilities:
 {{- end -}}
 
 {{- define "signudoc.databaseReadinessCommand" -}}
-const { Client } = require("pg");
+import { Client } from "pg";
+const { resolveDatabaseUrl, normalizeDatabaseUrl } = await import("/app/db/database-url.mjs");
 const timeoutMs = 1500;
+const resolved = resolveDatabaseUrl();
+if (!resolved) process.exit(1);
 const client = new Client({
-  connectionString: process.env.DATABASE_URL,
+  connectionString: normalizeDatabaseUrl(resolved.value),
   connectionTimeoutMillis: timeoutMs,
 });
 const deadline = setTimeout(() => process.exit(1), 2500);

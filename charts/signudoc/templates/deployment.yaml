@@ -112,6 +112,7 @@ spec:
             exec:
               command:
                 - node
+                - --input-type=module
                 - -e
                 - {{ include "signudoc.databaseReadinessCommand" . | quote }}
             {{- else }}

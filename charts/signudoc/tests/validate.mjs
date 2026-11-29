@@ -76,34 +76,52 @@ const databaseAware = render(
   "--set",
   "probes.readiness.databaseAware.enabled=true",
 );
-const databaseAwareApp = workload(databaseAware, "Deployment").spec.template.spec
-  .containers[0];
+const databaseAwareApp = workload(databaseAware, "Deployment").spec.template
+  .spec.containers[0];
 assert.equal(databaseAwareApp.livenessProbe.httpGet.path, "/api/health/live");
 assert.equal(databaseAwareApp.readinessProbe.httpGet, undefined);
-assert.deepEqual(databaseAwareApp.readinessProbe.exec.command.slice(0, 2), [
+assert.deepEqual(databaseAwareApp.readinessProbe.exec.command.slice(0, 3), [
   "node",
+  "--input-type=module",
   "-e",
 ]);
-assert.match(databaseAwareApp.readinessProbe.exec.command[2], /require\("pg"\)/);
-assert.match(databaseAwareApp.readinessProbe.exec.command[2], /SELECT 1/);
 assert.match(
-  databaseAwareApp.readinessProbe.exec.command[2],
+  databaseAwareApp.readinessProbe.exec.command[3],
+  /database-url\.mjs/,
+);
+assert.match(
+  databaseAwareApp.readinessProbe.exec.command[3],
+  /resolveDatabaseUrl\(\)/,
+);
+assert.match(
+  databaseAwareApp.readinessProbe.exec.command[3],
+  /normalizeDatabaseUrl\(resolved\.value\)/,
+);
+assert.match(databaseAwareApp.readinessProbe.exec.command[3], /from "pg"/);
+assert.match(databaseAwareApp.readinessProbe.exec.command[3], /SELECT 1/);
+assert.match(
+  databaseAwareApp.readinessProbe.exec.command[3],
   /connectionTimeoutMillis: timeoutMs/,
 );
 assert.match(
-  databaseAwareApp.readinessProbe.exec.command[2],
+  databaseAwareApp.readinessProbe.exec.command[3],
   /query_timeout: timeoutMs/,
 );
 assert.match(
-  databaseAwareApp.readinessProbe.exec.command[2],
+  databaseAwareApp.readinessProbe.exec.command[3],
   /statement_timeout: timeoutMs/,
 );
-assert.match(databaseAwareApp.readinessProbe.exec.command[2], /1500/);
-assert.match(databaseAwareApp.readinessProbe.exec.command[2], /2500/);
-execFileSync("node", ["--check"], {
+assert.match(databaseAwareApp.readinessProbe.exec.command[3], /1500/);
+assert.match(databaseAwareApp.readinessProbe.exec.command[3], /2500/);
+execFileSync("node", ["--input-type=module", "--check"], {
   encoding: "utf8",
-  input: databaseAwareApp.readinessProbe.exec.command[2],
+  input: databaseAwareApp.readinessProbe.exec.command[3],
 });
+const dockerfile = readFileSync(join(chart, "../../Dockerfile"), "utf8");
+assert.match(
+  dockerfile,
+  /COPY --from=build \/app\/db\/database-url\.mjs \.\/db\/database-url\.mjs/,
+);
 assert.equal(databaseAwareApp.readinessProbe.timeoutSeconds, 3);
 assert.equal(databaseAwareApp.readinessProbe.failureThreshold, 3);
 assert.ok(!local.some(({ kind }) => kind === "CronJob"));
