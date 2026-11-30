@@ -46,10 +46,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           commit=$(git rev-parse HEAD)
           app_version=$(jq -er '.version' package.json)
-          release_tag="v$app_version"
+          if [[ $REF_TYPE == branch && $REF_NAME == main ]]; then
+            release_tag=$(APP_VERSION="$app_version" RUN_NUMBER="$RUN_NUMBER" node --input-type=module -e '
+              import { rtReleaseTag } from "./deploy/reyemtech/package-release-plan.mjs";
+              console.log(rtReleaseTag(process.env.APP_VERSION, Number(process.env.RUN_NUMBER)));
+            ')
+          elif [[ $REF_TYPE == tag ]]; then
+            release_tag=$REF_NAME
+          else
+            release_tag="v$app_version"
+          fi
 
           if response=$(gh api --include "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" 2>&1); then
             version_tag_exists=true
@@ -73,8 +83,8 @@ jobs:
             fi
           fi
 
-          export COMMIT="$commit" APP_VERSION="$app_version" VERSION_TAG_EXISTS="$version_tag_exists" RELEASE_EXISTS="$release_exists"
-          COMMIT="$commit" APP_VERSION="$app_version" VERSION_TAG_EXISTS="$version_tag_exists" RELEASE_EXISTS="$release_exists" \
+          export COMMIT="$commit" APP_VERSION="$app_version" VERSION_TAG_EXISTS="$version_tag_exists" RELEASE_EXISTS="$release_exists" RUN_NUMBER="$RUN_NUMBER"
+          COMMIT="$commit" APP_VERSION="$app_version" VERSION_TAG_EXISTS="$version_tag_exists" RELEASE_EXISTS="$release_exists" RUN_NUMBER="$RUN_NUMBER" \
             node --input-type=module -e '
               import { writeFileSync } from "node:fs";
               import { planPackageRelease } from "./deploy/reyemtech/package-release-plan.mjs";
@@ -83,6 +93,7 @@ jobs:
                 refName: process.env.REF_NAME,
                 commit: process.env.COMMIT,
                 appVersion: process.env.APP_VERSION,
+                runNumber: Number(process.env.RUN_NUMBER),
                 versionTagExists: process.env.VERSION_TAG_EXISTS === "true",
                 releaseExists: process.env.RELEASE_EXISTS === "true",
               });
@@ -94,12 +105,15 @@ jobs:
           chart_latest=$(jq -r '.chartLatestTag // empty' "$plan")
           release_tag=$(jq -er '.releaseTag' "$plan")
           create_release=$(jq -r '.createRelease | tostring' "$plan")
+          is_prerelease=$(jq -r '.isPrerelease | tostring' "$plan")
           image_tags=$(jq -er '.imageTags | join("\n")' "$plan")
 
           node charts/signudoc/tests/validate.mjs
           package_mode=snapshot
-          if [[ $chart_version == "$app_version" ]]; then package_mode=stable; fi
-          archive_version=$(bash deploy/reyemtech/package-chart.sh "$commit" "$REF_TYPE" "$REF_NAME" "$RUNNER_TEMP" "$package_mode")
+          if [[ $chart_version == "$app_version" ]]; then package_mode=stable
+          elif [[ $chart_version == *-rt.* ]]; then package_mode=rt
+          fi
+          archive_version=$(bash deploy/reyemtech/package-chart.sh "$commit" "$REF_TYPE" "$REF_NAME" "$RUNNER_TEMP" "$package_mode" "$chart_version")
           if [[ $archive_version != "$chart_version" ]]; then
             echo "Planner/chart packaging mismatch: $chart_version != $archive_version" >&2
             exit 1
@@ -114,6 +128,7 @@ jobs:
             echo "CHART_VERSION=$chart_version"
             echo "CHART_LATEST_TAG=$chart_latest"
             echo "CREATE_RELEASE=$create_release"
+            echo "RELEASE_PRERELEASE=$is_prerelease"
             echo "IMAGE_TAGS<<EOF"
             echo "$image_tags"
             echo "EOF"
@@ -248,10 +263,20 @@ jobs:
         if: env.CREATE_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$RELEASE_TAG" --target "$COMMIT" --generate-notes --title "$RELEASE_TAG"
+        run: |
+          prerelease=()
+          if [[ $RELEASE_PRERELEASE == true ]]; then prerelease+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" --target "$COMMIT" --generate-notes --title "$RELEASE_TAG" "${prerelease[@]}"
       - name: Move main latest aliases
         if: env.CHART_LATEST_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          current_main=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [[ $current_main != "$COMMIT" ]]; then
+            echo "Skipping latest aliases because $COMMIT is no longer the main branch head."
+            exit 0
+          fi
           for image in "$APP_IMAGE" "$MIGRATION_IMAGE"; do
             manifest=$(docker buildx imagetools inspect "$image:$COMMIT" --format '{{json .Manifest}}')
             digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$manifest")

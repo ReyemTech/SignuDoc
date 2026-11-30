@@ -9,7 +9,7 @@ spec:
   sources:
     - repoURL: ghcr.io/reyemtech/charts
       chart: signudoc
-      targetRevision: REPLACE_WITH_PUBLISHED_CHART_VERSION
+      targetRevision: "0.*-0"
       helm:
         releaseName: signudoc
         valueFiles:

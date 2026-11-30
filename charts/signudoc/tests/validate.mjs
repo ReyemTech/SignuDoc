@@ -587,12 +587,16 @@ const packageVersion = JSON.parse(
   readFileSync(join(repository, "package.json"), "utf8"),
 ).version;
 const commit = "a".repeat(40);
+const [appMajor, appMinor, appPatch] = packageVersion.split(".");
+const rtVersion = `${appMajor}.${appMinor}.${Number(appPatch) + 1}-rt.142`;
 const packageDirectory = mkdtempSync(join(tmpdir(), "signudoc-chart-package-"));
 try {
-  for (const [refType, refName, expected] of [
-    ["tag", `v${packageVersion}`, packageVersion],
-    ["branch", "main", `${packageVersion}-sha-${commit}`],
-    ["branch", "main", packageVersion],
+  for (const [refType, refName, expected, packageMode] of [
+    ["tag", `v${packageVersion}`, packageVersion, "stable"],
+    ["branch", "main", `${packageVersion}-sha-${commit}`, "snapshot"],
+    ["branch", "main", packageVersion, "stable"],
+    ["branch", "main", rtVersion, "rt"],
+    ["tag", `v${rtVersion}`, rtVersion, "rt"],
   ]) {
     const output = execFileSync(
       "bash",
@@ -602,7 +606,8 @@ try {
         refType,
         refName,
         packageDirectory,
-        expected === packageVersion ? "stable" : "snapshot",
+        packageMode,
+        expected,
       ],
       { cwd: repository, encoding: "utf8" },
     ).trim();
