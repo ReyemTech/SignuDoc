@@ -72,6 +72,8 @@ import {
 import {
   describePart11SignerProblem,
   findSignerAccounts,
+  PART11_APPROVER_MESSAGE,
+  PART11_SHARED_STEP_MESSAGE,
   parseSignatureMeaning,
   signatureMeaningLabel,
 } from "./part11.ts";
@@ -139,6 +141,7 @@ import {
   getMaxSignersPerEnvelope,
 } from "./signer-limit.ts";
 import {
+  describeSigningOrderCount,
   firstStepSigners,
   hasSharedSigningStep,
   joinNames,
@@ -1550,7 +1553,7 @@ function buildDashboardContextLine(
     return `Voided on ${formatShortDate(envelope.voidedAt ?? envelope.updatedAt)}`;
   }
 
-  return `${pluralize(signers.length, "signer")} · ${pluralize(fields.length, "field")} placed`;
+  return `${describeSigningOrderCount(signers)} · ${pluralize(fields.length, "field")} placed`;
 }
 
 const dashboardStatusLabels: Record<EnvelopeRecord["status"], string> = {
@@ -1694,15 +1697,6 @@ function getMissingSignatureSigner(
 }
 
 /**
- * Approvers are not offered in Part 11 mode. An approval there would be an
- * electronic signature under 21 CFR 11 (11.50 lists approval as a meaning),
- * with the account, password and manifestation that go with one, and the
- * Part 11 validation (docs/part11) covers signers only.
- */
-const PART11_APPROVER_MESSAGE =
-  "Part 11 mode has no approvers. Make each approver a signer with the meaning Approval, so they sign with their account and password.";
-
-/**
  * What stops the signing order from going out, about signers and
  * approvers, in words for the sender: someone has to sign, every signer
  * needs a Signature field, and an approver has no fields at all.
@@ -1833,7 +1827,7 @@ function describeProviderSignature(metadata: unknown): string | null {
   }`;
 }
 
-function buildTimelineDescription(event: AuditEventRecord): string {
+export function buildTimelineDescription(event: AuditEventRecord): string {
   const signerName =
     typeof event.metadata?.signerName === "string"
       ? event.metadata.signerName
@@ -1856,19 +1850,27 @@ function buildTimelineDescription(event: AuditEventRecord): string {
       return "Envelope created";
     case "sent": {
       // A first step of several signers names them all.
-      const stepSigners = Array.isArray(event.metadata?.stepSigners)
-        ? event.metadata.stepSigners.flatMap((entry: unknown) =>
-            typeof entry === "object" &&
-            entry !== null &&
-            "signerName" in entry &&
-            typeof entry.signerName === "string"
-              ? [entry.signerName]
-              : [],
-          )
+      const stepEntries: unknown[] = Array.isArray(event.metadata?.stepSigners)
+        ? event.metadata.stepSigners
         : [];
+      const stepSigners = stepEntries.flatMap((entry) =>
+        typeof entry === "object" &&
+        entry !== null &&
+        "signerName" in entry &&
+        typeof entry.signerName === "string"
+          ? [entry.signerName]
+          : [],
+      );
+      const stepHasApprover = stepEntries.some(
+        (entry) =>
+          typeof entry === "object" &&
+          entry !== null &&
+          "role" in entry &&
+          entry.role === "approver",
+      );
 
       return stepSigners.length > 1
-        ? `Sent to ${joinNames(stepSigners)} to sign at the same time`
+        ? `Sent to ${joinNames(stepSigners)} ${stepHasApprover ? "at the same time" : "to sign at the same time"}`
         : `Sent to ${targetLabel}`;
     }
     case "viewed":
@@ -1905,7 +1907,11 @@ function buildTimelineDescription(event: AuditEventRecord): string {
     case "verified":
       return `${targetLabel} confirmed their identity`;
     case "verification_failed":
-      return `Wrong identity code entered for ${targetLabel}`;
+      // A Part 11 envelope is opened with the signer's account email and
+      // password, not a code; the CSV keeps the method either way.
+      return event.metadata?.method === "account"
+        ? `Wrong account email or password entered for ${targetLabel}`
+        : `Wrong identity code entered for ${targetLabel}`;
     case "email_sent":
       return typeof event.metadata?.recipient === "string"
         ? `Email accepted for delivery to ${event.metadata.recipient}`
@@ -1966,7 +1972,7 @@ function buildDetailSignerStatusLabel(
   return "No notification sent";
 }
 
-function buildDetailSignerMetaLabel(
+export function buildDetailSignerMetaLabel(
   envelope: EnvelopeRecord,
   signer: PersistedSignerRecord,
   assignedFieldCount: number,
@@ -1977,6 +1983,14 @@ function buildDetailSignerMetaLabel(
     return approver
       ? "Last notified approver before void"
       : "Last notified signer before void";
+  }
+
+  // A decline ends everyone's turn, including others in the same step, so
+  // their card says where they stood, as the certificate does (issue #242).
+  if (envelope.status === "declined" && signer.status === "notified") {
+    return approver
+      ? "Awaiting approval when envelope was declined"
+      : "Awaiting signature when envelope was declined";
   }
 
   if (signer.status === "declined" && signer.declineReason) {
@@ -2907,10 +2921,7 @@ export async function sendDraftEnvelope(
   //   been through the provider.
   if (hasSharedSigningStep(signers)) {
     if (part11) {
-      throw new EnvelopeMutationError(
-        "Part 11 mode signs one signer after another. Give each signer their own step in the signing order.",
-        400,
-      );
+      throw new EnvelopeMutationError(PART11_SHARED_STEP_MESSAGE, 400);
     }
 
     if (signatureLevel !== "simple") {
@@ -3266,6 +3277,7 @@ export async function sendDraftEnvelope(
             ...(firstSigners.length > 1
               ? {
                   stepSigners: firstSigners.map((signer) => ({
+                    role: signer.role,
                     signerEmail: signer.email,
                     signerId: signer.id,
                     signerName: signer.name,
@@ -3369,6 +3381,7 @@ export async function sendDraftEnvelope(
             envelopeTitle: envelope.title,
             expiresAt,
             role: firstSigner.role,
+            part11,
             senderName: input.senderName,
             signerEmail: firstSigner.email,
             signerName: firstSigner.name,
@@ -3474,6 +3487,7 @@ export async function sendDraftEnvelope(
               envelopeTitle: envelope.title,
               expiresAt,
               role: signer.role,
+              part11,
               senderName: input.senderName,
               signerEmail: signer.email,
               signerName: signer.name,
@@ -3922,6 +3936,7 @@ export async function correctSentEnvelopeSigner(
         envelopeTitle: envelope.title,
         expiresAt: envelope.expiresAt,
         role: signer.role === "approver" ? "approver" : "signer",
+        part11: envelope.part11,
         senderName: context.senderName,
         signerEmail: nextEmail,
         signerName: nextName,
@@ -4293,7 +4308,8 @@ async function voidSentEnvelopeOnce(
     // or handoff that won the lock is reflected in durable terminal mail.
     const currentRecipients = durableBranding
       ? (await listSignersForEnvelopeId(envelopeId, tx)).filter(
-          (signer) => signer.status === "notified" || signer.status === "signed",
+          (signer) =>
+            signer.status === "notified" || signer.status === "signed",
         )
       : [];
 

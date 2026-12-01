@@ -53,6 +53,7 @@ import {
   type SigningVisibleField,
 } from "@/lib/schemas/signing";
 import { type SigningSubmission } from "@/lib/schemas/field";
+import { MAX_DECLINE_REASON_LENGTH } from "@/lib/schemas/signer";
 import {
   countAnswerableFields,
   isNumberEntry,
@@ -256,6 +257,12 @@ function hasInvalidNumber(
   return field.type === "number" && value.length > 0 && !isNumberEntry(value);
 }
 
+// Typed answers are checked against their box on the document while the
+// signer types, the same way signing checks them when they finish.
+function isTypedAnswerField(field: SigningCurrentField): boolean {
+  return field.type === "text" || field.type === "number";
+}
+
 function getSummaryLabel(field: SigningCurrentField) {
   switch (field.type) {
     case "signature":
@@ -335,7 +342,13 @@ function getCompletionValue(
   }
 
   if (field.type === "checkbox") {
-    return checkboxValues[field.id] ? "Checked" : "Optional";
+    // Only required checkboxes are listed, so an unticked one is still to
+    // do (issue #214).
+    return checkboxValues[field.id]
+      ? "Checked"
+      : field.required
+        ? "Tick the box"
+        : "Optional";
   }
 
   if (field.type === "radio") {
@@ -484,7 +497,7 @@ function describeProviderProblem(
     case "expired":
       return "Your earlier signing session ended before it finished. Nothing was signed, so you can try again.";
     case "name":
-      return `The certificate you signed with at ${providerName} is not in the name this document was sent to. Nothing was signed. If the name is wrong, ask the sender to send the document again under the name on your certificate.`;
+      return `The certificate you signed with at ${providerName} is not in the name this document was sent to. Nothing was signed. If your name was entered wrong, ask the sender to correct it to the name on your certificate. They can change it on this document, and you will get a new signing link.`;
     default:
       return `${providerName} could not complete your signature. Nothing was signed. Try again, or ask the sender for help.`;
   }
@@ -675,7 +688,8 @@ export function SigningLiveShell({
     hasInvalidNumber(field, textValues),
   ).length;
   const tooLongFields = record.currentSignerFields.filter(
-    (field) => field.type === "text" && tooLongAnswers[field.id] !== undefined,
+    (field) =>
+      isTypedAnswerField(field) && tooLongAnswers[field.id] !== undefined,
   );
   const canFinish =
     remainingFields === 0 &&
@@ -683,7 +697,7 @@ export function SigningLiveShell({
     tooLongFields.length === 0;
   const isInvalidEntry = (field: SigningCurrentField) =>
     hasInvalidNumber(field, textValues) ||
-    (field.type === "text" && tooLongAnswers[field.id] !== undefined);
+    (isTypedAnswerField(field) && tooLongAnswers[field.id] !== undefined);
   const requiredFieldCount = countAnswerableFields(
     record.currentSignerFields,
     (field) => field.required,
@@ -729,7 +743,7 @@ export function SigningLiveShell({
 
     const changed = record.currentSignerFields.filter(
       (field) =>
-        field.type === "text" &&
+        isTypedAnswerField(field) &&
         (textValues[field.id] ?? "").trim() !==
           (checkedAnswersRef.current[field.id] ?? ""),
     );
@@ -1238,9 +1252,9 @@ export function SigningLiveShell({
                 onPointerMove={handleDocumentPanMove}
                 onPointerUp={endDocumentPan}
                 onFocusCapture={(event: ReactFocusEvent<HTMLDivElement>) => {
-                  const field = (event.target as HTMLElement).closest<HTMLElement>(
-                    "[data-signing-field-id]",
-                  );
+                  const field = (
+                    event.target as HTMLElement
+                  ).closest<HTMLElement>("[data-signing-field-id]");
                   const fieldId = field?.dataset.signingFieldId;
                   if (fieldId) lastFocusedFieldIdRef.current = fieldId;
                 }}
@@ -1381,9 +1395,10 @@ export function SigningLiveShell({
                     key={field.id}
                     role="alert"
                   >
-                    A text box on page {field.page} is full: shorten your answer
-                    to {tooLongAnswers[field.id]} characters or fewer so all of
-                    it fits on the document.
+                    A {field.type === "number" ? "number" : "text"} box on page{" "}
+                    {field.page} is full: shorten your answer to{" "}
+                    {tooLongAnswers[field.id]} characters or fewer so all of it
+                    fits on the document.
                   </p>
                 ))}
                 <div
@@ -1713,6 +1728,7 @@ export function SigningLiveShell({
               autoFocus
               className="min-h-28"
               id="signing-decline-reason"
+              maxLength={MAX_DECLINE_REASON_LENGTH}
               name="signing-decline-reason"
               onChange={(event) => setDeclineReason(event.target.value)}
               placeholder="I'd like to discuss some terms first..."
@@ -1953,7 +1969,7 @@ function CurrentSignerField({
         }`}
         data-signing-field="true"
         style={frame}
-        title={isInvalid ? NUMBER_ENTRY_MESSAGE : undefined}
+        title={tooLongMessage ?? (isInvalid ? NUMBER_ENTRY_MESSAGE : undefined)}
       >
         <input
           aria-invalid={isInvalid ? true : undefined}

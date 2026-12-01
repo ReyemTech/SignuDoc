@@ -1,3 +1,4 @@
+import { describeFilesToKeep, keepPronoun } from "./files-to-keep.ts";
 import {
   type DbExecutor,
   type DbPool,
@@ -286,6 +287,7 @@ function greeting(target: NoticeTarget): string {
 async function sendDeletionNotice(
   target: NoticeTarget & {
     deleteAfter: number;
+    envelopeStatus: string;
     requestedAt: number;
     requestedByEmail: string;
   },
@@ -308,7 +310,7 @@ async function sendDeletionNotice(
         "",
         `An administrator of your organization (${target.requestedByEmail}) has scheduled "${target.title}" and its audit trail to be deleted on or after ${formatDay(deleteOn)}.`,
         "",
-        "Download the signed PDF and the certificate before then if you need to keep them. If this is a mistake, ask an administrator: they can cancel it until that day.",
+        `Download ${describeFilesToKeep(target.envelopeStatus)} before then if you need to keep ${keepPronoun(target.envelopeStatus)}. If this is a mistake, ask an administrator: they can cancel it until that day.`,
         ...(link ? ["", link] : []),
       ].join("\n"),
       to: target.ownerEmail,
@@ -466,6 +468,7 @@ export async function scheduleEnvelopeDeletion(
           ? {
               deleteAfter,
               envelopeId: envelope.id,
+              envelopeStatus: envelope.status,
               ownerEmail: owner.email,
               ownerName: owner.name,
               requestedAt: now,
@@ -719,6 +722,7 @@ export type ScheduledDeletionSummary = {
 
 type PendingNoticeRow = ScheduleRow & {
   envelopeId: string;
+  envelopeStatus: string;
   ownerEmail: string;
   ownerName: string | null;
   title: string;
@@ -801,6 +805,7 @@ export async function runScheduledEnvelopeDeletions({
         s.envelope_id AS "envelopeId",
         ${SCHEDULE_COLUMNS},
         e.title,
+        e.status AS "envelopeStatus",
         u.email AS "ownerEmail",
         u.name AS "ownerName"
       FROM scheduled_envelope_deletions s

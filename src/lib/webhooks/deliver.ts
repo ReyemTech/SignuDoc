@@ -159,6 +159,8 @@ const CLAIMED_COLUMNS = `
 /**
  * Marks failed a delivery whose last try was claimed but never finished
  * (its function stopped mid-send), instead of sending it a ninth time.
+ * A test event has only one try, so an unfinished one fails the same way;
+ * one put back in line by Resend (attempts 0) has not been tried yet.
  */
 async function failAbandonedLastTries(database: DbExecutor, now: number) {
   await database.query(
@@ -166,10 +168,11 @@ async function failAbandonedLastTries(database: DbExecutor, now: number) {
       UPDATE webhook_deliveries
       SET status = 'failed', next_attempt_at = NULL, locked_until = NULL,
           last_error = 'The last try did not finish.', updated_at = $1
-      WHERE status = 'pending' AND attempts >= $2
+      WHERE status = 'pending'
+        AND (attempts >= $2 OR (event_type = $3 AND attempts > 0))
         AND (locked_until IS NULL OR locked_until <= $1)
     `,
-    [now, MAX_ATTEMPTS],
+    [now, MAX_ATTEMPTS, WEBHOOK_TEST_EVENT],
   );
 }
 
@@ -260,7 +263,11 @@ async function recordOutcome(
     return;
   }
 
-  const next = nextAttemptAt(delivery.attempts, now);
+  // A test event is tried once and reports that one answer.
+  const next =
+    delivery.eventType === WEBHOOK_TEST_EVENT
+      ? null
+      : nextAttemptAt(delivery.attempts, now);
 
   await database.query(
     `
@@ -563,7 +570,8 @@ export async function sendTestWebhook(
 
   // Made already held by this request, so no other drain can take it
   // and the answer read below is this try's. A test is tried once: it is
-  // made as its own last try.
+  // recorded as one try with no next try, so no drain ever takes it and
+  // the delivery log counts the one POST it made (issue #215).
   const reserved = await queryOne<ClaimedDelivery>(
     database,
     `
@@ -572,8 +580,8 @@ export async function sendTestWebhook(
           id, endpoint_id, event_type, payload, status, attempts,
           next_attempt_at, locked_until, created_at, updated_at
         )
-        SELECT $1::text, id, $3::text, $4::text, 'pending', $5::integer,
-          $6::bigint, $6::bigint + $7::bigint, $6::bigint, $6::bigint
+        SELECT $1::text, id, $3::text, $4::text, 'pending', 1,
+          NULL, $5::bigint + $6::bigint, $5::bigint, $5::bigint
         FROM webhook_endpoints
         WHERE id = $2::text AND enabled
         RETURNING *
@@ -588,7 +596,6 @@ export async function sendTestWebhook(
       endpointId,
       WEBHOOK_TEST_EVENT,
       JSON.stringify(payload),
-      MAX_ATTEMPTS,
       now,
       LEASE_SECONDS,
     ],

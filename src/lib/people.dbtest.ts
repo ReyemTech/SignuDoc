@@ -420,11 +420,13 @@ test("an administrator whose account is closing does not count as the one that s
     refusedWith(409, /at least one administrator/),
   );
 
-  const person = (await listPeople({}, database)).people.find(
-    (entry) => entry.id === leaving,
-  );
+  const list = await listPeople({}, database);
+  const person = list.people.find((entry) => entry.id === leaving);
 
   assert.equal(person?.closing, true);
+  // What Settings uses to keep the button off for the one who stays (#208).
+  assert.equal(list.administratorCount, 2);
+  assert.equal(list.stayingAdministratorCount, 1);
 });
 
 test("only a confirmed account that is staying can become an administrator", async () => {

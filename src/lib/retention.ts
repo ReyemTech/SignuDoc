@@ -9,6 +9,7 @@ import {
 import { isDurableJobsEnabled } from "./recovery/config.ts";
 import { enqueueEmail } from "./recovery/email.ts";
 import { tryDeliverWorkflowEmails } from "./recovery/workflow-email.ts";
+import { describeFilesToKeep, keepPronoun } from "./files-to-keep.ts";
 import {
   type DbExecutor,
   getDb,
@@ -1005,7 +1006,7 @@ function formatDay(timestamp: number): string {
 function buildRetentionWarning(
   envelope: Pick<
     FinishedEnvelopeRow,
-    "id" | "ownerEmail" | "ownerName" | "title"
+    "id" | "ownerEmail" | "ownerName" | "status" | "title"
   >,
   deleteOn: number,
 ) {
@@ -1020,7 +1021,7 @@ function buildRetentionWarning(
       "",
       `Your organization keeps finished documents for a set time. "${envelope.title}" and its audit trail will be deleted on or after ${formatDay(deleteOn)}.`,
       "",
-      "Download the signed PDF and the certificate now if you need to keep them.",
+      `Download ${describeFilesToKeep(envelope.status)} now if you need to keep ${keepPronoun(envelope.status)}.`,
       ...(link ? ["", link] : []),
     ].join("\n"),
     to: envelope.ownerEmail,
@@ -1058,6 +1059,7 @@ async function enqueueRetentionWarning(
         | "id"
         | "ownerEmail"
         | "ownerName"
+        | "status"
         | "userId"
         | "title"
         | "finishedAt"
@@ -1065,7 +1067,7 @@ async function enqueueRetentionWarning(
       > & { warningKey: string | null; noticeKey: string }
     >(
       tx,
-      `SELECT e.id, e.title, e.user_id AS "userId", u.email AS "ownerEmail", u.name AS "ownerName",
+      `SELECT e.id, e.title, e.status, e.user_id AS "userId", u.email AS "ownerEmail", u.name AS "ownerName",
         COALESCE(e.completed_at, e.declined_at, e.voided_at, e.updated_at) AS "finishedAt",
         e.retention_warned_at AS "retentionWarnedAt",
         e.retention_warning_key AS "warningKey", ${retentionNoticeKeySql("$2")} AS "noticeKey"
