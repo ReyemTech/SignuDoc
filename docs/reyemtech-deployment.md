@@ -38,7 +38,11 @@ The app uses two S3-backed replicas without a document PVC. Required pod anti-af
 
 CNPG requires three eligible nodes with distinct hostnames. Each PostgreSQL instance uses an `ssd` ReadWriteOnce claim. Before relying on failover, check volume attachment limits and volume topology, and confirm that a replacement node can attach each existing volume after detachment. Hostname separation reduces same-node losses. Confirm failure-domain placement directly with the provider since this cluster has no zone labels. Synchronous replication requires a standby for writes, and failover quorum can delay promotion when several database instances disappear. The database and backups share dependencies on the storage provider and region. Staging must exercise losing a primary or app node, recovery of both workloads, and database point-in-time restore with a compatible document version. Check an interrupted upload and signing request against app, database, object-storage and email records before retrying an operation with an unknown outcome.
 
-Keep customer document data, PostgreSQL, backups, logs, keys and all providers that handle customer data in the US, including email processing. Verify provider settings and handling before taking customer data. A Canadian residency deployment requires a separate Canadian data plane for all of these dependencies, including backups, logs, keys and providers.
+## Data residency and provider locations
+
+This deployment guide describes a US-hosted example; it does not set a universal SignuDoc data-location requirement or establish Canadian residency. Choose regions and providers to match your organization's legal and contractual obligations.
+
+For a Canadian-residency deployment, keep the database, documents, backups, logs, and encryption keys in Canadian regions. Also review email, identity, signing and timestamp services, monitoring, support access, and subprocessors: their processing, storage, and operator access may cross borders. The Resend configuration in this guide has not been validated for Canada-only processing. Confirm each provider's current configuration and terms before making a residency claim. Hosting the application and database in Canada alone is not sufficient.
 
 ## Review upstream updates
 
