@@ -222,6 +222,15 @@ for (const [label, value] of Object.entries(
   assert.equal(placedPod.metadata.labels[label], value);
 }
 
+const arm64Placement = render(
+  "--set-json",
+  'nodeSelector={"kubernetes.io/arch":"arm64"}',
+);
+assert.deepEqual(
+  workload(arm64Placement, "Deployment").spec.template.spec.nodeSelector,
+  { "kubernetes.io/arch": "arm64" },
+);
+
 const provisioned = render(
   "--set",
   "existingSecret=deployment-env,imagePullSecrets[0].name=registry-auth",

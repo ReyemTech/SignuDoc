@@ -134,6 +134,7 @@ jobs:
             echo "EOF"
             echo "CHART_ARCHIVE=$archive"
           } >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           version: v0.37.2
@@ -191,7 +192,7 @@ jobs:
         with:
           context: .
           target: runner
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           build-args: NEXT_DEPLOYMENT_ID=${{ env.COMMIT }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
@@ -206,7 +207,7 @@ jobs:
         with:
           context: .
           target: migrate
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ env.COMMIT }}
@@ -219,11 +220,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for image in "$APP_IMAGE" "$MIGRATION_IMAGE"; do
+            node deploy/reyemtech/verify-image-platforms.mjs "$image" "$COMMIT" "$COMMIT"
             manifest=$(docker buildx imagetools inspect "$image:$COMMIT" --format '{{json .Manifest}}')
             digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$manifest")
-            platform_digest=$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' <<< "$manifest")
-            docker buildx imagetools inspect "$image@$platform_digest" --format '{{json .Image}}' |
-              jq -e --arg commit "$COMMIT" '.config.Labels["org.opencontainers.image.revision"] == $commit'
 
             while IFS= read -r tag; do
               [[ -n $tag && $tag != "$COMMIT" ]] || continue
