@@ -144,6 +144,7 @@ export function logAuditRecord(record: AuditLogRecord): void {
     record.event === "document_requested" ||
     record.event === "downloaded" ||
     record.event === "signing_link_opened" ||
+    record.event === "email_code_requested" ||
     (typeof record.metadata === "object" &&
       record.metadata !== null &&
       "cloudFrontEvidence" in record.metadata);

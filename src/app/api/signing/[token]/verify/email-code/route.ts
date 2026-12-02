@@ -41,6 +41,7 @@ export async function POST(request: Request, context: EmailCodeRouteContext) {
     return NextResponse.json(
       await sendSignerEmailCode(token, {
         database: getDb(),
+        requestHeaders: request.headers,
         requestMeta: {
           cloudFrontEvidence: enabledCloudFrontEvidence(request.headers),
         },

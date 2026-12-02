@@ -151,6 +151,8 @@ export function auditEventDisplayLabel(event: string): string {
       return "Successful file download response served";
     case "signing_link_opened":
       return "Signing link request served";
+    case "email_code_requested":
+      return "One-time code email requested";
     default:
       return event;
   }

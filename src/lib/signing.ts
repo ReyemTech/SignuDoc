@@ -75,6 +75,7 @@ import {
 } from "./services/audit.ts";
 import { recordRequestEvidence } from "./services/request-evidence.ts";
 import {
+  enabledCloudFrontEvidence,
   isRequestEvidenceCollectionEnabled,
   withDocumentHashes,
 } from "./cloudfront-evidence.ts";
@@ -1616,9 +1617,11 @@ export async function sendSignerEmailCode(
     database = getDb(),
     emailService: givenEmailService,
     requestMeta = {},
+    requestHeaders,
   }: {
     database?: DbPool;
     emailService?: EmailService;
+    requestHeaders?: Headers;
     requestMeta?: SigningRequestMeta;
   } = {},
 ): Promise<SignerEmailCodeResult> {
@@ -1626,6 +1629,9 @@ export async function sendSignerEmailCode(
   const emailService =
     givenEmailService ?? (durable ? undefined : createLazyEmailService());
   const context = await resolveSigningContext(token, { database });
+  const cloudFrontEvidence = requestHeaders
+    ? enabledCloudFrontEvidence(requestHeaders)
+    : undefined;
   const state = await getSignerCheckState(context.signer.id!, database);
   const now = Math.floor(Date.now() / 1000);
 
@@ -1701,6 +1707,22 @@ export async function sendSignerEmailCode(
     textBody: body.textBody,
     to: context.signer.email,
   };
+  const recordEmailCodeRequest = async (target: DbExecutor) => {
+    if (!isRequestEvidenceCollectionEnabled() || !requestHeaders) return;
+    await recordAuditEvent(
+      {
+        actorEmail: context.signer.email,
+        actorType: "signer",
+        envelopeId: context.envelope.id,
+        event: "email_code_requested",
+        metadata: {
+          ...signerAuditMetadata(context),
+          ...(cloudFrontEvidence ? { cloudFrontEvidence } : {}),
+        },
+      },
+      target,
+    );
+  };
 
   let jobId: string | undefined;
   const claimed = durable
@@ -1728,6 +1750,7 @@ export async function sendSignerEmailCode(
             },
             { database: tx },
           ));
+          await recordEmailCodeRequest(tx);
         }
         return result;
       }, database)
@@ -1767,6 +1790,10 @@ export async function sendSignerEmailCode(
       now,
       maskEmailAddress(context.signer.email),
     );
+  }
+
+  if (!durable) {
+    await recordEmailCodeRequest(database);
   }
 
   if (jobId) {

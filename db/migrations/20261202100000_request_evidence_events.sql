@@ -14,6 +14,7 @@ alter table public.audit_events
       'signing_link_opened',
       'document_requested',
       'downloaded',
+      'email_code_requested',
       'consented',
       'verified',
       'verification_failed',

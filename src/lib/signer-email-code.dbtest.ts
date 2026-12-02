@@ -149,12 +149,50 @@ async function codeEmailsTo(email: string) {
 
 test("a resend during the cooldown says no new code was sent", async () => {
   const signer = await createEnvelopeWithEmailCode();
-
-  const first = await sendSignerEmailCode(signer.token, { database });
+  const previousDurableFlag = process.env.DURABLE_JOBS_ENABLED;
+  const previousEvidenceFlag = process.env.SIGNER_REQUEST_EVIDENCE_ENABLED;
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  process.env.SIGNER_REQUEST_EVIDENCE_ENABLED = "true";
+  let first: Awaited<ReturnType<typeof sendSignerEmailCode>>;
+  try {
+    first = await sendSignerEmailCode(signer.token, {
+      database,
+      requestHeaders: new Headers({
+        "cloudfront-viewer-country": "CA",
+        "x-amz-cf-id": "direct-otp-request-id",
+      }),
+    });
+  } finally {
+    if (previousDurableFlag === undefined) {
+      delete process.env.DURABLE_JOBS_ENABLED;
+    } else {
+      process.env.DURABLE_JOBS_ENABLED = previousDurableFlag;
+    }
+    if (previousEvidenceFlag === undefined) {
+      delete process.env.SIGNER_REQUEST_EVIDENCE_ENABLED;
+    } else {
+      process.env.SIGNER_REQUEST_EVIDENCE_ENABLED = previousEvidenceFlag;
+    }
+  }
 
   assert.equal(first.sent, true);
   assert.equal(first.retryAfterSeconds, 0);
   assert.equal((await codeEmailsTo(signer.email)).length, 1);
+  const evidenceEvents = await database.query<{
+    metadata: Record<string, unknown>;
+  }>(
+    "SELECT metadata FROM audit_events WHERE event = 'email_code_requested' AND metadata->>'signerId' = $1",
+    [signer.signerId],
+  );
+  assert.equal(evidenceEvents.rows.length, 1);
+  assert.equal(
+    typeof evidenceEvents.rows[0]?.metadata.sourceDocumentSha256,
+    "string",
+  );
+  assert.deepEqual(evidenceEvents.rows[0]?.metadata.cloudFrontEvidence, {
+    "cloudfront-viewer-country": "CA",
+    "x-amz-cf-id": "direct-otp-request-id",
+  });
 
   const again = await sendSignerEmailCode(signer.token, { database });
 

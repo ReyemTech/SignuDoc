@@ -188,7 +188,7 @@ test("does not duplicate raw request evidence into normal log fields", () => {
       actorType: "signer",
       createdAt: 1,
       envelopeId: "env_1",
-      event: "viewed",
+      event: "email_code_requested",
       id: "event_1",
       ipAddress: "203.0.113.1",
       metadata: {
@@ -224,6 +224,7 @@ test("does not publish request evidence through webhooks", () => {
   assert.equal(webhookEventForAuditEvent("document_requested"), null);
   assert.equal(webhookEventForAuditEvent("downloaded"), null);
   assert.equal(webhookEventForAuditEvent("signing_link_opened"), null);
+  assert.equal(webhookEventForAuditEvent("email_code_requested"), null);
 });
 
 test("labels server document requests and downloads clearly in reports", () => {
@@ -238,6 +239,10 @@ test("labels server document requests and downloads clearly in reports", () => {
   assert.equal(
     auditEventDisplayLabel("signing_link_opened"),
     "Signing link request served",
+  );
+  assert.equal(
+    auditEventDisplayLabel("email_code_requested"),
+    "One-time code email requested",
   );
 });
 
@@ -296,7 +301,10 @@ test("the sender-authorized envelope timeline exposes expandable request evidenc
     resolve(sourceRoot, "app/api/signing/[token]/route.ts"),
     "utf8",
   );
-
+  const emailCodeRoute = await readFile(
+    resolve(sourceRoot, "app/api/signing/[token]/verify/email-code/route.ts"),
+    "utf8",
+  );
   assert.match(
     page,
     /detailRecord = access\s*\? await getEnvelopeDetailDataForUser/,
@@ -313,6 +321,38 @@ test("the sender-authorized envelope timeline exposes expandable request evidenc
   assert.match(signer, /event: "signing_link_opened"/);
   assert.match(signer, /isRequestEvidenceCollectionEnabled\(\)/);
   assert.match(signingLinkRoute, /requestHeaders: request\.headers/);
+  assert.match(emailCodeRoute, /requestHeaders: request\.headers/);
+  assert.match(signer, /event: "email_code_requested"/);
+  const domain = await readFile(
+    resolve(sourceRoot, "lib/types/domain.ts"),
+    "utf8",
+  );
+  const migration = await readFile(
+    resolve(
+      sourceRoot,
+      "../db/migrations/20261202100000_request_evidence_events.sql",
+    ),
+    "utf8",
+  );
+  const envelopes = await readFile(
+    resolve(sourceRoot, "lib/envelopes.ts"),
+    "utf8",
+  );
+  const logging = await readFile(
+    resolve(sourceRoot, "lib/security/logging.ts"),
+    "utf8",
+  );
+  assert.match(domain, /"email_code_requested"/);
+  assert.match(migration, /'email_code_requested'/);
+  assert.match(envelopes, /email_code_requested: "neutral"/);
+  assert.match(envelopes, /case "email_code_requested"/);
+  assert.match(logging, /record\.event === "email_code_requested"/);
+  const durableEnqueueStart = signer.indexOf("enqueueEmail(", signer.indexOf("export async function sendSignerEmailCode"));
+  const durableRequestEvent = signer.indexOf("await recordEmailCodeRequest(tx)", durableEnqueueStart);
+  const nonDurableRequestEvent = signer.indexOf("await recordEmailCodeRequest(database)", durableEnqueueStart);
+  const directEmailSend = signer.indexOf("await emailService!.send(message)", durableEnqueueStart);
+  assert.ok(durableEnqueueStart >= 0 && durableRequestEvent > durableEnqueueStart);
+  assert.ok(nonDurableRequestEvent > durableEnqueueStart && directEmailSend > nonDurableRequestEvent);
   assert.ok(
     signer.indexOf('event: "signing_link_opened"') >
       signer.indexOf("const payload = signingPayloadSchema.parse"),

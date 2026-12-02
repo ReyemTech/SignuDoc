@@ -652,6 +652,7 @@ const TIMELINE_TONE_MAP: Record<
   created: "accent",
   document_requested: "neutral",
   downloaded: "accent",
+  email_code_requested: "neutral",
   deadline_changed: "neutral",
   declined: "danger",
   email_sent: "neutral",
@@ -1921,6 +1922,8 @@ export function buildTimelineDescription(event: AuditEventRecord): string {
       return `Document requested by ${targetLabel}`;
     case "downloaded":
       return `Successful file download response served to ${targetLabel}`;
+    case "email_code_requested":
+      return `One-time code email requested for ${targetLabel}`;
     case "signed":
       return typeof event.metadata?.part11 === "object" &&
         event.metadata.part11 !== null &&
