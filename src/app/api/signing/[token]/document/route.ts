@@ -43,6 +43,11 @@ export async function GET(
   try {
     const documentObject = await getSigningDocumentForToken(token, {
       database: getDb(),
+      requestHeaders: request.headers,
+      requestMeta: {
+        ipAddress: getClientIpAddress(request.headers),
+        userAgent: request.headers.get("user-agent"),
+      },
       verifiedMethods: verifiedMethodsForRequest(token, request),
     });
     const responseBody = documentObject.body.slice().buffer as ArrayBuffer;

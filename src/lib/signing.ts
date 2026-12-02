@@ -73,6 +73,11 @@ import {
   recordAuditEvent,
   recordEmailSent,
 } from "./services/audit.ts";
+import { recordRequestEvidence } from "./services/request-evidence.ts";
+import {
+  isRequestEvidenceCollectionEnabled,
+  withDocumentHashes,
+} from "./cloudfront-evidence.ts";
 import {
   createLazyEmailService,
   fitsAsAttachments,
@@ -143,6 +148,7 @@ import {
 } from "./signing-steps.ts";
 
 export type SigningRequestMeta = {
+  cloudFrontEvidence?: Record<string, string>;
   ipAddress?: string | null;
   userAgent?: string | null;
 };
@@ -172,6 +178,7 @@ type SigningEnvelopeRow = {
   signatureLevel: "advanced" | "qualified" | "simple";
   signatureProvider: string | null;
   signedPdfKey: string | null;
+  signedPdfSha256: string | null;
   sourcePdfFilename: string;
   sourcePdfHash: string;
   sourcePdfKey: string;
@@ -603,6 +610,7 @@ async function getEnvelopeRow(
           source_pdf_filename AS "sourcePdfFilename",
           source_pdf_size_bytes AS "sourcePdfSizeBytes",
           signed_pdf_key AS "signedPdfKey",
+          signed_pdf_sha256 AS "signedPdfSha256",
           evidence_key AS "evidenceKey",
           source_pdf_hash AS "sourcePdfHash",
           page_count AS "pageCount",
@@ -881,7 +889,7 @@ async function lockSignerForPresentedToken(
 }
 
 async function recordViewedEventOnce(
-  context: Pick<ResolvedSigningContext, "envelope" | "signer">,
+  context: ResolvedSigningContext,
   meta: SigningRequestMeta,
   database: DbPool,
 ): Promise<void> {
@@ -921,10 +929,10 @@ async function recordViewedEventOnce(
         event: "viewed",
         ipAddress: meta.ipAddress ?? null,
         metadata: {
-          signerEmail: context.signer.email,
-          signerId: context.signer.id,
-          signerName: context.signer.name,
-          signerOrder: context.signer.signOrder,
+          ...signerAuditMetadata(context),
+          ...(meta.cloudFrontEvidence
+            ? { cloudFrontEvidence: meta.cloudFrontEvidence }
+            : {}),
         },
         userAgent: meta.userAgent ?? null,
       },
@@ -1116,6 +1124,8 @@ function buildSignedAuditEvent(input: {
   providerSignature?: ProviderSignatureEvidence | null;
   signatureMethods: readonly string[];
   requestMeta: SigningRequestMeta;
+  sourceDocumentSha256: string;
+  signedDocumentSha256?: string | null;
   signer: ReturnType<typeof signerRecordSchema.parse>;
   submittedAt: number;
   timezoneOffsetMinutes: number;
@@ -1132,22 +1142,29 @@ function buildSignedAuditEvent(input: {
     event: approval ? "approved" : "signed",
     id: randomUUID(),
     ipAddress: input.requestMeta.ipAddress ?? null,
-    metadata: {
-      signerEmail: input.signer.email,
-      signerId: input.signer.id,
-      signerName: input.signer.name,
-      signerOrder: input.signer.signOrder,
-      signingStep: signingStepOf(input.signer),
-      ...(approval ? { role: "approver" } : {}),
-      authMethods: [...input.authMethods],
-      signatureMethods: [...input.signatureMethods],
-      timezoneOffsetMinutes: input.timezoneOffsetMinutes,
-      ...(input.embedded ? { embedded: input.embedded } : {}),
-      ...(input.part11 ? { part11: input.part11 } : {}),
-      ...(input.providerSignature
-        ? { providerSignature: input.providerSignature }
-        : {}),
-    },
+    metadata: withDocumentHashes(
+      {
+        signerEmail: input.signer.email,
+        signerId: input.signer.id,
+        signerName: input.signer.name,
+        signerOrder: input.signer.signOrder,
+        signingStep: signingStepOf(input.signer),
+        ...(approval ? { role: "approver" } : {}),
+        authMethods: [...input.authMethods],
+        signatureMethods: [...input.signatureMethods],
+        timezoneOffsetMinutes: input.timezoneOffsetMinutes,
+        ...(input.embedded ? { embedded: input.embedded } : {}),
+        ...(input.part11 ? { part11: input.part11 } : {}),
+        ...(input.providerSignature
+          ? { providerSignature: input.providerSignature }
+          : {}),
+        ...(input.requestMeta.cloudFrontEvidence
+          ? { cloudFrontEvidence: input.requestMeta.cloudFrontEvidence }
+          : {}),
+      },
+      input.sourceDocumentSha256,
+      input.signedDocumentSha256,
+    ),
     userAgent: input.requestMeta.userAgent ?? null,
   };
 }
@@ -1160,6 +1177,8 @@ function buildDeclinedAuditEvent(input: {
   envelopeId: string;
   reason?: string;
   requestMeta: SigningRequestMeta;
+  sourceDocumentSha256: string;
+  signedDocumentSha256?: string | null;
   signer: ReturnType<typeof signerRecordSchema.parse>;
 }): AuditEventRecord {
   return {
@@ -1171,17 +1190,24 @@ function buildDeclinedAuditEvent(input: {
     event: isApprover(input.signer) ? "rejected" : "declined",
     id: randomUUID(),
     ipAddress: input.requestMeta.ipAddress ?? null,
-    metadata: {
-      ...(input.reason ? { reason: input.reason } : {}),
-      signerEmail: input.signer.email,
-      signerId: input.signer.id,
-      signerName: input.signer.name,
-      signerOrder: input.signer.signOrder,
-      signingStep: signingStepOf(input.signer),
-      ...(input.embedded ? { embedded: input.embedded } : {}),
-      ...(isApprover(input.signer) ? { role: "approver" } : {}),
-      authMethods: [...input.authMethods],
-    },
+    metadata: withDocumentHashes(
+      {
+        ...(input.reason ? { reason: input.reason } : {}),
+        signerEmail: input.signer.email,
+        signerId: input.signer.id,
+        signerName: input.signer.name,
+        signerOrder: input.signer.signOrder,
+        signingStep: signingStepOf(input.signer),
+        ...(input.embedded ? { embedded: input.embedded } : {}),
+        ...(isApprover(input.signer) ? { role: "approver" } : {}),
+        authMethods: [...input.authMethods],
+        ...(input.requestMeta.cloudFrontEvidence
+          ? { cloudFrontEvidence: input.requestMeta.cloudFrontEvidence }
+          : {}),
+      },
+      input.sourceDocumentSha256,
+      input.signedDocumentSha256,
+    ),
     userAgent: input.requestMeta.userAgent ?? null,
   };
 }
@@ -1543,12 +1569,16 @@ async function assertSignerChecksPassed(
 }
 
 function signerAuditMetadata(context: ResolvedSigningContext) {
-  return {
-    signerEmail: context.signer.email,
-    signerId: context.signer.id,
-    signerName: context.signer.name,
-    signerOrder: context.signer.signOrder,
-  };
+  return withDocumentHashes(
+    {
+      signerEmail: context.signer.email,
+      signerId: context.signer.id,
+      signerName: context.signer.name,
+      signerOrder: context.signer.signOrder,
+    },
+    context.envelope.sourcePdfHash,
+    context.envelope.signedPdfSha256,
+  );
 }
 
 export type SignerEmailCodeResult = {
@@ -1585,7 +1615,12 @@ export async function sendSignerEmailCode(
   {
     database = getDb(),
     emailService: givenEmailService,
-  }: { database?: DbPool; emailService?: EmailService } = {},
+    requestMeta = {},
+  }: {
+    database?: DbPool;
+    emailService?: EmailService;
+    requestMeta?: SigningRequestMeta;
+  } = {},
 ): Promise<SignerEmailCodeResult> {
   const durable = isDurableJobsEnabled();
   const emailService =
@@ -1762,6 +1797,12 @@ export async function sendSignerEmailCode(
       {
         envelopeId: context.envelope.id,
         messageId: delivery.messageId,
+        metadata: {
+          ...signerAuditMetadata(context),
+          ...(requestMeta.cloudFrontEvidence
+            ? { cloudFrontEvidence: requestMeta.cloudFrontEvidence }
+            : {}),
+        },
         recipient: context.signer.email,
         signerId: context.signer.id,
         template: "signing_code",
@@ -1830,6 +1871,9 @@ export async function verifySignerCheck(
             ...signerAuditMetadata(context),
             locked: result.locked,
             method: parsed.method,
+            ...(requestMeta.cloudFrontEvidence
+              ? { cloudFrontEvidence: requestMeta.cloudFrontEvidence }
+              : {}),
           },
           userAgent: requestMeta.userAgent ?? null,
         },
@@ -1929,7 +1973,13 @@ export async function verifySignerCheck(
       envelopeId: context.envelope.id,
       event: passed ? "verified" : "verification_failed",
       ipAddress: requestMeta.ipAddress ?? null,
-      metadata: { ...signerAuditMetadata(context), method: parsed.method },
+      metadata: {
+        ...signerAuditMetadata(context),
+        method: parsed.method,
+        ...(requestMeta.cloudFrontEvidence
+          ? { cloudFrontEvidence: requestMeta.cloudFrontEvidence }
+          : {}),
+      },
       userAgent: requestMeta.userAgent ?? null,
     },
     database,
@@ -2106,6 +2156,9 @@ export async function recordSignerConsent(
         ipAddress: requestMeta.ipAddress ?? null,
         metadata: {
           ...signerAuditMetadata(context),
+          ...(requestMeta.cloudFrontEvidence
+            ? { cloudFrontEvidence: requestMeta.cloudFrontEvidence }
+            : {}),
           disclosureVersion,
           // The built-in words are known from their version. A custom
           // disclosure can be changed or taken away later, so the words the
@@ -2257,9 +2310,11 @@ export async function getSigningPayloadForToken(
   {
     database = getDb(),
     requestMeta = {},
+    requestHeaders,
     verifiedMethods = [],
   }: {
     database?: DbPool;
+    requestHeaders?: Headers;
     requestMeta?: SigningRequestMeta;
     verifiedMethods?: readonly SignerCheckMethod[];
   } = {},
@@ -2336,7 +2391,7 @@ export async function getSigningPayloadForToken(
       })),
   );
 
-  return signingPayloadSchema.parse({
+  const payload = signingPayloadSchema.parse({
     consentUrl: getSigningConsentUrl(token),
     fieldFitUrl: getSigningFieldFitUrl(token),
     consentedAt: checkState.consentedAt,
@@ -2389,6 +2444,28 @@ export async function getSigningPayloadForToken(
     submitUrl: getSigningSubmitUrl(token),
     visibleFields,
   });
+
+  if (requestHeaders && isRequestEvidenceCollectionEnabled()) {
+    await recordAuditEvent(
+      {
+        actorEmail: context.signer.email,
+        actorType: "signer",
+        envelopeId: context.envelope.id,
+        event: "signing_link_opened",
+        ipAddress: requestMeta.ipAddress ?? null,
+        metadata: {
+          ...signerAuditMetadata(context),
+          ...(requestMeta.cloudFrontEvidence
+            ? { cloudFrontEvidence: requestMeta.cloudFrontEvidence }
+            : {}),
+        },
+        userAgent: requestMeta.userAgent ?? null,
+      },
+      database,
+    );
+  }
+
+  return payload;
 }
 
 /**
@@ -2453,7 +2530,13 @@ async function reauthenticatePart11Signer(
         envelopeId: context.envelope.id,
         event: "reauthentication_failed",
         ipAddress: requestMeta.ipAddress ?? null,
-        metadata: { ...signerAuditMetadata(context), locked: result.locked },
+        metadata: {
+          ...signerAuditMetadata(context),
+          locked: result.locked,
+          ...(requestMeta.cloudFrontEvidence
+            ? { cloudFrontEvidence: requestMeta.cloudFrontEvidence }
+            : {}),
+        },
         userAgent: requestMeta.userAgent ?? null,
       },
       database,
@@ -3131,6 +3214,8 @@ async function submitSigningOnce(
       envelopeId: context.envelope.id,
       part11: part11Signature,
       providerSignature: providerSignature?.evidence ?? null,
+      sourceDocumentSha256: context.envelope.sourcePdfHash,
+      signedDocumentSha256: context.envelope.signedPdfSha256,
       signatureMethods: [
         ...new Set(
           [...fieldUpdates.values()]
@@ -3896,6 +3981,8 @@ async function declineSigningOnce(
     envelopeId: context.envelope.id,
     reason: declineReason,
     requestMeta,
+    sourceDocumentSha256: context.envelope.sourcePdfHash,
+    signedDocumentSha256: context.envelope.signedPdfSha256,
     signer: context.signer,
   });
   const storageIdentity = {
@@ -4212,8 +4299,12 @@ export async function getSigningDocumentForToken(
   {
     database = getDb(),
     verifiedMethods = [],
+    requestHeaders,
+    requestMeta,
   }: {
     database?: DbPool;
+    requestHeaders?: Headers;
+    requestMeta?: SigningRequestMeta;
     verifiedMethods?: readonly SignerCheckMethod[];
   } = {},
 ) {
@@ -4222,5 +4313,31 @@ export async function getSigningDocumentForToken(
   await assertSignerChecksPassed(context, verifiedMethods, database);
   const storageService = createStorageService();
 
-  return storageService.getObject(context.envelope.sourcePdfKey);
+  const document = await storageService.getObject(
+    context.envelope.sourcePdfKey,
+  );
+
+  if (requestHeaders) {
+    await recordRequestEvidence({
+      actorEmail: context.signer.email,
+      actorType: "signer",
+      database,
+      envelopeId: context.envelope.id,
+      event: "document_requested",
+      headers: requestHeaders,
+      ipAddress: requestMeta?.ipAddress,
+      metadata: {
+        sourceDocumentSha256: context.envelope.sourcePdfHash,
+        ...(context.envelope.signedPdfSha256
+          ? {
+              signedDocumentSha256: context.envelope.signedPdfSha256,
+            }
+          : {}),
+        signerId: context.signer.id,
+      },
+      userAgent: requestMeta?.userAgent,
+    });
+  }
+
+  return document;
 }

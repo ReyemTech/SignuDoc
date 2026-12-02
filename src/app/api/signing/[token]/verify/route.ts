@@ -12,6 +12,7 @@ import {
   getRequestUserAgent,
 } from "@/lib/security/request";
 import { hashOpaqueToken } from "@/lib/services/opaque-tokens";
+import { enabledCloudFrontEvidence } from "@/lib/cloudfront-evidence";
 import {
   buildVerificationCookieValue,
   verificationCookieName,
@@ -55,6 +56,7 @@ export async function POST(request: Request, context: VerifyRouteContext) {
       {
         database: getDb(),
         requestMeta: {
+          cloudFrontEvidence: enabledCloudFrontEvidence(request.headers),
           ipAddress: getClientIpAddress(request.headers),
           userAgent: getRequestUserAgent(request.headers),
         },

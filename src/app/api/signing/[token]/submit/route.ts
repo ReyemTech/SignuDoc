@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 
 import { getDb } from "@/lib/db/connection";
+import { enabledCloudFrontEvidence } from "@/lib/cloudfront-evidence";
 import {
   verificationRequiredResponse,
   verifiedMethodsForRequest,
@@ -51,6 +52,7 @@ export async function POST(
       database: getDb(),
       verifiedMethods: verifiedMethodsForRequest(token, request),
       requestMeta: {
+        cloudFrontEvidence: enabledCloudFrontEvidence(request.headers),
         ipAddress: getClientIpAddress(request.headers),
         userAgent: getRequestUserAgent(request.headers),
       },

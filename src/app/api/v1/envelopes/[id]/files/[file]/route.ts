@@ -2,6 +2,8 @@ import { apiError } from "@/lib/api/http";
 import { handleApi } from "@/lib/api/route";
 import { createDownloadResponse } from "@/lib/download-response";
 import { getSenderEnvelopeDownload } from "@/lib/downloads";
+import { getClientIpAddress } from "@/lib/security/request";
+import { recordRequestEvidence } from "@/lib/services/request-evidence";
 
 type Context = { params: Promise<{ file: string; id: string }> };
 
@@ -30,9 +32,28 @@ export async function GET(request: Request, context: Context) {
         );
       }
 
-      return createDownloadResponse(
-        await getSenderEnvelopeDownload(actor.userId, id, type),
-      );
+      const download = await getSenderEnvelopeDownload(actor.userId, id, type);
+      const response = await createDownloadResponse(download);
+
+      if (response.ok) {
+        await recordRequestEvidence({
+          actorType: "sender",
+          envelopeId: download.envelopeId,
+          event: "downloaded",
+          headers: request.headers,
+          ipAddress: getClientIpAddress(request.headers),
+          metadata: {
+            fileSha256: download.fileSha256 ?? null,
+            fileType: download.fileType,
+            signedDocumentSha256: download.signedDocumentSha256 ?? null,
+            sourceDocumentSha256: download.sourceDocumentSha256,
+            viewerUserId: actor.userId,
+          },
+          userAgent: request.headers.get("user-agent"),
+        });
+      }
+
+      return response;
     },
   );
 }

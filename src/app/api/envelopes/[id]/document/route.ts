@@ -11,6 +11,7 @@ import { logRouteError } from "@/lib/security/logging";
 import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
 import { buildContentDisposition } from "@/lib/services/storage";
 import { recordSystemAuditEvent } from "@/lib/services/system-audit";
+import { recordRequestEvidence } from "@/lib/services/request-evidence";
 
 type EnvelopeDocumentRouteContext = {
   params: Promise<{
@@ -66,7 +67,7 @@ export async function GET(
 
     const responseBody = document.body.slice().buffer as ArrayBuffer;
 
-    return new Response(responseBody, {
+    const response = new Response(responseBody, {
       headers: {
         "cache-control": "private, no-store",
         "content-disposition": buildContentDisposition(
@@ -79,6 +80,23 @@ export async function GET(
       },
       status: 200,
     });
+
+    await recordRequestEvidence({
+      actorEmail: session.user.email,
+      actorType: "sender",
+      envelopeId: id,
+      event: "document_requested",
+      headers: request.headers,
+      ipAddress: getClientIpAddress(request.headers),
+      metadata: {
+        fileType: "original",
+        sourceDocumentSha256: document.sourcePdfSha256,
+        viewerUserId: session.user.id,
+      },
+      userAgent: request.headers.get("user-agent"),
+    });
+
+    return response;
   } catch (error) {
     if (error instanceof EnvelopeDocumentAccessError) {
       return NextResponse.json(

@@ -13,6 +13,7 @@ import { resolveEnvelopeViewerAccess } from "@/lib/envelope-access";
 import { logRouteError } from "@/lib/security/logging";
 import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
 import { recordSystemAuditEvent } from "@/lib/services/system-audit";
+import { recordRequestEvidence } from "@/lib/services/request-evidence";
 
 type EnvelopeDownloadRouteContext = {
   params: Promise<{
@@ -78,7 +79,28 @@ export async function GET(
       });
     }
 
-    return await createDownloadResponse(download);
+    const response = await createDownloadResponse(download);
+
+    if (response.ok) {
+      await recordRequestEvidence({
+        actorEmail: session.user.email,
+        actorType: "sender",
+        envelopeId: download.envelopeId,
+        event: "downloaded",
+        headers: request.headers,
+        ipAddress: getClientIpAddress(request.headers),
+        metadata: {
+          fileSha256: download.fileSha256 ?? null,
+          fileType: download.fileType,
+          signedDocumentSha256: download.signedDocumentSha256 ?? null,
+          sourceDocumentSha256: download.sourceDocumentSha256,
+          viewerUserId: session.user.id,
+        },
+        userAgent: request.headers.get("user-agent"),
+      });
+    }
+
+    return response;
   } catch (error) {
     if (error instanceof ZodError) {
       const issue = error.issues[0];

@@ -24,6 +24,10 @@ import { hasSharedSigningStep, signingStepOf } from "../signing-steps.ts";
 import { describeSignerCorrectedEvent } from "./audit.ts";
 import { isCapturedMessageId } from "./captured-email.ts";
 import { canonicalJson } from "../utils/canonical-json.ts";
+import {
+  auditEventDisplayLabel,
+  redactEvidenceMetadataForRecipients,
+} from "../cloudfront-evidence.ts";
 import { normalizedRectToPdfRect } from "../utils/pdf-coords.ts";
 import { embedTextFaces, type TextFace } from "./pdf-fonts.ts";
 import {
@@ -164,7 +168,9 @@ function redactAuditEventMetadataForRecipients(
     return null;
   }
 
-  const nextMetadata = { ...metadata };
+  const nextMetadata = {
+    ...(redactEvidenceMetadataForRecipients(metadata) ?? {}),
+  };
 
   delete nextMetadata.signerEmail;
   // Who an email went to is another party's address.
@@ -1968,7 +1974,9 @@ function buildAuditCertificateContent(input: {
   for (const event of auditEvents) {
     const actorLabel = describeAuditActor(event);
     const eventLabel =
-      event.event === "signer_corrected" ? "Signer corrected" : event.event;
+      event.event === "signer_corrected"
+        ? "Signer corrected"
+        : auditEventDisplayLabel(event.event);
 
     events.push({
       actor: actorLabel,
@@ -2249,8 +2257,16 @@ function describeSignerEvidence(
 function describeEventEvidence(event: AuditEventRecord): string[] {
   const details: string[] = [];
   const metadata = event.metadata ?? {};
+  const hasRequestEvidence =
+    metadata.requestEvidenceRecorded === true ||
+    (typeof metadata.cloudFrontEvidence === "object" &&
+      metadata.cloudFrontEvidence !== null);
 
-  if (event.ipAddress || event.userAgent) {
+  if (hasRequestEvidence) {
+    details.push(
+      "Server request evidence is available in the authorized audit export.",
+    );
+  } else if (event.ipAddress || event.userAgent) {
     details.push(
       [
         event.ipAddress ? `IP ${event.ipAddress}` : null,

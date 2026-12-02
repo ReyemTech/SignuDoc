@@ -14,6 +14,7 @@ import {
 } from "@/lib/security/route-controls";
 import { getClientIpAddress } from "@/lib/security/request";
 import { resolveAppUrl } from "@/lib/utils/env";
+import { recordRequestEvidence } from "@/lib/services/request-evidence";
 
 // Public download route for recipient email links only.
 // Sender downloads must go through the authenticated /api/envelopes/[id]/download route.
@@ -55,8 +56,27 @@ export async function GET(
     const download = await getPublicEnvelopeDownloadForToken(token, {
       database: getDb(),
     });
+    const response = await createDownloadResponse(download);
 
-    return await createDownloadResponse(download);
+    if (response.ok) {
+      await recordRequestEvidence({
+        actorType: "signer",
+        envelopeId: download.envelopeId,
+        event: "downloaded",
+        headers: request.headers,
+        ipAddress: getClientIpAddress(request.headers),
+        metadata: {
+          fileSha256: download.fileSha256 ?? null,
+          fileType: download.fileType,
+          signedDocumentSha256: download.signedDocumentSha256 ?? null,
+          signerId: download.signerId ?? null,
+          sourceDocumentSha256: download.sourceDocumentSha256,
+        },
+        userAgent: request.headers.get("user-agent"),
+      });
+    }
+
+    return response;
   } catch (error) {
     // The page there offers to email fresh links to the signer.
     if (error instanceof ExpiredDownloadLinkError) {

@@ -16,6 +16,8 @@
 // email addresses and IP addresses in its function logs. Security lines
 // are always written.
 
+import { stripCloudFrontEvidence } from "../cloudfront-evidence.ts";
+
 type SecurityLogLevel = "error" | "info" | "warn";
 
 type SecurityLogInput = {
@@ -119,6 +121,13 @@ export type AuditLogRecord = {
   userAgent: string | null;
 };
 
+/** Detailed request evidence belongs in the authorized audit export only. */
+export function auditLogMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | null {
+  return stripCloudFrontEvidence(metadata);
+}
+
 export function isAuditLogEnabled(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
@@ -131,6 +140,14 @@ export function logAuditRecord(record: AuditLogRecord): void {
     return;
   }
 
+  const containsDetailedRequestEvidence =
+    record.event === "document_requested" ||
+    record.event === "downloaded" ||
+    record.event === "signing_link_opened" ||
+    (typeof record.metadata === "object" &&
+      record.metadata !== null &&
+      "cloudFrontEvidence" in record.metadata);
+
   try {
     console.info(
       toLogLine({
@@ -140,16 +157,18 @@ export function logAuditRecord(record: AuditLogRecord): void {
         envelopeId: record.envelopeId ?? null,
         event: record.event,
         id: record.id,
-        ipAddress: record.ipAddress,
+        ipAddress: containsDetailedRequestEvidence ? null : record.ipAddress,
         level: "info",
-        metadata: record.metadata ?? null,
+        metadata: auditLogMetadata(
+          record.metadata as Record<string, unknown> | null,
+        ),
         occurredAt: new Date(record.createdAt * 1000).toISOString(),
         rowHash: record.rowHash,
         sequence: record.sequence,
         targetUserId: record.targetUserId ?? null,
         trail: record.trail,
         type: "audit",
-        userAgent: record.userAgent,
+        userAgent: containsDetailedRequestEvidence ? null : record.userAgent,
       }),
     );
   } catch {

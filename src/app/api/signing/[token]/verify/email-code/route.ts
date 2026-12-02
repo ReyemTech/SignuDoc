@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { getDb } from "@/lib/db/connection";
+import { enabledCloudFrontEvidence } from "@/lib/cloudfront-evidence";
 import { logRouteError } from "@/lib/security/logging";
 import {
   applyPublicLinkRateLimit,
@@ -38,7 +39,12 @@ export async function POST(request: Request, context: EmailCodeRouteContext) {
 
   try {
     return NextResponse.json(
-      await sendSignerEmailCode(token, { database: getDb() }),
+      await sendSignerEmailCode(token, {
+        database: getDb(),
+        requestMeta: {
+          cloudFrontEvidence: enabledCloudFrontEvidence(request.headers),
+        },
+      }),
       { headers: NO_STORE },
     );
   } catch (error) {

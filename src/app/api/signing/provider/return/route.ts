@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { getDb } from "@/lib/db/connection";
+import { enabledCloudFrontEvidence } from "@/lib/cloudfront-evidence";
 import { resolveProviderReturnUrl } from "@/lib/provider-return-redirect";
 import {
   ProviderSigningError,
@@ -77,6 +78,7 @@ export async function GET(request: Request) {
     const next = await resumeProviderSigning(state, url.searchParams, {
       database: getDb(),
       requestMeta: {
+        cloudFrontEvidence: enabledCloudFrontEvidence(request.headers),
         ipAddress: getClientIpAddress(request.headers),
         userAgent: getRequestUserAgent(request.headers),
       },
