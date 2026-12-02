@@ -154,9 +154,7 @@ function createFakeRetentionPool(
       return queryResult([]);
     }
 
-    if (
-      sql.includes("to_jsonb(envelopes)->>'finalization_pending'='true'")
-    ) {
+    if (sql.includes("to_jsonb(envelopes)->>'finalization_pending'='true'")) {
       return queryResult([]);
     }
 
@@ -682,6 +680,19 @@ test("with both set, either secret works", () => {
     "authorized",
   );
   assert.equal(identifyRetentionCaller("Bearer wrong", env), "denied");
+});
+
+test("STRICT_SECRETS in production refuses the cleanup without a secret", () => {
+  const production = {
+    BETTER_AUTH_SECRET: "s".repeat(40),
+    NODE_ENV: "production",
+  };
+
+  assert.equal(
+    identifyRetentionCaller(null, { ...production, STRICT_SECRETS: "1" }),
+    "denied",
+  );
+  assert.equal(identifyRetentionCaller(null, production), "anonymous");
 });
 
 test("retentionSweepFailed flags account, draft, finished envelope, and pending file retry failures", () => {

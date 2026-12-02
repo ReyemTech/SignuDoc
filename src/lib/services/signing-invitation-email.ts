@@ -11,6 +11,11 @@ type SigningInvitationEmailInput = {
   /** The envelope's deadline, when it has one. */
   expiresAt?: number | null;
   durable?: boolean;
+  /**
+   * Sent in Part 11 mode: the signer opens it with their own account, so
+   * the email must not say no account is needed.
+   */
+  part11?: boolean;
   /** An approver is asked to approve, not to sign. A signer by default. */
   role?: "approver" | "signer";
   senderName: string;
@@ -49,6 +54,20 @@ export function describeRequestedAction(
       };
 }
 
+/**
+ * The line about accounts. An ordinary envelope needs none. A Part 11
+ * envelope is opened with the signer's own account (docs/part11, SIG-01).
+ */
+export function buildAccountLine(
+  productName: string,
+  accountLine: string,
+  part11 = false,
+): string {
+  return part11
+    ? `You will be asked for the email address and password of your own ${productName} account to ${accountLine}.`
+    : `You do not need a ${productName} account to ${accountLine}.`;
+}
+
 export function buildSigningInvitationEmail(
   input: SigningInvitationEmailInput,
 ): TransactionalEmailMessage {
@@ -56,6 +75,11 @@ export function buildSigningInvitationEmail(
   const action = describeRequestedAction(input.role);
   const subject = emailSubject`${input.senderName} requested your ${action.noun} on "${input.envelopeTitle}"`;
   const deadlineLine = buildDeadlineLine(input.expiresAt, input.durable);
+  const accountLine = buildAccountLine(
+    productName,
+    action.accountLine,
+    input.part11,
+  );
   const textBody = [
     `Hi ${input.signerName},`,
     "",
@@ -65,7 +89,7 @@ export function buildSigningInvitationEmail(
     input.signingUrl,
     ...(deadlineLine ? ["", deadlineLine] : []),
     "",
-    `You do not need a ${productName} account to ${action.accountLine}.`,
+    accountLine,
     "If you receive a newer invitation or reminder link, use the newest one.",
   ].join("\n");
   const htmlBody = [
@@ -73,7 +97,7 @@ export function buildSigningInvitationEmail(
     `<p>${escapeHtml(input.senderName)} sent you &ldquo;${escapeHtml(input.envelopeTitle)}&rdquo; through ${escapeHtml(productName)}.</p>`,
     `<p><a href="${escapeHtml(input.signingUrl)}">${escapeHtml(action.linkText)}</a></p>`,
     deadlineLine ? `<p>${escapeHtml(deadlineLine)}</p>` : "",
-    `<p>You do not need a ${escapeHtml(productName)} account to ${action.accountLine}.</p>`,
+    `<p>${escapeHtml(accountLine)}</p>`,
     "<p>If you receive a newer invitation or reminder link, use the newest one.</p>",
   ].join("");
   const legalFooter = withUserEmailLegalFooter(

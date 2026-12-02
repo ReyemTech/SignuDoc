@@ -325,11 +325,35 @@ To close the route, set a secret. A caller then has to send `Authorization: Bear
 - `CRON_SECRET` is the one to use on Vercel, because Vercel sends it on its own cron calls.
 - `RETENTION_JOB_SECRET` does the same for a scheduler of your own. On Vercel, a deployment that sets only this one turns Vercel's cron call away, so store the secret as `CRON_SECRET` there instead.
 
+## Strict mode
+
+By default a new install needs nothing typed in: the site's secret comes from the database password, and the `/api/internal/*` routes look after themselves when no `CRON_SECRET` is set. That suits a quick start. For a production install that holds real documents, turn on strict mode with `STRICT_SECRETS=1`:
+
+- The app refuses to run in production without `BETTER_AUTH_SECRET`, at least 32 characters (`openssl rand -hex 32`). A database dump plus the database password can then no longer unlock the two-step keys, the webhook secrets and the seal key.
+- The `/api/internal/*` routes (cleanup, backup, webhooks) refuse any call without `CRON_SECRET`, so set `CRON_SECRET` too. Vercel then sends it by itself on its cron calls.
+
+Set both values before you turn the switch on. On an install that already runs, `BETTER_AUTH_SECRET` replaces the secret derived until now, so plan the change in one step: clear everyone's two-step setup in the same step (see Two-step sign-in), expect a new seal key (PDFs sealed before still verify, under the old certificate), and add the webhook endpoints again.
+
+Behind your own reverse proxy, away from Vercel, also set `CLIENT_IP_HEADER` (see [The visitor's address away from Vercel](#the-visitors-address-away-from-vercel)). Without it, a visitor can forge the address that the rate limits and the audit trail record.
+
 ## Rate limits
 
 Sign-in, sign-up, password reset, the signing pages, uploads and sending are rate limited per visitor. The counts are kept in the `rate_limits` table in Postgres, so they hold across every instance of the app. On Vercel the visitor's address is read from the header Vercel sets itself, which a visitor cannot forge. If the database cannot be reached, each instance falls back to counting in its own memory.
 
 Off Vercel, `X-Forwarded-For` is read from the right, skipping private-network addresses. If your proxy chain appends addresses after the visitor address, set `TRUSTED_PROXY_HOPS` to the number of those trusted proxies, including private addresses; the app then selects the address just before them. Leave it unset to keep the default private-address filtering. Set it only when the app is reachable through that known proxy chain, and verify the address with a real request before relying on it for rate limits or audit records. If the proxy path omits the visitor address entirely, no hop count can recover it. The app must not be reachable around a proxy that is trusted to overwrite or append these headers.
+
+### The visitor's address away from Vercel
+
+The same address goes into the audit trail with each signature, so it matters that a visitor cannot choose it. Away from Vercel, the app can only learn it from a header your reverse proxy sets, so tell it which one:
+
+- `CLIENT_IP_HEADER`: the header your proxy writes the visitor's address to, replacing whatever the visitor sent. For example `x-real-ip` with nginx's `proxy_set_header X-Real-IP $remote_addr;`, or `cf-connecting-ip` behind Cloudflare.
+- `TRUSTED_PROXIES`: only with `CLIENT_IP_HEADER=x-forwarded-for`. A comma-separated list of your proxies' addresses or CIDR ranges, such as `10.0.0.0/8`. The list is read from its end, passing over these, and the first address left is the visitor. Without it, an X-Forwarded-For holding more than one address is not trusted at all.
+
+Set them, and no other header is read. A value that is not a header name, or a proxy entry that is not an address or range, stops the app with a message rather than being ignored.
+
+Left unset, the app guesses from X-Forwarded-For, CF-Connecting-IP and X-Real-IP in turn, as earlier versions did, and logs a warning once in production. A visitor can send those headers too, so they can then dodge the rate limits and put an address of their choosing in the audit trail. Set `CLIENT_IP_HEADER` on every self-hosted install that faces the internet.
+
+For compatibility, when `CLIENT_IP_HEADER` is unset, existing installs may use `TRUSTED_PROXY_HOPS` to select an exact number of rightmost proxy entries in `X-Forwarded-For`. Set it only when the app is reachable through that known proxy chain. `CLIENT_IP_HEADER` takes precedence when both are set. New installs should use `CLIENT_IP_HEADER` and, for `X-Forwarded-For`, `TRUSTED_PROXIES`.
 
 The route-specific PDF read and signing submission limits are shared by the signing link, regardless of the visitor's address. An additional aggregate public-link limit applies per visitor address when one is available; if the app cannot determine an address, it skips that aggregate limit instead of grouping all visitors under one `unknown` address. Other route limits remain scoped to their documented visitor or resource keys.
 
@@ -371,6 +395,8 @@ Away from Vercel, a few things Vercel does for you are yours to set:
 - Files are kept on the machine's disk under `.data/storage` (`STORAGE_LOCAL_DIR` changes where), so that disk must survive restarts. To use a Vercel Blob store from elsewhere, set `BLOB_READ_WRITE_TOKEN`.
 - Leave `EMAIL_DRIVER` unset. The capture driver is for development only.
 - `EMAIL_CAPTURE_DIR`, only when `EMAIL_DRIVER=capture`, changes where captured email JSON files are written. The capture driver is disabled on public production deployments.
+- `CLIENT_IP_HEADER`, and `TRUSTED_PROXIES` with X-Forwarded-For, to match your reverse proxy. See [The visitor's address away from Vercel](#the-visitors-address-away-from-vercel).
+- `TRUSTED_PROXY_HOPS`, for compatibility when `CLIENT_IP_HEADER` is unset and a known proxy chain appends addresses to `X-Forwarded-For`.
 
 Self-hosted operators are responsible for:
 

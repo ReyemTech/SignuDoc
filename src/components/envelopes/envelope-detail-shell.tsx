@@ -25,6 +25,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { describeFilesToKeep, keepPronoun } from "@/lib/files-to-keep";
 import type {
   EnvelopeDetailData,
   EnvelopeDetailTimelineItem,
@@ -793,7 +794,7 @@ export function EnvelopeDetailShell({
             <p className="text-(--secondary)">
               {canDeleteFinished
                 ? `${scheduledDeletion.requestedByEmail} asked for it. Any administrator can cancel until then.`
-                : `An administrator (${scheduledDeletion.requestedByEmail}) asked for it. Download the signed PDF and the certificate before then if you need to keep them.`}
+                : `An administrator (${scheduledDeletion.requestedByEmail}) asked for it. Download ${describeFilesToKeep(record.status)} before then if you need to keep ${keepPronoun(record.status)}.`}
             </p>
             {scheduledDeletion.reason ? (
               <p className="text-(--secondary)">
@@ -1145,7 +1146,7 @@ export function EnvelopeDetailShell({
           confirmDisabled={record.part11 && deleteReason.trim().length === 0}
           confirmLabel="Schedule deletion"
           description={[
-            "The envelope, its signed PDF, its certificate and its audit trail will be deleted for good in 14 days. Download links already sent to signers will stop working then.",
+            `The envelope, ${record.status === "completed" ? "its signed PDF, its certificate" : "its certificate"} and its audit trail will be deleted for good in 14 days. Download links already sent to signers will stop working then.`,
             ...(isOwnEnvelope
               ? []
               : [

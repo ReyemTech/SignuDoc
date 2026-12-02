@@ -236,7 +236,8 @@ function DeliveryList({
             </span>
             <span className="text-(--secondary)">
               {formatTime(delivery.createdAt)}
-              {delivery.attempts > 1
+              {/* A test is sent once. Tests sent before 0.9.5 stored 8 here. */}
+              {delivery.attempts > 1 && delivery.eventType !== "webhook.test"
                 ? `, ${String(delivery.attempts)} tries`
                 : ""}
               {delivery.lastStatusCode !== null

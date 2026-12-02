@@ -6,6 +6,7 @@ import type { DbPool } from "./db/connection.ts";
 import {
   checkSigningCredentials,
   describePart11SignerProblem,
+  describePart11TemplateProblem,
   describeSigningCredentialFailure,
   MAX_SIGNING_PASSWORD_ATTEMPTS,
 } from "./part11.ts";
@@ -419,4 +420,18 @@ test("describeSigningCredentialFailure covers locked and wrong-credential messag
     describeSigningCredentialFailure({ attemptsLeft: 3, locked: false }),
     /3 tries are left/,
   );
+});
+
+test("a template saved before Part 11 mode can't go out with approvers or a shared step", () => {
+  assert.match(
+    describePart11TemplateProblem([{ kind: "approver" }, { kind: "signer" }]) ??
+      "",
+    /no approvers/,
+  );
+  assert.match(
+    describePart11TemplateProblem([{ step: 1 }, { step: 1 }]) ?? "",
+    /one signer after another/,
+  );
+  assert.equal(describePart11TemplateProblem([{ step: 1 }, { step: 2 }]), null);
+  assert.equal(describePart11TemplateProblem([{}, {}]), null);
 });
