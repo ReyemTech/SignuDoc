@@ -288,6 +288,14 @@ test("the sender-authorized envelope timeline exposes expandable request evidenc
     resolve(sourceRoot, "app/(app)/envelopes/[id]/page.tsx"),
     "utf8",
   );
+  const signingPage = await readFile(
+    resolve(sourceRoot, "app/sign/[token]/page.tsx"),
+    "utf8",
+  );
+  const embedSigningPage = await readFile(
+    resolve(sourceRoot, "app/embed/sign/[token]/page.tsx"),
+    "utf8",
+  );
   const shell = await readFile(
     resolve(sourceRoot, "components/envelopes/envelope-detail-shell.tsx"),
     "utf8",
@@ -323,6 +331,14 @@ test("the sender-authorized envelope timeline exposes expandable request evidenc
   assert.match(signingLinkRoute, /requestHeaders: request\.headers/);
   assert.match(emailCodeRoute, /requestHeaders: request\.headers/);
   assert.match(signer, /event: "email_code_requested"/);
+  for (const entryPage of [signingPage, embedSigningPage]) {
+    assert.match(entryPage, /const requestHeaders = await headers\(\)/);
+    assert.match(entryPage, /requestHeaders,\s*requestMeta:/);
+    assert.match(
+      entryPage,
+      /cloudFrontEvidence: enabledCloudFrontEvidence\(requestHeaders\)/,
+    );
+  }
   const domain = await readFile(
     resolve(sourceRoot, "lib/types/domain.ts"),
     "utf8",
@@ -347,12 +363,29 @@ test("the sender-authorized envelope timeline exposes expandable request evidenc
   assert.match(envelopes, /email_code_requested: "neutral"/);
   assert.match(envelopes, /case "email_code_requested"/);
   assert.match(logging, /record\.event === "email_code_requested"/);
-  const durableEnqueueStart = signer.indexOf("enqueueEmail(", signer.indexOf("export async function sendSignerEmailCode"));
-  const durableRequestEvent = signer.indexOf("await recordEmailCodeRequest(tx)", durableEnqueueStart);
-  const nonDurableRequestEvent = signer.indexOf("await recordEmailCodeRequest(database)", durableEnqueueStart);
-  const directEmailSend = signer.indexOf("await emailService!.send(message)", durableEnqueueStart);
-  assert.ok(durableEnqueueStart >= 0 && durableRequestEvent > durableEnqueueStart);
-  assert.ok(nonDurableRequestEvent > durableEnqueueStart && directEmailSend > nonDurableRequestEvent);
+  const durableEnqueueStart = signer.indexOf(
+    "enqueueEmail(",
+    signer.indexOf("export async function sendSignerEmailCode"),
+  );
+  const durableRequestEvent = signer.indexOf(
+    "await recordEmailCodeRequest(tx)",
+    durableEnqueueStart,
+  );
+  const nonDurableRequestEvent = signer.indexOf(
+    "await recordEmailCodeRequest(database)",
+    durableEnqueueStart,
+  );
+  const directEmailSend = signer.indexOf(
+    "await emailService!.send(message)",
+    durableEnqueueStart,
+  );
+  assert.ok(
+    durableEnqueueStart >= 0 && durableRequestEvent > durableEnqueueStart,
+  );
+  assert.ok(
+    nonDurableRequestEvent > durableEnqueueStart &&
+      directEmailSend > nonDurableRequestEvent,
+  );
   assert.ok(
     signer.indexOf('event: "signing_link_opened"') >
       signer.indexOf("const payload = signingPayloadSchema.parse"),

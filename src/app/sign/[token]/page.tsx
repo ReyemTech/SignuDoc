@@ -2,6 +2,7 @@ import { cookies, headers } from "next/headers";
 
 import { SigningShell } from "@/components/signing/signing-shell";
 import { getDb } from "@/lib/db/connection";
+import { enabledCloudFrontEvidence } from "@/lib/cloudfront-evidence";
 import {
   getClientIpAddress,
   getRequestUserAgent,
@@ -49,7 +50,9 @@ export default async function SignPage({
 
     record = await getSigningPayloadForToken(token, {
       database: getDb(),
+      requestHeaders,
       requestMeta: {
+        cloudFrontEvidence: enabledCloudFrontEvidence(requestHeaders),
         ipAddress: getClientIpAddress(requestHeaders),
         userAgent: getRequestUserAgent(requestHeaders),
       },
