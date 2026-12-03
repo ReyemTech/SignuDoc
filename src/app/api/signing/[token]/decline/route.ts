@@ -13,6 +13,7 @@ import {
   declineSigningForToken,
 } from "@/lib/signing";
 import { logRouteError } from "@/lib/security/logging";
+import { enabledCloudFrontEvidence } from "@/lib/cloudfront-evidence";
 import {
   applyPublicLinkRateLimit,
   buildRateLimitKey,
@@ -55,6 +56,7 @@ export async function POST(
       database: getDb(),
       verifiedMethods: verifiedMethodsForRequest(token, request),
       requestMeta: {
+        cloudFrontEvidence: enabledCloudFrontEvidence(request.headers),
         ipAddress: getClientIpAddress(request.headers),
         userAgent: getRequestUserAgent(request.headers),
       },

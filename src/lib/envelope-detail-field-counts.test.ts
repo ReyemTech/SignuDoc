@@ -14,6 +14,7 @@ import type {
   FieldType,
   RecipientRole,
 } from "./types/domain.ts";
+import type { AuditEventRecord } from "./schemas/envelope.ts";
 
 // Regression tests for issue #209: envelope detail signer summaries must count
 // Date and Name fields (matching Place fields and Review) without disturbing
@@ -75,6 +76,7 @@ function queryResult<T>(rows: T[]): QueryResult {
 }
 
 function createMockDetailDb(input: {
+  auditEvents?: AuditEventRecord[];
   fields: MockField[];
   signers: MockSigner[];
   status: EnvelopeStatus;
@@ -108,11 +110,11 @@ function createMockDetailDb(input: {
   };
 
   const database = {
-    async query(text: string) {
+    async query(text: string, values?: unknown[]) {
       const sql = text.replace(/\s+/g, " ").trim();
 
       if (sql.includes("FROM envelopes WHERE id = $1 AND user_id = $2")) {
-        return queryResult([envelope]);
+        return queryResult(values?.[1] === userId ? [envelope] : []);
       }
 
       if (
@@ -131,7 +133,7 @@ function createMockDetailDb(input: {
       }
 
       if (sql.includes("FROM audit_events")) {
-        return queryResult([]);
+        return queryResult(input.auditEvents ?? []);
       }
 
       if (sql.toLowerCase().includes("app_settings")) {
@@ -144,6 +146,62 @@ function createMockDetailDb(input: {
 
   return { database, envelopeId, userId };
 }
+
+test("envelope detail exposes request evidence only to authorized owner-scoped loads", async () => {
+  const signerId = "signer-evidence";
+  const mock = createMockDetailDb({
+    auditEvents: [
+      {
+        actorEmail: "riley@example.test",
+        actorType: "signer",
+        createdAt: 1_800_000_010,
+        envelopeId: "envelope-1",
+        event: "viewed",
+        id: "audit-evidence-1",
+        ipAddress: null,
+        metadata: {
+          cloudFrontEvidence: {
+            "cloudfront-viewer-address": "203.0.113.1:2345",
+          },
+          signedDocumentSha256: "b".repeat(64),
+          signerId,
+          sourceDocumentSha256: "a".repeat(64),
+        },
+        userAgent: null,
+      },
+    ],
+    fields: [],
+    signers: [
+      makeSigner({
+        email: "riley@example.test",
+        id: signerId,
+        name: "Riley Recipient",
+        status: "notified",
+      }),
+    ],
+    status: "sent",
+  });
+
+  const authorized = await getEnvelopeDetailDataForUser(
+    mock.userId,
+    mock.envelopeId,
+    mock.database,
+  );
+  assert.deepEqual(authorized?.timeline[0]?.requestEvidence, {
+    cloudFrontEvidence: {
+      "cloudfront-viewer-address": "203.0.113.1:2345",
+    },
+    signedDocumentSha256: "b".repeat(64),
+    sourceDocumentSha256: "a".repeat(64),
+  });
+
+  const unauthorized = await getEnvelopeDetailDataForUser(
+    "another-user",
+    mock.envelopeId,
+    mock.database,
+  );
+  assert.equal(unauthorized, null);
+});
 
 function makeSigner(
   overrides: Partial<MockSigner> & Pick<MockSigner, "id" | "name" | "email">,

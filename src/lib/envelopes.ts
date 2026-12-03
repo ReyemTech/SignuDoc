@@ -470,9 +470,45 @@ export type EnvelopeDetailSignerView = {
 export type EnvelopeDetailTimelineItem = {
   description: string;
   id: string;
+  requestEvidence?: {
+    cloudFrontEvidence: Record<string, string>;
+    signedDocumentSha256?: string;
+    sourceDocumentSha256?: string;
+  };
   timestamp: string;
   tone: "accent" | "danger" | "neutral" | "success";
 };
+
+function requestEvidenceForTimeline(
+  event: AuditEventRecord,
+): EnvelopeDetailTimelineItem["requestEvidence"] {
+  const rawEvidence = event.metadata?.cloudFrontEvidence;
+
+  if (typeof rawEvidence !== "object" || rawEvidence === null) {
+    return undefined;
+  }
+
+  const cloudFrontEvidence = Object.fromEntries(
+    Object.entries(rawEvidence).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string",
+    ),
+  );
+
+  if (Object.keys(cloudFrontEvidence).length === 0) return undefined;
+
+  const sourceDocumentSha256 = event.metadata?.sourceDocumentSha256;
+  const signedDocumentSha256 = event.metadata?.signedDocumentSha256;
+
+  return {
+    cloudFrontEvidence,
+    ...(typeof sourceDocumentSha256 === "string"
+      ? { sourceDocumentSha256 }
+      : {}),
+    ...(typeof signedDocumentSha256 === "string"
+      ? { signedDocumentSha256 }
+      : {}),
+  };
+}
 
 export type EnvelopeDetailManualReminderState = {
   canSend: boolean;
@@ -517,6 +553,7 @@ export type DraftEnvelopeDocument = {
   contentLength: number;
   contentType: string;
   fileName: string;
+  sourcePdfSha256: string;
 };
 
 /**
@@ -613,6 +650,9 @@ const TIMELINE_TONE_MAP: Record<
   consented: "neutral",
   copied: "accent",
   created: "accent",
+  document_requested: "neutral",
+  downloaded: "accent",
+  email_code_requested: "neutral",
   deadline_changed: "neutral",
   declined: "danger",
   email_sent: "neutral",
@@ -622,6 +662,7 @@ const TIMELINE_TONE_MAP: Record<
   signer_corrected: "neutral",
   reminded_manual: "neutral",
   sent: "neutral",
+  signing_link_opened: "neutral",
   signed: "success",
   verification_failed: "danger",
   verified: "neutral",
@@ -1875,6 +1916,14 @@ export function buildTimelineDescription(event: AuditEventRecord): string {
     }
     case "viewed":
       return `Viewed by ${targetLabel}`;
+    case "signing_link_opened":
+      return "Signing link request served";
+    case "document_requested":
+      return `Document requested by ${targetLabel}`;
+    case "downloaded":
+      return `Successful file download response served to ${targetLabel}`;
+    case "email_code_requested":
+      return `One-time code email requested for ${targetLabel}`;
     case "signed":
       return typeof event.metadata?.part11 === "object" &&
         event.metadata.part11 !== null &&
@@ -2287,12 +2336,17 @@ export async function getEnvelopeDetailDataForUser(
         ] as const,
     ),
   );
-  const timeline = auditEvents.map((event) => ({
-    description: buildTimelineDescription(event),
-    id: event.id,
-    timestamp: formatTimelineTimestamp(event.createdAt),
-    tone: TIMELINE_TONE_MAP[event.event],
-  }));
+  const timeline = auditEvents.map((event) => {
+    const requestEvidence = requestEvidenceForTimeline(event);
+
+    return {
+      description: buildTimelineDescription(event),
+      id: event.id,
+      ...(requestEvidence ? { requestEvidence } : {}),
+      timestamp: formatTimelineTimestamp(event.createdAt),
+      tone: TIMELINE_TONE_MAP[event.event],
+    };
+  });
 
   const signerViews = signers.map((signer) => {
     const step = signingStepOf(signer);
@@ -2464,6 +2518,7 @@ export async function getDraftEnvelopeDocumentForUser(
       contentLength: object.contentLength ?? object.body.length,
       contentType: object.contentType ?? "application/pdf",
       fileName: envelope.sourcePdfFilename,
+      sourcePdfSha256: envelope.sourcePdfHash,
     };
   } catch (error) {
     if (

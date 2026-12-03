@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { type EnvSource } from "./utils/env.ts";
 import {
   type DbExecutor,
@@ -27,6 +28,10 @@ import {
   renderFinalizedEnvelopePdf,
 } from "./services/pdf-finalize.ts";
 import type { StoredPageSize } from "./services/pdf-page-geometry.ts";
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
 import {
   createStorageService,
   StorageObjectNotFoundError,
@@ -115,9 +120,13 @@ type FieldRow = {
 export type ResolvedDownload = {
   contentType: string;
   envelopeId: string;
+  fileSha256?: string | null;
   fileName: string;
   fileType: DownloadFileType;
   key: string;
+  signedDocumentSha256?: string | null;
+  sourceDocumentSha256: string;
+  signerId?: string;
 };
 
 export type SenderEnvelopeDownload = ResolvedDownload & {
@@ -588,9 +597,12 @@ async function buildSignedPdfDownload(
       return {
         contentType: signedPdfObject.contentType ?? "application/pdf",
         envelopeId: envelope.id,
+        fileSha256: envelope.signedPdfSha256 ?? null,
         fileName: buildDownloadFileName(envelope, "signed"),
         fileType: "signed",
         key: signedPdfObject.key,
+        signedDocumentSha256: envelope.signedPdfSha256 ?? null,
+        sourceDocumentSha256: envelope.sourcePdfHash,
       };
     }
   }
@@ -645,9 +657,12 @@ async function buildSignedPdfDownload(
     return {
       contentType: "application/pdf",
       envelopeId: envelope.id,
+      fileSha256: envelope.signedPdfSha256 ?? sha256Hex(body),
       fileName: buildDownloadFileName(envelope, "signed"),
       fileType: "signed",
       key: envelope.signedPdfKey,
+      signedDocumentSha256: envelope.signedPdfSha256 ?? null,
+      sourceDocumentSha256: envelope.sourcePdfHash,
     };
   }
 
@@ -656,9 +671,12 @@ async function buildSignedPdfDownload(
     contentLength: body.length,
     contentType: "application/pdf",
     envelopeId: envelope.id,
+    fileSha256: envelope.signedPdfSha256 ?? sha256Hex(body),
     fileName: buildDownloadFileName(envelope, "signed"),
     fileType: "signed",
     key: envelope.signedPdfKey ?? envelope.sourcePdfKey,
+    signedDocumentSha256: envelope.signedPdfSha256 ?? null,
+    sourceDocumentSha256: envelope.sourcePdfHash,
   };
 }
 
@@ -696,9 +714,14 @@ async function buildCertificateDownload(
       return {
         contentType: certificateObject.contentType ?? "application/pdf",
         envelopeId: envelope.id,
+        fileSha256: redactForRecipients
+          ? (envelope.recipientEvidenceSha256 ?? null)
+          : (envelope.evidenceSha256 ?? null),
         fileName: buildDownloadFileName(envelope, "evidence"),
         fileType: "evidence",
         key: certificateObject.key,
+        signedDocumentSha256: envelope.signedPdfSha256 ?? null,
+        sourceDocumentSha256: envelope.sourcePdfHash,
       };
     }
   }
@@ -743,9 +766,12 @@ async function buildCertificateDownload(
     return {
       contentType: "application/pdf",
       envelopeId: envelope.id,
+      fileSha256: sha256Hex(body),
       fileName: buildDownloadFileName(envelope, "evidence"),
       fileType: "evidence",
       key: storedCertificateKey,
+      signedDocumentSha256: envelope.signedPdfSha256 ?? null,
+      sourceDocumentSha256: envelope.sourcePdfHash,
     };
   }
 
@@ -754,9 +780,12 @@ async function buildCertificateDownload(
     contentLength: body.length,
     contentType: "application/pdf",
     envelopeId: envelope.id,
+    fileSha256: sha256Hex(body),
     fileName: buildDownloadFileName(envelope, "evidence"),
     fileType: "evidence",
     key: envelope.evidenceKey ?? envelope.id,
+    signedDocumentSha256: envelope.signedPdfSha256 ?? null,
+    sourceDocumentSha256: envelope.sourcePdfHash,
   };
 }
 
@@ -848,14 +877,14 @@ export async function getPublicEnvelopeDownloadForToken(
   }
 
   const fileType = downloadFileTypeSchema.parse(tokenRow.fileType);
+  const download =
+    fileType === "signed"
+      ? await buildSignedPdfDownload(envelope, database, storageService)
+      : await buildCertificateDownload(envelope, database, storageService, {
+          redactForRecipients: true,
+        });
 
-  if (fileType === "signed") {
-    return buildSignedPdfDownload(envelope, database, storageService);
-  }
-
-  return buildCertificateDownload(envelope, database, storageService, {
-    redactForRecipients: true,
-  });
+  return { ...download, signerId: tokenRow.signerId };
 }
 
 export type RenewedDownloadLinks = {

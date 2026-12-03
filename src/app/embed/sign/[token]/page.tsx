@@ -1,6 +1,7 @@
 import { headers } from "next/headers";
 
 import { SigningShell } from "@/components/signing/signing-shell";
+import { enabledCloudFrontEvidence } from "@/lib/cloudfront-evidence";
 import { getDb } from "@/lib/db/connection";
 import { isEmbedOriginAllowed, openEmbedLink } from "@/lib/embedding";
 import { parseEmbedOrigin } from "@/lib/embed-origin";
@@ -71,7 +72,9 @@ export default async function EmbedSignPage({
 
     record = await getSigningPayloadForToken(token, {
       database,
+      requestHeaders,
       requestMeta: {
+        cloudFrontEvidence: enabledCloudFrontEvidence(requestHeaders),
         ipAddress: getClientIpAddress(requestHeaders),
         userAgent: requestHeaders.get("user-agent")?.trim() ?? null,
       },

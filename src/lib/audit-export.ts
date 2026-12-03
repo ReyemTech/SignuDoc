@@ -13,6 +13,7 @@ import {
   verifySystemAuditChain,
 } from "./services/system-audit.ts";
 import { sanitizeFileNameSegment } from "./downloads.ts";
+import { auditEventDisplayLabel } from "./cloudfront-evidence.ts";
 
 // Audit trails as CSV, for an inspector or a records review (21 CFR
 // 11.10(b): accurate and complete copies in a form people can read and a
@@ -134,6 +135,7 @@ export async function exportEnvelopeAuditCsv(
       "ip_address",
       "user_agent",
       "details",
+      "server_request_evidence",
       "event_id",
       "previous_hash",
       "row_hash",
@@ -141,14 +143,17 @@ export async function exportEnvelopeAuditCsv(
     ...rows.map((row) => [
       row.sequence,
       isoTime(row.createdAt),
-      row.event === "signer_corrected" ? "Signer corrected" : row.event,
+      row.event === "signer_corrected"
+        ? "Signer corrected"
+        : auditEventDisplayLabel(row.event),
       row.actorType,
       row.actorEmail,
       row.ipAddress,
       row.userAgent,
       row.event === "signer_corrected"
         ? describeSignerCorrectedEvent(row.metadata)
-        : row.metadata,
+        : omitRequestEvidence(row.metadata),
+      auditCsvRequestEvidence(row.metadata),
       row.id,
       row.prevHash,
       row.rowHash,
@@ -159,6 +164,24 @@ export async function exportEnvelopeAuditCsv(
     body,
     fileName: `${sanitizeFileNameSegment(envelope.title) || "envelope"}-audit-trail.csv`,
   };
+}
+
+function omitRequestEvidence(
+  metadata: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!metadata) return null;
+  const details = { ...metadata };
+  delete details.cloudFrontEvidence;
+  return details;
+}
+
+export function auditCsvRequestEvidence(
+  metadata: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  const evidence = metadata?.cloudFrontEvidence;
+  return typeof evidence === "object" && evidence !== null
+    ? (evidence as Record<string, unknown>)
+    : null;
 }
 
 /** The install's own audit trail between two times, for an administrator. */

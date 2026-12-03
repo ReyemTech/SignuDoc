@@ -363,6 +363,7 @@ export async function verifyAuditChain(
 export async function recordEmailSent(
   input: {
     envelopeId: string;
+    metadata?: Record<string, unknown>;
     messageId?: string | null;
     recipient: string;
     signerId?: string | null;
@@ -381,6 +382,7 @@ export async function recordEmailSent(
           recipient: input.recipient,
           signerId: input.signerId ?? null,
           template: input.template,
+          ...input.metadata,
         },
       },
       database,

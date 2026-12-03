@@ -19,6 +19,7 @@ import {
   getClientIpAddress,
   getRequestUserAgent,
 } from "@/lib/security/request";
+import { enabledCloudFrontEvidence } from "@/lib/cloudfront-evidence";
 
 type SigningRouteContext = {
   params: Promise<{
@@ -47,8 +48,10 @@ export async function GET(request: Request, context: SigningRouteContext) {
   try {
     const payload = await getSigningPayloadForToken(token, {
       database: getDb(),
+      requestHeaders: request.headers,
       verifiedMethods: verifiedMethodsForRequest(token, request),
       requestMeta: {
+        cloudFrontEvidence: enabledCloudFrontEvidence(request.headers),
         ipAddress: getClientIpAddress(request.headers),
         userAgent: getRequestUserAgent(request.headers),
       },

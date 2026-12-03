@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 
 import { getDb } from "@/lib/db/connection";
+import { enabledCloudFrontEvidence } from "@/lib/cloudfront-evidence";
 import { logRouteError } from "@/lib/security/logging";
 import {
   applyPublicLinkRateLimit,
@@ -53,6 +54,7 @@ export async function POST(request: Request, context: ConsentRouteContext) {
       await recordSignerConsent(token, await request.json().catch(() => null), {
         database: getDb(),
         requestMeta: {
+          cloudFrontEvidence: enabledCloudFrontEvidence(request.headers),
           ipAddress: getClientIpAddress(request.headers),
           userAgent: getRequestUserAgent(request.headers),
         },

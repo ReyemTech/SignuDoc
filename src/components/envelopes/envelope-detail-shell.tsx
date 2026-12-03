@@ -1057,6 +1057,49 @@ export function EnvelopeDetailShell({
                 <p className="mt-0.5 text-sm leading-6 text-(--fg)">
                   {event.description}
                 </p>
+                {event.requestEvidence ? (
+                  <details className="mt-2 rounded-lg border border-(--border) bg-(--surface) px-3 py-2">
+                    <summary className="cursor-pointer text-sm font-semibold text-(--fg)">
+                      Request evidence
+                    </summary>
+                    <div className="mt-3 space-y-3 text-xs">
+                      {event.requestEvidence.sourceDocumentSha256 ? (
+                        <div>
+                          <p className="font-semibold text-(--secondary)">
+                            Source document SHA-256
+                          </p>
+                          <p className="break-all font-mono text-(--fg)">
+                            {event.requestEvidence.sourceDocumentSha256}
+                          </p>
+                        </div>
+                      ) : null}
+                      {event.requestEvidence.signedDocumentSha256 ? (
+                        <div>
+                          <p className="font-semibold text-(--secondary)">
+                            Signed document SHA-256
+                          </p>
+                          <p className="break-all font-mono text-(--fg)">
+                            {event.requestEvidence.signedDocumentSha256}
+                          </p>
+                        </div>
+                      ) : null}
+                      <dl className="grid gap-2 sm:grid-cols-2">
+                        {Object.entries(
+                          event.requestEvidence.cloudFrontEvidence,
+                        ).map(([name, value]) => (
+                          <div className="min-w-0" key={name}>
+                            <dt className="font-semibold text-(--secondary)">
+                              {name}
+                            </dt>
+                            <dd className="break-all font-mono text-(--fg)">
+                              {value}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  </details>
+                ) : null}
               </li>
             ))}
           </ol>

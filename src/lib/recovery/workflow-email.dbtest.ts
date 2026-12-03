@@ -260,14 +260,45 @@ test("durable signing code uses the verifier rules for legacy token expiry and e
     [f.signerId],
   );
   const failed = mail(true);
-  const { emailCodeSentAt } = await sendSignerEmailCode(f.link.token, {
-    database,
-    emailService: failed.emailService,
-  });
+  const previousEvidenceFlag = process.env.SIGNER_REQUEST_EVIDENCE_ENABLED;
+  process.env.SIGNER_REQUEST_EVIDENCE_ENABLED = "true";
+  let emailCodeSentAt: number;
+  try {
+    ({ emailCodeSentAt } = await sendSignerEmailCode(f.link.token, {
+      database,
+      emailService: failed.emailService,
+      requestHeaders: new Headers({
+        "cloudfront-viewer-country": "CA",
+        "x-amz-cf-id": "durable-otp-request-id",
+      }),
+    }));
+  } finally {
+    if (previousEvidenceFlag === undefined) {
+      delete process.env.SIGNER_REQUEST_EVIDENCE_ENABLED;
+    } else {
+      process.env.SIGNER_REQUEST_EVIDENCE_ENABLED = previousEvidenceFlag;
+    }
+  }
   const job = await jobFor(f.envelopeId);
   assert.equal(job?.state, "pending");
   assert.equal(job.expires_at, emailCodeSentAt + 601);
   assert.equal(failed.sent.length, 1);
+  const evidenceEvents = await database.query<{
+    metadata: Record<string, unknown>;
+  }>(
+    "SELECT metadata FROM audit_events WHERE envelope_id = $1 AND event = 'email_code_requested'",
+    [f.envelopeId],
+  );
+  assert.equal(evidenceEvents.rows.length, 1);
+  assert.equal(evidenceEvents.rows[0]?.metadata.signerId, f.signerId);
+  assert.equal(
+    typeof evidenceEvents.rows[0]?.metadata.sourceDocumentSha256,
+    "string",
+  );
+  assert.deepEqual(evidenceEvents.rows[0]?.metadata.cloudFrontEvidence, {
+    "cloudfront-viewer-country": "CA",
+    "x-amz-cf-id": "durable-otp-request-id",
+  });
 
   await database.query(
     "UPDATE signers SET email_code_attempts = 5 WHERE id = $1",
