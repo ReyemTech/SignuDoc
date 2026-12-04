@@ -116,7 +116,7 @@ test("authenticated HTTP clients can prepare, inspect, and download without cros
       if (createdId) idempotency.set(key, createdId);
       return Response.json(created.body, { status: created.status });
     },
-    supportsMcpDirectUploads: () => true,
+    supportsDirectUploads: () => true,
     createEnvelopeForApi: async (
       actor: { apiKeyId: string },
       input: {

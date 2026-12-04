@@ -17,7 +17,6 @@ export {
 export {
   hasBlobCredentials,
   resolveStorageDriver,
-  supportsMcpDirectUploads,
   supportsDirectUploads,
   type StorageDriver,
 } from "./storage/driver.ts";

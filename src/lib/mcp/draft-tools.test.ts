@@ -6,8 +6,6 @@ import { McpServer } from "@modelcontextprotocol/server";
 
 import type { ApiContext } from "../api/route.ts";
 import type { ApiEnvelope } from "../api/envelopes.ts";
-import { DocumentImportError } from "../services/document-import.ts";
-import { claimAndReadPendingUpload } from "../services/pending-uploads.ts";
 import {
   createDraftToolHandlers,
   decodeInlinePdf,
@@ -96,7 +94,6 @@ function fixtureEnvelope(): ApiEnvelope {
 function fakeDependencies(overrides: Record<string, unknown> = {}) {
   const envelope = fixtureEnvelope();
   const pending = new Map<string, Uint8Array>();
-  const claimed = new Set<string>();
   const created: unknown[] = [];
   const completed = new Map<string, { body: unknown; status: number }>();
 
@@ -116,14 +113,7 @@ function fakeDependencies(overrides: Record<string, unknown> = {}) {
     },
     created,
     createStorageService: () => ({
-      claimObject: async (key: string) => {
-        if (claimed.has(key)) return false;
-        claimed.add(key);
-        return true;
-      },
-      deleteObject: async (key: string) => {
-        claimed.delete(key);
-      },
+      deleteObject: async () => undefined,
       getObject: async () => ({
         bucketName: "test",
         body: new Uint8Array(),
@@ -202,7 +192,7 @@ function fakeDependencies(overrides: Record<string, unknown> = {}) {
 
       return Response.json(result.body, { status: result.status });
     },
-    supportsMcpDirectUploads: () => true,
+    supportsDirectUploads: () => true,
     ...overrides,
   };
 }
@@ -233,36 +223,12 @@ test("upload target tool returns the current API upload contract", async () => {
 test("local storage refuses direct upload targets with a clear error", async () => {
   const handlers = createDraftToolHandlers(
     context,
-    fakeDependencies({ supportsMcpDirectUploads: () => false }),
+    fakeDependencies({ supportsDirectUploads: () => false }),
   );
   const result = await handlers.requestPdfUpload();
 
   assert.equal(result.isError, true);
   assert.match(result.content[0]?.text ?? "", /direct upload.*supported/i);
-});
-
-test("S3 upload target describes the returned multipart POST contract", async () => {
-  const handlers = createDraftToolHandlers(
-    context,
-    fakeDependencies({
-      issueApiUpload: async () => ({
-        expiresAt: "2026-11-23T00:10:00.000Z",
-        fields: { key: "uploads/user-1/upload.pdf" },
-        maxBytes: 20 * 1024 * 1024,
-        method: "POST" as const,
-        uploadId: "upload-1",
-        url: "https://s3.example.test/documents",
-      }),
-    }),
-  );
-  const result = await handlers.requestPdfUpload();
-
-  assert.equal(result.structuredContent?.method, "POST");
-  assert.deepEqual(result.structuredContent?.fields, {
-    key: "uploads/user-1/upload.pdf",
-  });
-  assert.match(result.content[0]?.text ?? "", /multipart POST/i);
-  assert.match(result.content[0]?.text ?? "", /file field named file/i);
 });
 
 test("draft creation refuses send, missing files, and invalid signer field references", async () => {
@@ -287,16 +253,7 @@ test("draft creation refuses send, missing files, and invalid signer field refer
 });
 
 test("same idempotency key replays the draft and a pending upload cannot be reused", async () => {
-  const dependencies = fakeDependencies({
-    issueApiUpload: async () => ({
-      expiresAt: "2026-11-23T00:10:00.000Z",
-      fields: { key: "uploads/user-1/upload.pdf" },
-      maxBytes: 20 * 1024 * 1024,
-      method: "POST" as const,
-      uploadId: "upload-1",
-      url: "https://s3.example.test/documents",
-    }),
-  });
+  const dependencies = fakeDependencies();
   const handlers = createDraftToolHandlers(context, dependencies);
   const first = await handlers.createEnvelopeDraft(draftInput());
   const replay = await handlers.createEnvelopeDraft(draftInput());
@@ -321,9 +278,6 @@ test("same idempotency key replays the draft and a pending upload cannot be reus
       uploadId,
     }),
   );
-  // A S3 POST policy remains valid until expiry, so simulate a late replay
-  // after the first draft deleted its pending object.
-  dependencies.pending.set(uploadId, Buffer.from("%PDF-1.4\nfixture"));
   const reused = await handlers.createEnvelopeDraft(
     draftInput({
       idempotencyKey: "upload-request-2",
@@ -338,99 +292,7 @@ test("same idempotency key replays the draft and a pending upload cannot be reus
     uploaded.structuredContent,
   );
   assert.equal(reused.isError, true);
-  assert.match(reused.content[0]?.text ?? "", /already been used/i);
   assert.equal(dependencies.created.length, 2);
-});
-
-test("failed draft creation releases the pending upload consumption claim", async () => {
-  const dependencies = fakeDependencies();
-  const createEnvelopeForApi = dependencies.createEnvelopeForApi;
-  let failOnce = true;
-  dependencies.createEnvelopeForApi = async (
-    ...args: Parameters<typeof createEnvelopeForApi>
-  ) => {
-    if (failOnce) {
-      failOnce = false;
-      throw new DocumentImportError("invalid_type");
-    }
-    return createEnvelopeForApi(...args);
-  };
-  const handlers = createDraftToolHandlers(context, dependencies);
-  const uploadId = "00000000-0000-4000-8000-000000000001";
-  const args = draftInput({
-    idempotencyKey: "retry-after-invalid-file",
-    pdfBase64: undefined,
-    uploadId,
-  });
-  dependencies.pending.set(uploadId, Buffer.from("%PDF-1.4\nfixture"));
-
-  const failed = await handlers.createEnvelopeDraft(args);
-  const retried = await handlers.createEnvelopeDraft(args);
-
-  assert.equal(failed.isError, true);
-  assert.match(failed.content[0]?.text ?? "", /Only PDF files/i);
-  assert.equal(retried.isError, undefined);
-});
-
-test("an MCP-consumed upload is rejected by the REST uploadId claim", async () => {
-  const dependencies = fakeDependencies();
-  const handlers = createDraftToolHandlers(context, dependencies);
-  const uploadId = "00000000-0000-4000-8000-000000000003";
-  dependencies.pending.set(uploadId, Buffer.from("%PDF-1.4\nfixture"));
-
-  const result = await handlers.createEnvelopeDraft(
-    draftInput({
-      idempotencyKey: "mcp-then-rest",
-      pdfBase64: undefined,
-      uploadId,
-    }),
-  );
-  const createdBeforeRest = dependencies.created.length;
-  let restDraftCreations = 0;
-  await assert.rejects(
-    async () => {
-      await claimAndReadPendingUpload({
-        key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
-        storageService: dependencies.createStorageService(),
-        userId: context.actor.userId,
-      });
-      restDraftCreations += 1;
-    },
-    /already been used/i,
-  );
-
-  assert.equal(result.isError, undefined);
-  assert.equal(dependencies.created.length, createdBeforeRest);
-  assert.equal(restDraftCreations, 0);
-});
-
-test("a REST-consumed upload is rejected by MCP draft creation", async () => {
-  const dependencies = fakeDependencies();
-  const uploadId = "00000000-0000-4000-8000-000000000004";
-  dependencies.pending.set(uploadId, Buffer.from("%PDF-1.4\nfixture"));
-  const restClaimed = await claimAndReadPendingUpload({
-    key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
-    read: async () => Buffer.from("%PDF-1.4\nfixture"),
-    storageService: dependencies.createStorageService(),
-    userId: context.actor.userId,
-  });
-  const handlers = createDraftToolHandlers(context, dependencies);
-
-  const result = await handlers.createEnvelopeDraft(
-    draftInput({
-      idempotencyKey: "rest-then-mcp",
-      pdfBase64: undefined,
-      uploadId,
-    }),
-  );
-
-  assert.deepEqual(restClaimed, {
-    body: Buffer.from("%PDF-1.4\nfixture"),
-    claimed: true,
-  });
-  assert.equal(result.isError, true);
-  assert.match(result.content[0]?.text ?? "", /already been used/i);
-  assert.equal(dependencies.created.length, 0);
 });
 
 test("draft tools are registered on the MCP server", async () => {
@@ -445,17 +307,10 @@ test("draft tools are registered on the MCP server", async () => {
       server.connect(serverTransport),
       client.connect(clientTransport),
     ]);
-    const tools = (await client.listTools()).tools;
-    assert.deepEqual(tools.map(({ name }) => name).sort(), [
-      "create_envelope_draft",
-      "request_pdf_upload",
-    ]);
-    const draftTool = tools.find(
-      ({ name }) => name === "create_envelope_draft",
+    assert.deepEqual(
+      (await client.listTools()).tools.map(({ name }) => name).sort(),
+      ["create_envelope_draft", "request_pdf_upload"],
     );
-    const schemaText = JSON.stringify(draftTool?.inputSchema);
-    assert.match(schemaText, /left edge/i);
-    assert.match(schemaText, /top edge/i);
   } finally {
     await client.close();
   }

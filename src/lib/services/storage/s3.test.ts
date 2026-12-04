@@ -14,7 +14,6 @@ import {
   createStorageService,
   StorageObjectNotFoundError,
 } from "../storage.ts";
-import { createS3PresignedPost } from "./s3.ts";
 
 const env = {
   STORAGE_DRIVER: "s3",
@@ -124,66 +123,6 @@ test("S3 force path style accepts only true or false when set", () => {
       /S3_FORCE_PATH_STYLE/,
     );
   }
-});
-
-test("S3 presigned POST policy binds key, PDF type, size, endpoint, and expiry", async (t) => {
-  const key = "uploads/user-1/00000000-0000-4000-8000-000000000001.pdf";
-  setTestEnv(t, testCredentials);
-  const post = await createS3PresignedPost({
-    env: {
-      ...env,
-      S3_ENDPOINT: "https://objects.example.test",
-      S3_FORCE_PATH_STYLE: "true",
-    },
-    expiresInSeconds: 600,
-    key,
-    maxBytes: 20 * 1024 * 1024,
-  });
-  const policy = JSON.parse(
-    Buffer.from(post.fields.Policy!, "base64").toString("utf8"),
-  ) as { conditions: unknown[]; expiration: string };
-
-  assert.equal(post.url, "https://objects.example.test/test-documents");
-  assert.equal(post.fields.key, key);
-  assert.equal(post.fields["Content-Type"], "application/pdf");
-  assert.equal(post.fields["X-Amz-Security-Token"], "test-session");
-  assert.ok(
-    policy.conditions.some(
-      (condition) =>
-        Array.isArray(condition) &&
-        condition[0] === "eq" &&
-        condition[1] === "$Content-Type" &&
-        condition[2] === "application/pdf",
-    ),
-  );
-  assert.ok(
-    policy.conditions.some(
-      (condition) =>
-        Array.isArray(condition) &&
-        condition[0] === "content-length-range" &&
-        condition[1] === 1 &&
-        condition[2] === 20 * 1024 * 1024,
-    ),
-  );
-  assert.equal(
-    new Date(policy.expiration).getTime() - Date.now() <= 600_000,
-    true,
-  );
-});
-
-test("S3 claimObject is atomic and rejects a second claim", async (t) => {
-  const conditions: Array<string | undefined> = [];
-  const storage = await createTestService(t, (request, response) => {
-    conditions.push(request.headers["if-none-match"]);
-    if (conditions.length === 1) response.writeHead(200).end();
-    else respondWithError(response, 412, "PreconditionFailed");
-  });
-  const claimObject = storage.claimObject;
-  assert.ok(claimObject);
-
-  assert.equal(await claimObject("uploads/user-1/upload.pdf.consumed"), true);
-  assert.equal(await claimObject("uploads/user-1/upload.pdf.consumed"), false);
-  assert.deepEqual(conditions, ["*", "*"]);
 });
 
 test("S3 rejects malformed endpoints without echoing their values", () => {

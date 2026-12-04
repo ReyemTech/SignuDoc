@@ -18,90 +18,10 @@ export class PendingUploadError extends Error {
   }
 }
 
-export class PendingUploadAlreadyUsedError extends PendingUploadError {
-  constructor() {
-    super("This upload has already been used. Request a new upload target.");
-    this.name = "PendingUploadAlreadyUsedError";
-  }
-}
-
 type PendingUploadInput = {
   key: string;
   storageService: StorageService;
 };
-
-/**
- * Atomically reserves an owned pending upload for one draft across all
- * consumers (including MCP and the REST uploadId path).
- */
-export async function claimPendingUpload({
-  key,
-  storageService,
-  userId,
-}: PendingUploadInput & { userId: string }): Promise<{
-  allowed: boolean;
-  claimed: boolean;
-}> {
-  if (!isPendingUploadKey(key, userId)) {
-    throw new PendingUploadError("Invalid upload reference.");
-  }
-
-  if (!storageService.claimObject) {
-    return { allowed: true, claimed: false };
-  }
-
-  const claimed = await storageService.claimObject(`${key}.consumed`);
-  return { allowed: claimed, claimed };
-}
-
-/** Releases a reservation when reading or draft creation fails before persistence. */
-export async function releasePendingUploadClaim({
-  key,
-  storageService,
-}: PendingUploadInput): Promise<void> {
-  if (storageService.claimObject) {
-    await storageService.deleteObject(`${key}.consumed`);
-  }
-}
-
-/** Claims and reads an upload as one shared consumer operation. */
-export async function claimAndReadPendingUpload({
-  key,
-  maxBytes,
-  read = readPendingUpload,
-  storageService,
-  userId,
-}: PendingUploadInput & {
-  maxBytes?: number;
-  read?: typeof readPendingUpload;
-  userId: string;
-}): Promise<{
-  body: Uint8Array;
-  claimed: boolean;
-}> {
-  const claim = await claimPendingUpload({ key, storageService, userId });
-
-  if (!claim.allowed) {
-    throw new PendingUploadAlreadyUsedError();
-  }
-
-  try {
-    const body = await read({
-      key,
-      maxBytes,
-      storageService,
-      userId,
-    });
-    return { body, claimed: claim.claimed };
-  } catch (error) {
-    if (claim.claimed) {
-      await releasePendingUploadClaim({ key, storageService }).catch(
-        () => undefined,
-      );
-    }
-    throw error;
-  }
-}
 
 async function readStreamWithLimit(
   stream: ReadableStream<Uint8Array>,

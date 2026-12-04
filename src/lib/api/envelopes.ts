@@ -99,40 +99,16 @@ export const apiCopyRecipientSchema = z.object({
 
 export const apiFieldSchema = z.object({
   groupId: z.string().trim().min(1).max(64).optional(),
-  height: z
-    .number()
-    .finite()
-    .gt(0)
-    .max(1)
-    .describe("Normalized fraction of the page height, from 0 to 1."),
+  height: z.number().finite().gt(0).max(1),
   label: z.string().trim().max(120).optional(),
   options: z.array(z.string()).optional(),
   page: z.number().int().positive(),
   required: z.boolean().optional(),
   signer: refSchema,
   type: fieldTypeSchema,
-  width: z
-    .number()
-    .finite()
-    .gt(0)
-    .max(1)
-    .describe("Normalized fraction of the page width, from 0 to 1."),
-  x: z
-    .number()
-    .finite()
-    .min(0)
-    .max(1)
-    .describe(
-      "Normalized horizontal position from 0 to 1, measured from the page's left edge.",
-    ),
-  y: z
-    .number()
-    .finite()
-    .min(0)
-    .max(1)
-    .describe(
-      "Normalized vertical position from 0 to 1, measured from the page's top edge.",
-    ),
+  width: z.number().finite().gt(0).max(1),
+  x: z.number().finite().min(0).max(1),
+  y: z.number().finite().min(0).max(1),
 });
 
 // Postgres can't store a NUL character in text or JSON, so a request that

@@ -18,13 +18,6 @@ test("the MCP guide documents setup, scope, upload, safety, and key rotation", a
     "cannot send",
     "revoke",
     "Streamable HTTP",
-    "normalized fractions",
-    "left edge",
-    "top edge",
-    "multipart POST",
-    "uploads/",
-    "lifecycle requirement",
-    "consumption marker",
   ]) {
     assert.ok(
       guide.toLowerCase().includes(required.toLowerCase()),

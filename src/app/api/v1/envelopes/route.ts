@@ -20,10 +20,8 @@ import {
 } from "@/lib/api/route";
 import { pendingUploadKeyFor } from "@/lib/api/uploads";
 import {
-  claimAndReadPendingUpload,
   discardPendingUpload,
-  PendingUploadAlreadyUsedError,
-  releasePendingUploadClaim,
+  readPendingUpload,
 } from "@/lib/services/pending-uploads";
 import { createStorageService } from "@/lib/services/storage";
 import { MAX_UPLOAD_SIZE_BYTES } from "@/lib/types/domain";
@@ -100,13 +98,6 @@ export async function POST(request: Request) {
       let data: unknown;
       let readPdf: () => Promise<SourcePdf>;
       let cleanUp = async () => {};
-      let pendingKey: string | null = null;
-      let pendingStorageService: ReturnType<
-        typeof createStorageService
-      > | null = null;
-      let claimedPendingUpload = false;
-      let pendingUploadClaimConflict = false;
-      let pendingUploadUsedByDraft = false;
       let fingerprint: Uint8Array | string = raw;
 
       if (isMultipart) {
@@ -151,12 +142,12 @@ export async function POST(request: Request) {
           typeof body === "object" && body !== null
             ? (body as { uploadId?: unknown }).uploadId
             : undefined;
-        pendingKey =
+        const key =
           typeof uploadId === "string"
             ? pendingUploadKeyFor(context.actor.userId, uploadId)
             : null;
 
-        if (!pendingKey) {
+        if (!key) {
           return apiError(
             400,
             "invalid_request",
@@ -168,34 +159,19 @@ export async function POST(request: Request) {
           typeof (body as { filename?: unknown }).filename === "string"
             ? String((body as { filename: string }).filename).slice(0, 255)
             : "document.pdf";
-        pendingStorageService = createStorageService();
+        const storageService = createStorageService();
 
         data = body;
-        readPdf = async () => {
-          try {
-            const claimedUpload = await claimAndReadPendingUpload({
-              key: pendingKey!,
-              storageService: pendingStorageService!,
-              userId: context.actor.userId,
-            });
-            claimedPendingUpload = claimedUpload.claimed;
-            return {
-              body: claimedUpload.body,
-              contentType: "application/pdf",
-              filename,
-            };
-          } catch (error) {
-            if (error instanceof PendingUploadAlreadyUsedError) {
-              pendingUploadClaimConflict = true;
-            }
-            throw error;
-          }
-        };
-        cleanUp = () =>
-          discardPendingUpload({
-            key: pendingKey!,
-            storageService: pendingStorageService!,
-          });
+        readPdf = async () => ({
+          body: await readPendingUpload({
+            key,
+            storageService,
+            userId: context.actor.userId,
+          }),
+          contentType: "application/pdf",
+          filename,
+        });
+        cleanUp = () => discardPendingUpload({ key, storageService });
       } else {
         return apiError(
           400,
@@ -231,12 +207,7 @@ export async function POST(request: Request) {
               input.data,
               await readPdf(),
               undefined,
-              {
-                onCreated: async (id) => {
-                  pendingUploadUsedByDraft = true;
-                  await remember(id);
-                },
-              },
+              { onCreated: remember },
             );
           } catch (error) {
             // Only the request that did the work removes the upload, and
@@ -246,21 +217,7 @@ export async function POST(request: Request) {
             // let go and the retry needs the upload again.
             const known = apiErrorFor(error);
 
-            if (
-              claimedPendingUpload &&
-              !pendingUploadUsedByDraft &&
-              !(known && isKept(known.status)) &&
-              pendingKey &&
-              pendingStorageService
-            ) {
-              await releasePendingUploadClaim({
-                key: pendingKey,
-                storageService: pendingStorageService,
-              }).catch(() => undefined);
-              claimedPendingUpload = false;
-            }
-
-            if (known && isKept(known.status) && !pendingUploadClaimConflict) {
+            if (known && isKept(known.status)) {
               await cleanUp();
             }
 

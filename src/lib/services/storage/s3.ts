@@ -8,11 +8,9 @@ import {
   S3Client,
   S3ServiceException,
 } from "@aws-sdk/client-s3";
-import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
 
 import { readEnv, type EnvSource } from "../../utils/env.ts";
 import { requireConfigValue } from "../service-config.ts";
-import { MAX_UPLOAD_SIZE_BYTES } from "../../types/domain.ts";
 import {
   normalizeStorageKey,
   StorageObjectNotFoundError,
@@ -135,31 +133,6 @@ export function createS3StorageService({
   }
 
   return {
-    async claimObject(key) {
-      const normalizedKey = normalizeStorageKey(key);
-      const command = new PutObjectCommand({
-        Bucket: bucketName,
-        Key: normalizedKey,
-        Body: Uint8Array.of(1),
-        ContentType: "application/octet-stream",
-        IfNoneMatch: "*",
-      });
-
-      for (let attempt = 1; ; attempt++) {
-        try {
-          await client.send(command, { abortSignal: signal });
-          return true;
-        } catch (error) {
-          if (!(error instanceof S3ServiceException)) throw error;
-
-          const status = error.$metadata.httpStatusCode;
-          if (status === 412) return false;
-          if (status !== 409 || attempt >= CONDITIONAL_PUT_MAX_ATTEMPTS) {
-            throw error;
-          }
-        }
-      }
-    },
     async deleteObject(key) {
       const normalizedKey = normalizeStorageKey(key);
       try {
@@ -267,48 +240,4 @@ export function createS3StorageService({
       return { bucketName, key: normalizedKey };
     },
   };
-}
-
-/** Issues a browser-compatible S3 POST policy for one pending PDF key. */
-export async function createS3PresignedPost({
-  env = process.env,
-  expiresInSeconds,
-  key,
-  maxBytes = MAX_UPLOAD_SIZE_BYTES,
-}: {
-  env?: EnvSource;
-  expiresInSeconds: number;
-  key: string;
-  maxBytes?: number;
-}) {
-  const bucketName = requireConfigValue(
-    "storage",
-    "S3_BUCKET",
-    readEnv(env, "S3_BUCKET"),
-  );
-  const region = requireConfigValue(
-    "storage",
-    "S3_REGION",
-    readEnv(env, "S3_REGION"),
-  );
-  const client = getS3Client(
-    {
-      region,
-      endpoint: readEndpoint(env),
-      forcePathStyle: readForcePathStyle(env),
-    },
-    env === process.env,
-  );
-  const post = await createPresignedPost(client, {
-    Bucket: bucketName,
-    Key: normalizeStorageKey(key),
-    Expires: expiresInSeconds,
-    Fields: { "Content-Type": "application/pdf" },
-    Conditions: [
-      ["eq", "$Content-Type", "application/pdf"],
-      ["content-length-range", 1, maxBytes],
-    ],
-  });
-
-  return { url: post.url, fields: post.fields };
 }
