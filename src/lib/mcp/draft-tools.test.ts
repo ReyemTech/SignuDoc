@@ -7,6 +7,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import type { ApiContext } from "../api/route.ts";
 import type { ApiEnvelope } from "../api/envelopes.ts";
 import { DocumentImportError } from "../services/document-import.ts";
+import { claimAndReadPendingUpload } from "../services/pending-uploads.ts";
 import {
   createDraftToolHandlers,
   decodeInlinePdf,
@@ -369,6 +370,67 @@ test("failed draft creation releases the pending upload consumption claim", asyn
   assert.equal(failed.isError, true);
   assert.match(failed.content[0]?.text ?? "", /Only PDF files/i);
   assert.equal(retried.isError, undefined);
+});
+
+test("an MCP-consumed upload is rejected by the REST uploadId claim", async () => {
+  const dependencies = fakeDependencies();
+  const handlers = createDraftToolHandlers(context, dependencies);
+  const uploadId = "00000000-0000-4000-8000-000000000003";
+  dependencies.pending.set(uploadId, Buffer.from("%PDF-1.4\nfixture"));
+
+  const result = await handlers.createEnvelopeDraft(
+    draftInput({
+      idempotencyKey: "mcp-then-rest",
+      pdfBase64: undefined,
+      uploadId,
+    }),
+  );
+  const createdBeforeRest = dependencies.created.length;
+  let restDraftCreations = 0;
+  await assert.rejects(
+    async () => {
+      await claimAndReadPendingUpload({
+        key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
+        storageService: dependencies.createStorageService(),
+        userId: context.actor.userId,
+      });
+      restDraftCreations += 1;
+    },
+    /already been used/i,
+  );
+
+  assert.equal(result.isError, undefined);
+  assert.equal(dependencies.created.length, createdBeforeRest);
+  assert.equal(restDraftCreations, 0);
+});
+
+test("a REST-consumed upload is rejected by MCP draft creation", async () => {
+  const dependencies = fakeDependencies();
+  const uploadId = "00000000-0000-4000-8000-000000000004";
+  dependencies.pending.set(uploadId, Buffer.from("%PDF-1.4\nfixture"));
+  const restClaimed = await claimAndReadPendingUpload({
+    key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
+    read: async () => Buffer.from("%PDF-1.4\nfixture"),
+    storageService: dependencies.createStorageService(),
+    userId: context.actor.userId,
+  });
+  const handlers = createDraftToolHandlers(context, dependencies);
+
+  const result = await handlers.createEnvelopeDraft(
+    draftInput({
+      idempotencyKey: "rest-then-mcp",
+      pdfBase64: undefined,
+      uploadId,
+    }),
+  );
+
+  assert.deepEqual(restClaimed, {
+    body: Buffer.from("%PDF-1.4\nfixture"),
+    claimed: true,
+  });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0]?.text ?? "", /already been used/i);
+  assert.equal(dependencies.created.length, 0);
 });
 
 test("draft tools are registered on the MCP server", async () => {

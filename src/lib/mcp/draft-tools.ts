@@ -14,8 +14,10 @@ import { issueApiUpload, pendingUploadKeyFor } from "../api/uploads.ts";
 import { getDb } from "../db/connection.ts";
 import { DocumentImportError } from "../services/document-import.ts";
 import {
+  claimAndReadPendingUpload,
   discardPendingUpload,
   PendingUploadError,
+  releasePendingUploadClaim,
   readPendingUpload,
 } from "../services/pending-uploads.ts";
 import {
@@ -231,7 +233,6 @@ export function createDraftToolHandlers(
       });
 
       const storageService = pendingKey ? deps.createStorageService() : null;
-      const consumptionKey = pendingKey ? `${pendingKey}.consumed` : null;
       let claimedPendingUpload = false;
       let pendingUploadUsedByDraft = false;
       try {
@@ -255,21 +256,15 @@ export function createDraftToolHandlers(
               if (!pendingKey || !storageService) {
                 throw new PendingUploadError("Invalid upload reference.");
               }
-              const body = await deps.readPendingUpload({
+              const claimedUpload = await claimAndReadPendingUpload({
                 key: pendingKey,
+                read: deps.readPendingUpload,
                 storageService,
                 userId: context.actor.userId,
               });
-              if (consumptionKey && storageService.claimObject) {
-                if (!(await storageService.claimObject(consumptionKey))) {
-                  throw new PendingUploadError(
-                    "This upload has already been used. Request a new upload target.",
-                  );
-                }
-                claimedPendingUpload = true;
-              }
+              claimedPendingUpload = claimedUpload.claimed;
               sourcePdf = {
-                body,
+                body: claimedUpload.body,
                 contentType: "application/pdf",
                 filename: args.filename,
               };
@@ -315,12 +310,13 @@ export function createDraftToolHandlers(
           if (
             claimedPendingUpload &&
             !pendingUploadUsedByDraft &&
-            consumptionKey &&
+            pendingKey &&
             storageService
           ) {
-            await storageService
-              .deleteObject(consumptionKey)
-              .catch(() => undefined);
+            await releasePendingUploadClaim({
+              key: pendingKey,
+              storageService,
+            }).catch(() => undefined);
             claimedPendingUpload = false;
           }
           return toolError(apiMessage(responseBody));
@@ -357,12 +353,13 @@ export function createDraftToolHandlers(
         if (
           claimedPendingUpload &&
           !pendingUploadUsedByDraft &&
-          consumptionKey &&
+          pendingKey &&
           storageService
         ) {
-          await storageService
-            .deleteObject(consumptionKey)
-            .catch(() => undefined);
+          await releasePendingUploadClaim({
+            key: pendingKey,
+            storageService,
+          }).catch(() => undefined);
         }
         if (
           error instanceof DocumentImportError ||
