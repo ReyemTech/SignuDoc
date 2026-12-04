@@ -249,7 +249,7 @@ export function buildOpenApiDocument(
         },
         Field: {
           description:
-            "Position and size are fractions of the page (0 to 1), measured from its top left corner.",
+            "Position and size are normalized fractions of the page dimensions (0 to 1). x starts at the left edge, y starts at the top edge, and page numbers start at 1.",
           if: {
             properties: {
               type: { enum: [...alwaysRequiredFieldTypes], type: "string" },
@@ -281,8 +281,20 @@ export function buildOpenApiDocument(
             signer: { description: "The signer's ref.", type: "string" },
             type: { enum: [...fieldTypes], type: "string" },
             width: { exclusiveMinimum: 0, maximum: 1, type: "number" },
-            x: { maximum: 1, minimum: 0, type: "number" },
-            y: { maximum: 1, minimum: 0, type: "number" },
+            x: {
+              description:
+                "Normalized horizontal position (0 to 1), measured from the page's left edge.",
+              maximum: 1,
+              minimum: 0,
+              type: "number",
+            },
+            y: {
+              description:
+                "Normalized vertical position (0 to 1), measured from the page's top edge.",
+              maximum: 1,
+              minimum: 0,
+              type: "number",
+            },
           },
           required: ["signer", "type", "page", "x", "y", "width", "height"],
           then: {
