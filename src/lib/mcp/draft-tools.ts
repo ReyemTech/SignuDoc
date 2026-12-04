@@ -14,13 +14,15 @@ import { issueApiUpload, pendingUploadKeyFor } from "../api/uploads.ts";
 import { getDb } from "../db/connection.ts";
 import { DocumentImportError } from "../services/document-import.ts";
 import {
+  claimAndReadPendingUpload,
   discardPendingUpload,
   PendingUploadError,
+  releasePendingUploadClaim,
   readPendingUpload,
 } from "../services/pending-uploads.ts";
 import {
   createStorageService,
-  supportsDirectUploads,
+  supportsMcpDirectUploads,
 } from "../services/storage.ts";
 import { resolveAppUrl } from "../utils/env.ts";
 
@@ -83,7 +85,7 @@ type Dependencies = {
     recover: (resourceId: string) => Promise<{ body: unknown; status: number }>,
     limits: { key: string; limit: number; windowMs: number }[],
   ) => Promise<Response>;
-  supportsDirectUploads: typeof supportsDirectUploads;
+  supportsMcpDirectUploads: typeof supportsMcpDirectUploads;
 };
 
 async function loadApiRoute() {
@@ -103,7 +105,7 @@ const productionDependencies: Dependencies = {
   resolveAppUrl,
   runIdempotently: async (...args) =>
     (await loadApiRoute()).runIdempotently(...args),
-  supportsDirectUploads,
+  supportsMcpDirectUploads,
 };
 
 function toolResult(
@@ -164,7 +166,7 @@ export function createDraftToolHandlers(
 
   return {
     async requestPdfUpload(): Promise<DraftToolResult> {
-      if (!deps.supportsDirectUploads()) {
+      if (!deps.supportsMcpDirectUploads()) {
         return toolError(
           "Direct upload targets are not supported by this storage setup. Use inline PDF data up to 3 MiB.",
         );
@@ -181,7 +183,9 @@ export function createDraftToolHandlers(
         const upload = await deps.issueApiUpload(context.actor.userId);
         return toolResult(
           upload,
-          `Upload the PDF with ${upload.method} to the provided URL before it expires.`,
+          upload.method === "POST"
+            ? "Upload the PDF as a multipart POST to the provided URL, including every returned form field and a file field named file, before it expires."
+            : `Upload the PDF with ${upload.method} to the provided URL before it expires.`,
         );
       } catch {
         return toolError(
@@ -229,6 +233,8 @@ export function createDraftToolHandlers(
       });
 
       const storageService = pendingKey ? deps.createStorageService() : null;
+      let claimedPendingUpload = false;
+      let pendingUploadUsedByDraft = false;
       try {
         const response = await deps.runIdempotently(
           idempotentContext,
@@ -250,12 +256,15 @@ export function createDraftToolHandlers(
               if (!pendingKey || !storageService) {
                 throw new PendingUploadError("Invalid upload reference.");
               }
+              const claimedUpload = await claimAndReadPendingUpload({
+                key: pendingKey,
+                read: deps.readPendingUpload,
+                storageService,
+                userId: context.actor.userId,
+              });
+              claimedPendingUpload = claimedUpload.claimed;
               sourcePdf = {
-                body: await deps.readPendingUpload({
-                  key: pendingKey,
-                  storageService,
-                  userId: context.actor.userId,
-                }),
+                body: claimedUpload.body,
                 contentType: "application/pdf",
                 filename: args.filename,
               };
@@ -265,7 +274,12 @@ export function createDraftToolHandlers(
               validated.data as ApiCreateEnvelopeInput,
               sourcePdf,
               deps.getDatabase(),
-              { onCreated: remember },
+              {
+                onCreated: async (id) => {
+                  if (pendingKey) pendingUploadUsedByDraft = true;
+                  await remember(id);
+                },
+              },
             );
             return { body: envelope, status: 201 };
           },
@@ -292,7 +306,21 @@ export function createDraftToolHandlers(
           [{ key: "api-envelope-create", limit: 60, windowMs: 10 * 60 * 1000 }],
         );
         const responseBody: unknown = await response.json();
-        if (!response.ok) return toolError(apiMessage(responseBody));
+        if (!response.ok) {
+          if (
+            claimedPendingUpload &&
+            !pendingUploadUsedByDraft &&
+            pendingKey &&
+            storageService
+          ) {
+            await releasePendingUploadClaim({
+              key: pendingKey,
+              storageService,
+            }).catch(() => undefined);
+            claimedPendingUpload = false;
+          }
+          return toolError(apiMessage(responseBody));
+        }
 
         const envelope = responseBody as ApiEnvelope;
         const reviewUrl = new URL(
@@ -323,6 +351,17 @@ export function createDraftToolHandlers(
         );
       } catch (error) {
         if (
+          claimedPendingUpload &&
+          !pendingUploadUsedByDraft &&
+          pendingKey &&
+          storageService
+        ) {
+          await releasePendingUploadClaim({
+            key: pendingKey,
+            storageService,
+          }).catch(() => undefined);
+        }
+        if (
           error instanceof DocumentImportError ||
           error instanceof PendingUploadError
         ) {
@@ -346,7 +385,7 @@ export function registerDraftTools(
     "request_pdf_upload",
     {
       description:
-        "Create a short-lived, single-use PDF upload URL. Requires direct-upload storage; otherwise provide inline PDF data up to 3 MiB.",
+        "Create a short-lived PDF upload target. Upload using the returned method, URL, and headers (PUT) or form fields (POST). The server validates and consumes the upload once. Otherwise provide inline PDF data up to 3 MiB.",
       inputSchema: uploadInputSchema,
     },
     () => handlers.requestPdfUpload(),

@@ -3,8 +3,11 @@ import { test } from "node:test";
 
 import { DocumentImportError } from "./document-import.ts";
 import {
+  claimAndReadPendingUpload,
+  claimPendingUpload,
   discardPendingUpload,
   PendingUploadError,
+  releasePendingUploadClaim,
   readPendingUpload,
 } from "./pending-uploads.ts";
 import {
@@ -99,6 +102,64 @@ test("only the user's own pending uploads can be read", async () => {
   }
 
   assert.equal(reads, 0);
+});
+
+test("pending uploads share an atomic one-draft claim across readers", async () => {
+  const claims = new Set<string>();
+  const storageService = storageWith({
+    async claimObject(key) {
+      if (claims.has(key)) return false;
+      claims.add(key);
+      return true;
+    },
+    async deleteObject(key) {
+      claims.delete(key);
+    },
+  });
+
+  assert.deepEqual(
+    await claimPendingUpload({ key: KEY, storageService, userId: USER_ID }),
+    { allowed: true, claimed: true },
+  );
+  assert.deepEqual(
+    await claimPendingUpload({ key: KEY, storageService, userId: USER_ID }),
+    { allowed: false, claimed: false },
+  );
+  await releasePendingUploadClaim({ key: KEY, storageService });
+  assert.deepEqual(
+    await claimPendingUpload({ key: KEY, storageService, userId: USER_ID }),
+    { allowed: true, claimed: true },
+  );
+});
+
+test("a failed pending upload read releases its claim for a retry", async () => {
+  const claims = new Set<string>();
+  const storageService = storageWith({
+    async claimObject(key) {
+      if (claims.has(key)) return false;
+      claims.add(key);
+      return true;
+    },
+    async deleteObject(key) {
+      claims.delete(key);
+    },
+  });
+
+  await assert.rejects(
+    claimAndReadPendingUpload({
+      key: KEY,
+      read: async () => {
+        throw new DocumentImportError("too_large");
+      },
+      storageService,
+      userId: USER_ID,
+    }),
+    DocumentImportError,
+  );
+  assert.deepEqual(
+    await claimPendingUpload({ key: KEY, storageService, userId: USER_ID }),
+    { allowed: true, claimed: true },
+  );
 });
 
 test("an oversized upload is refused, whatever size the storage reports", async () => {

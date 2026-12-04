@@ -43,10 +43,16 @@ export function resolveStorageDriver(
 }
 
 /**
- * True when the browser can send a PDF straight to storage instead of
- * through the app. Vercel caps a request to the app at 4.5 MB, far below the
- * upload limit, so on Vercel Blob this is the only way a larger PDF gets in.
+ * True when the web upload form can send a PDF straight to Vercel Blob.
+ * The browser upload client uses Blob's client SDK and protocol.
  */
 export function supportsDirectUploads(env: EnvSource = process.env): boolean {
   return resolveStorageDriver(env) === "blob";
+}
+
+/** True when the MCP/API draft tool can upload to Blob or S3 directly. */
+export function supportsMcpDirectUploads(
+  env: EnvSource = process.env,
+): boolean {
+  return resolveStorageDriver(env) !== "local";
 }

@@ -97,6 +97,16 @@ test("the OpenAPI description allows the values the API accepts", () => {
   assert.deepEqual(fromTemplate.signatureMeaning.enum, [...signatureMeanings]);
 });
 
+test("OpenAPI fields document normalized top-left page coordinates", () => {
+  const { Field } = buildOpenApiDocument("https://sign.example.com/api/v1")
+    .components.schemas;
+
+  assert.match(Field.description, /normalized fractions.*0 to 1/i);
+  assert.match(Field.properties.x.description, /left edge/i);
+  assert.match(Field.properties.y.description, /top edge/i);
+  assert.match(Field.description, /page numbers start at 1/i);
+});
+
 test("the OpenAPI Field schema matches server validation for required by field type", () => {
   const document = buildOpenApiDocument("https://sign.example.com/api/v1");
   const { Field } = document.components.schemas;

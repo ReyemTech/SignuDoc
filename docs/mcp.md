@@ -98,17 +98,26 @@ Example tool arguments:
 }
 ```
 
+The `x` and `y` coordinates are normalized fractions from `0` to `1`.
+`x` starts at the page's left edge and `y` starts at its top edge. `width`
+and `height` are normalized fractions of the page dimensions; `page` starts
+at `1`.
+
 The tool returns an unsent draft and a dashboard review URL. It never sends
 the document. If the key and request are retried, SignuDoc returns the first
 draft instead of creating another one.
 
 ### Larger PDFs
 
-When the install's storage supports direct uploads, call `request_pdf_upload`
-first. It returns a short-lived URL, upload ID, method, required headers, and
-maximum size. Upload the PDF directly to that URL, then call
-`create_envelope_draft` with the returned `uploadId` instead of `pdfBase64`.
-The upload can be used once and expires if it is not used. For example:
+When the install uses Vercel Blob or S3 storage, call `request_pdf_upload`
+first. It returns a short-lived URL, upload ID, method, size limit, and either
+required headers (PUT) or form fields (POST). Upload the PDF directly to that
+URL, then call `create_envelope_draft` with the returned `uploadId` instead of
+`pdfBase64`. SignuDoc checks the size and PDF data on the server, binds the
+upload to its requesting user, allows it to create one draft, then deletes the
+pending object. Local-disk storage does not support direct upload URLs.
+
+Blob uses a single-use PUT URL:
 
 ```sh
 curl -X PUT "$UPLOAD_URL" \
@@ -116,10 +125,44 @@ curl -X PUT "$UPLOAD_URL" \
   --data-binary @agreement.pdf
 ```
 
-Pass the tool's returned headers exactly as provided. The current built-in
-direct-upload implementation uses Vercel Blob; local-disk storage does not
-support direct upload URLs. With a storage setup that does not support them,
-use inline PDF data up to 3 MiB.
+For S3, send a multipart POST with every field returned by the tool. Keep the
+`file` part last; the example shows the shape, while field names and values
+must come from that upload response (including any session token field):
+
+```sh
+curl -X POST "$UPLOAD_URL" \
+  -F "Content-Type=application/pdf" \
+  -F "bucket=$S3_BUCKET_FIELD" \
+  -F "X-Amz-Algorithm=$S3_ALGORITHM" \
+  -F "X-Amz-Credential=$S3_CREDENTIAL" \
+  -F "X-Amz-Date=$S3_DATE" \
+  -F "key=$S3_KEY" \
+  -F "Policy=$S3_POLICY" \
+  -F "X-Amz-Signature=$S3_SIGNATURE" \
+  -F "file=@agreement.pdf;type=application/pdf"
+```
+
+Use all returned S3 form fields exactly as provided. The session-token field
+is present only when the credential chain supplies one; add its returned
+`-F` field before `file` when present. The policy restricts
+the key to this user's unique pending path, `Content-Type` to
+`application/pdf`, and the object size to the configured upload limit. A POST
+target can be submitted again until it expires; the persistent consumption
+marker prevents another draft from using the same upload.
+
+**S3 lifecycle requirement:** configure the bucket to expire objects under
+the `uploads/` prefix after one day. This removes unused pending uploads and
+consumption markers. Keep this lifetime longer than the 10-minute upload URL
+so a still-valid URL cannot outlive its marker. Ceph RGW's [current S3
+compatibility matrix](https://docs.ceph.com/en/latest/radosgw/s3/) lists POST
+Object and presigned URLs as supported, and the [Red Hat Ceph 9 guide](https://docs.redhat.com/en/documentation/red_hat_ceph_storage/9/html/developer_guide/ceph-object-gateway-and-the-s3-api)
+documents conditional `PutObject` writes. Test the policy conditions and
+conditional-write behavior with the specific Ceph release you run. The
+server checks file size and PDF content again when it creates the draft.
+If bucket versioning is enabled, also expire noncurrent versions and expired
+delete markers under `uploads/` so cleanup remains bounded.
+
+If direct upload is unavailable, use inline PDF data up to 3 MiB.
 
 ## Inspect envelopes and files
 
