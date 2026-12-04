@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import type pg from "pg";
 
 import type * as MeRouteModule from "../../app/api/v1/me/route.ts";
+import type * as WebhookDeliveriesRouteModule from "../../app/api/v1/webhook-deliveries/route.ts";
 import { createApiKey } from "../api-keys.ts";
 import { replaceDbPoolForTests } from "../db/connection.ts";
 import { openTestDatabase } from "../db/test-database.ts";
@@ -52,6 +53,7 @@ let database: pg.Pool | undefined;
 let replaced: pg.Pool | null = null;
 let route: typeof RouteModule;
 let meRoute: typeof MeRouteModule;
+let webhookDeliveriesRoute: typeof WebhookDeliveriesRouteModule;
 const createdUsers: string[] = [];
 const createdKeys: string[] = [];
 
@@ -66,6 +68,8 @@ before(async () => {
   replaced = replaceDbPoolForTests(database);
   route = await import("./route.ts");
   meRoute = await import("../../app/api/v1/me/route.ts");
+  webhookDeliveriesRoute =
+    await import("../../app/api/v1/webhook-deliveries/route.ts");
 });
 
 after(async () => {
@@ -162,6 +166,26 @@ test("prepare keys can create drafts but cannot call write routes", async () => 
 
   assert.equal((await invoke(write.key, "prepare")).status, 200);
   assert.equal((await invoke(write.key, "write")).status, 200);
+});
+
+test("prepare keys cannot read install-wide webhook deliveries", async () => {
+  const prepare = await createContext(
+    `prepare-webhooks-${randomUUID()}`,
+    "prepare",
+  );
+  const response = await webhookDeliveriesRoute.GET(
+    new Request("http://localhost:3000/api/v1/webhook-deliveries", {
+      headers: { authorization: `Bearer ${prepare.key}` },
+    }),
+  );
+
+  assert.equal(response.status, 403);
+  assert.deepEqual(await response.json(), {
+    error: {
+      code: "forbidden",
+      message: "Prepare keys cannot read webhook deliveries.",
+    },
+  });
 });
 
 test("a request whose envelope could not be noted keeps its key, so a retry cannot make a second one", async () => {

@@ -127,6 +127,7 @@ function fakeDependencies(overrides: Record<string, unknown> = {}) {
           : "agreement-certificate.pdf",
       fileType: file === "signed" ? ("signed" as const) : ("evidence" as const),
       key: "secret/storage/key",
+      sourceDocumentSha256: "0".repeat(64),
     }),
     listApiEnvelopeEvents: async (
       _userId: string,

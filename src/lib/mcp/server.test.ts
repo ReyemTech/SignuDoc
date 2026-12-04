@@ -251,6 +251,7 @@ test("authenticated HTTP clients can prepare, inspect, and download without cros
           : "agreement-certificate.pdf",
       fileType: file === "signed" ? ("signed" as const) : ("evidence" as const),
       key: "fixture-object",
+      sourceDocumentSha256: "0".repeat(64),
     }),
   };
 
