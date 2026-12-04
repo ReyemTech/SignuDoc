@@ -10,6 +10,9 @@ import {
   buildPendingUploadPrefix,
   isPendingUploadKey,
 } from "../services/storage-keys.ts";
+import { createS3PresignedPost } from "../services/storage/s3.ts";
+import { resolveStorageDriver } from "../services/storage/driver.ts";
+import { type EnvSource } from "../utils/env.ts";
 import { MAX_UPLOAD_SIZE_BYTES } from "../types/domain.ts";
 
 // Large PDFs for the API. A request to a Vercel Function is capped at
@@ -33,14 +36,22 @@ type IssueToken = (options: {
 
 type Presign = typeof presignUrl;
 
-export type ApiUpload = {
+type UploadTarget = {
   expiresAt: string;
-  headers: Record<string, string>;
   maxBytes: number;
-  method: "PUT";
   uploadId: string;
   url: string;
 };
+
+export type ApiUpload =
+  | (UploadTarget & {
+      fields: Record<string, string>;
+      method: "POST";
+    })
+  | (UploadTarget & {
+      headers: Record<string, string>;
+      method: "PUT";
+    });
 
 export function pendingUploadKeyFor(
   userId: string,
@@ -54,10 +65,18 @@ export function pendingUploadKeyFor(
 export async function issueApiUpload(
   userId: string,
   {
+    env = process.env,
     issueToken = issueSignedToken,
     now = Date.now(),
     presign = presignUrl,
-  }: { issueToken?: IssueToken; now?: number; presign?: Presign } = {},
+    presignS3Post = createS3PresignedPost,
+  }: {
+    env?: EnvSource;
+    issueToken?: IssueToken;
+    now?: number;
+    presign?: Presign;
+    presignS3Post?: typeof createS3PresignedPost;
+  } = {},
 ): Promise<ApiUpload> {
   const uploadId = randomUUID();
   const pathname = pendingUploadKeyFor(userId, uploadId);
@@ -67,6 +86,24 @@ export async function issueApiUpload(
   }
 
   const validUntil = now + UPLOAD_URL_LIFETIME_MS;
+  if (resolveStorageDriver(env) === "s3") {
+    const { url, fields } = await presignS3Post({
+      env,
+      expiresInSeconds: Math.ceil(UPLOAD_URL_LIFETIME_MS / 1000),
+      key: pathname,
+      maxBytes: MAX_UPLOAD_SIZE_BYTES,
+    });
+
+    return {
+      expiresAt: new Date(validUntil).toISOString(),
+      fields,
+      maxBytes: MAX_UPLOAD_SIZE_BYTES,
+      method: "POST",
+      uploadId,
+      url,
+    };
+  }
+
   const token = await issueToken({
     allowedContentTypes: ["application/pdf"],
     maximumSizeInBytes: MAX_UPLOAD_SIZE_BYTES,

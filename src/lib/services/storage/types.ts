@@ -31,6 +31,8 @@ export class StorageObjectNotFoundError extends Error {
 }
 
 export interface StorageService {
+  /** Atomically creates an object if absent, returning false when already set. */
+  claimObject?(key: string): Promise<boolean>;
   deleteObject(key: string): Promise<void>;
   /** Reads the whole object into memory. Use for processing, not for downloads. */
   getObject(key: string): Promise<StorageObject>;
