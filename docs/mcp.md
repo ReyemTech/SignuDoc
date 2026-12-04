@@ -1,8 +1,9 @@
 # SignuDoc MCP server
 
 SignuDoc includes a stateless Model Context Protocol (MCP) server at
-`https://<your-signudoc-host>/api/mcp`. It uses Streamable HTTP and a SignuDoc
-API key. An administrator creates a **Prepare drafts** key under **Settings,
+`https://<your-signudoc-host>/mcp`. It uses Streamable HTTP and a SignuDoc
+API key. The same endpoint remains available at `/api/mcp` for compatibility.
+An administrator creates a **Prepare drafts** key under **Settings,
 Organization, API keys**, then stores it in the MCP client's secret settings.
 
 The MCP endpoint accepts only the `prepare` scope. It can create drafts and
@@ -24,7 +25,7 @@ Add the remote server to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.signudoc]
-url = "https://sign.example.com/api/mcp"
+url = "https://sign.example.com/mcp"
 bearer_token_env_var = "SIGNUDOC_API_KEY"
 ```
 
@@ -41,7 +42,7 @@ that these tools are available:
 ## Configure another MCP client
 
 Add a remote **Streamable HTTP** MCP server with URL
-`https://sign.example.com/api/mcp` and HTTP Bearer authentication. Enter the
+`https://sign.example.com/mcp` and HTTP Bearer authentication. Enter the
 `prepare` key in the client's secret or credential store. For clients that
 use JSON configuration, the shape is typically:
 
@@ -50,7 +51,7 @@ use JSON configuration, the shape is typically:
   "mcpServers": {
     "signudoc": {
       "type": "http",
-      "url": "https://sign.example.com/api/mcp",
+      "url": "https://sign.example.com/mcp",
       "headers": {
         "Authorization": "Bearer sdk_your_prepare_key"
       }
