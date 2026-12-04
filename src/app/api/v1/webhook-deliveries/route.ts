@@ -33,7 +33,17 @@ export async function GET(request: Request) {
     request,
     "read",
     "api_webhook_deliveries_failure",
-    async () => {
+    async ({ apiKey }) => {
+      // Prepare keys are limited to envelopes they created. Delivery payloads
+      // are install-wide and can contain another envelope's full details.
+      if (apiKey.scope === "prepare") {
+        return apiError(
+          403,
+          "forbidden",
+          "Prepare keys cannot read webhook deliveries.",
+        );
+      }
+
       const url = new URL(request.url);
       const query = querySchema.safeParse({
         cursor: url.searchParams.get("cursor") ?? undefined,

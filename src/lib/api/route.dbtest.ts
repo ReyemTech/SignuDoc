@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import type pg from "pg";
 
 import type * as MeRouteModule from "../../app/api/v1/me/route.ts";
+import type * as WebhookDeliveriesRouteModule from "../../app/api/v1/webhook-deliveries/route.ts";
 import { createApiKey } from "../api-keys.ts";
 import { replaceDbPoolForTests } from "../db/connection.ts";
 import { openTestDatabase } from "../db/test-database.ts";
@@ -52,6 +53,7 @@ let database: pg.Pool | undefined;
 let replaced: pg.Pool | null = null;
 let route: typeof RouteModule;
 let meRoute: typeof MeRouteModule;
+let webhookDeliveriesRoute: typeof WebhookDeliveriesRouteModule;
 const createdUsers: string[] = [];
 const createdKeys: string[] = [];
 
@@ -66,6 +68,8 @@ before(async () => {
   replaced = replaceDbPoolForTests(database);
   route = await import("./route.ts");
   meRoute = await import("../../app/api/v1/me/route.ts");
+  webhookDeliveriesRoute =
+    await import("../../app/api/v1/webhook-deliveries/route.ts");
 });
 
 after(async () => {
@@ -92,7 +96,10 @@ after(async () => {
   }
 });
 
-async function createContext(idempotencyKey: string) {
+async function createContext(
+  idempotencyKey: string,
+  scope: "read" | "prepare" | "write" = "write",
+) {
   const id = randomUUID();
   const email = `${id}@example.test`;
 
@@ -105,9 +112,9 @@ async function createContext(idempotencyKey: string) {
     [id, `Person ${id.slice(0, 4)}`, email],
   );
 
-  const { summary } = await createApiKey(
+  const { key, summary } = await createApiKey(
     { email, userId: id },
-    { expiresInDays: null, name: "Route test", scope: "write" },
+    { expiresInDays: null, name: "Route test", scope },
     db(),
   );
 
@@ -119,6 +126,7 @@ async function createContext(idempotencyKey: string) {
       email,
       ipAddress: null,
       name: "Route test",
+      scope,
       userAgent: null,
       userId: id,
     },
@@ -127,6 +135,7 @@ async function createContext(idempotencyKey: string) {
       name: summary.name,
       scope: summary.scope,
     },
+    key,
     rateLimit: { limit: 120, remaining: 119, resetSeconds: 60 },
     request: new Request("http://localhost:3000/api/v1/envelopes", {
       headers: { "idempotency-key": idempotencyKey },
@@ -134,6 +143,50 @@ async function createContext(idempotencyKey: string) {
     }),
   };
 }
+
+test("prepare keys can create drafts but cannot call write routes", async () => {
+  const prepare = await createContext(`prepare-${randomUUID()}`, "prepare");
+  const write = await createContext(`write-${randomUUID()}`, "write");
+  const invoke = (key: string, requiredScope: "prepare" | "write") =>
+    route.handleApi(
+      new Request("http://localhost:3000/api/v1/envelopes", {
+        headers: { authorization: `Bearer ${key}` },
+      }),
+      requiredScope,
+      "api_scope_test_failure",
+      async ({ actor }) => Response.json({ scope: actor.scope }),
+    );
+
+  const prepareResponse = await invoke(prepare.key, "prepare");
+  assert.equal(prepareResponse.status, 200);
+  assert.deepEqual(await prepareResponse.json(), { scope: "prepare" });
+
+  const blockedResponse = await invoke(prepare.key, "write");
+  assert.equal(blockedResponse.status, 403);
+
+  assert.equal((await invoke(write.key, "prepare")).status, 200);
+  assert.equal((await invoke(write.key, "write")).status, 200);
+});
+
+test("prepare keys cannot read install-wide webhook deliveries", async () => {
+  const prepare = await createContext(
+    `prepare-webhooks-${randomUUID()}`,
+    "prepare",
+  );
+  const response = await webhookDeliveriesRoute.GET(
+    new Request("http://localhost:3000/api/v1/webhook-deliveries", {
+      headers: { authorization: `Bearer ${prepare.key}` },
+    }),
+  );
+
+  assert.equal(response.status, 403);
+  assert.deepEqual(await response.json(), {
+    error: {
+      code: "forbidden",
+      message: "Prepare keys cannot read webhook deliveries.",
+    },
+  });
+});
 
 test("a request whose envelope could not be noted keeps its key, so a retry cannot make a second one", async () => {
   const key = `order-${randomUUID()}`;
