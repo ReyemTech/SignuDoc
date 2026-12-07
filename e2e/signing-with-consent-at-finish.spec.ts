@@ -1,10 +1,10 @@
 import { expect, test } from "@playwright/test";
 import pg from "pg";
 
-import { e2eDatabaseUrl } from "../playwright.config";
+import { e2eDatabaseUrl, e2eRecoveryEnabled } from "../playwright.config";
 import { signInAsAdministrator } from "./support/admin-session";
 import { finishOrdinarySigning } from "./support/finish-ordinary-signing";
-import { extractLink, waitForEmail } from "./support/outbox";
+import { drainRecovery, extractLink, waitForEmail } from "./support/outbox";
 import { writeSamplePdf } from "./support/sample-pdf";
 
 // Runs after signing-flow.spec.ts, which sets up the install and its
@@ -158,6 +158,10 @@ test("an administrator lets signers agree to electronic records when they finish
   });
 
   await test.step("the envelope records the agreement once", async () => {
+    // Durable signing returns after enqueueing finalization. The fixture does
+    // not run a background scheduler, so drain it before checking the result.
+    if (e2eRecoveryEnabled) await drainRecovery();
+
     await page.goto(envelopeUrl);
     await expect(page.getByText("Completed", { exact: true })).toBeVisible();
     await expect(
