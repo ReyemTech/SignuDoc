@@ -2,8 +2,8 @@ apiVersion: v2
 name: signudoc
 description: SignuDoc with external PostgreSQL
 type: application
-version: 0.9.5
-appVersion: "0.9.5"
+version: 0.9.8
+appVersion: "0.9.8"
 kubeVersion: ">=1.27.0-0"
 sources:
   - https://github.com/ReyemTech/SignuDoc
