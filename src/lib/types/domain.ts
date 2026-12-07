@@ -48,6 +48,7 @@ export const envelopeStatuses = [
 export const signerStatuses = [
   "pending",
   "notified",
+  "reviewed",
   "signed",
   "declined",
 ] as const;
@@ -88,6 +89,7 @@ export const auditEventTypes = [
   "consented",
   "verified",
   "verification_failed",
+  "review_completed",
   "signed",
   "declined",
   "reminded_manual",

@@ -25,3 +25,18 @@ test("a failed code check still says a code was wrong", () => {
   assert.match(failedCheck("access_code"), /^Wrong identity code entered for /);
   assert.match(failedCheck("email_code"), /^Wrong identity code entered for /);
 });
+
+test("a completed review names the reviewer in the audit timeline", () => {
+  assert.equal(
+    buildTimelineDescription({
+      actorEmail: "pat@example.com",
+      actorType: "signer",
+      createdAt: 1_799_999_000,
+      envelopeId: "envelope-1",
+      event: "review_completed",
+      id: "review",
+      metadata: { signerName: "Pat" },
+    }),
+    "Review completed by Pat",
+  );
+});

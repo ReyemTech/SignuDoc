@@ -67,3 +67,41 @@ test("a template's document is kept apart from every envelope's", () => {
     buildEnvelopeOriginalPdfKey({ envelopeId, userId: "sender" }),
   );
 });
+
+test("document keys distinguish source, output and both certificate audiences across attempts", async () => {
+  const {
+    buildEnvelopeSignedPdfKey,
+    buildEnvelopeCertificateKey,
+    buildFinalizationAttemptKeys,
+    parseFinalizationAttemptKey,
+  } = await import("./storage-keys.ts");
+  const identity = { userId: "sender", envelopeId, documentId: "document-a" };
+  const prefix = `users/sender/envelopes/${envelopeId}/documents/document-a`;
+  assert.equal(buildEnvelopeOriginalPdfKey(identity), prefix + "/original.pdf");
+  assert.equal(buildEnvelopeSignedPdfKey(identity), prefix + "/final.pdf");
+  assert.equal(
+    buildEnvelopeCertificateKey({ ...identity, audience: "internal" }),
+    prefix + "/certificates/internal.pdf",
+  );
+  const attemptId = "c3372303-136f-4987-a31e-49c683ec1f5e";
+  const attempt = buildFinalizationAttemptKeys({ ...identity, attemptId });
+  for (const [name, suffix] of Object.entries({
+    signedPdf: "/final.pdf",
+    certificate: "/certificates/internal.pdf",
+    recipientCertificate: "/certificates/recipient.pdf",
+  }) as [keyof typeof attempt, string][]) {
+    const key = prefix + "/finalization/" + attemptId + suffix;
+    assert.equal(attempt[name], key);
+    assert.deepEqual(parseFinalizationAttemptKey(key), {
+      envelopeId,
+      documentId: identity.documentId,
+      leaseToken: attemptId,
+      internalKey: key.replace("/recipient.pdf", "/internal.pdf"),
+    });
+  }
+  for (const documentId of ["", ".", "..", "one/two", "one\\two"]) {
+    assert.throws(() =>
+      buildEnvelopeOriginalPdfKey({ ...identity, documentId }),
+    );
+  }
+});

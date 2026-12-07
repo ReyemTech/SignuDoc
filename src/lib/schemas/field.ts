@@ -51,6 +51,7 @@ export const fieldPlacementSchema = z
   .object({
     id: idSchema.optional(),
     envelopeId: idSchema.optional(),
+    documentId: idSchema.nullish(),
     signerId: idSchema,
     type: fieldTypeSchema,
     page: z.number().int().positive(),

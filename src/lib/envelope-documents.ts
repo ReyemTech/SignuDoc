@@ -1,0 +1,25 @@
+import { queryMany, type DbExecutor } from "./db/connection.ts";
+import {
+  envelopeDocumentSchema,
+  type EnvelopeDocumentRecord,
+} from "./schemas/envelope-document.ts";
+
+export async function listEnvelopeDocuments(
+  database: DbExecutor,
+  envelopeId: string,
+): Promise<EnvelopeDocumentRecord[]> {
+  const rows = await queryMany(
+    database,
+    `
+    select id, envelope_id as "envelopeId", display_order as "displayOrder",
+      source_pdf_key as "sourcePdfKey", source_pdf_filename as "sourcePdfFilename",
+      source_pdf_size_bytes as "sourcePdfSizeBytes", page_count as "pageCount",
+      source_pdf_hash as "sourcePdfHash", signed_pdf_key as "signedPdfKey",
+      signed_pdf_sha256 as "signedPdfSha256", provider_revision_key as "providerRevisionKey",
+      provider_revision_sha256 as "providerRevisionSha256"
+    from envelope_documents where envelope_id = $1 order by display_order
+  `,
+    [envelopeId],
+  );
+  return rows.map((row) => envelopeDocumentSchema.parse(row));
+}

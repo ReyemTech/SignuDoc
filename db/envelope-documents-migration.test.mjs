@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+
+import { openTestDatabase } from "../src/lib/db/test-database.ts";
+
+test(
+  "document migration preserves legacy artifacts, geometry and provider sessions",
+  {
+    // The plain unit suite runs without Postgres. The DB suite also runs this case.
+    skip:
+      process.env.npm_lifecycle_event === "test" &&
+      !process.env.E2E_DATABASE_URL,
+  },
+  async () => {
+    const pool = await openTestDatabase();
+    const client = await pool.connect();
+    const schema = "migration_" + randomUUID().replaceAll("-", "");
+    async function apply(name) {
+      const sql = await readFile(
+        new URL(`./migrations/${name}.sql`, import.meta.url),
+        "utf8",
+      );
+      await client.query(sql.replaceAll("public.", schema + "."));
+    }
+    try {
+      await client.query("begin");
+      await client.query(`create schema ${schema}`);
+      await client.query(`set local search_path to ${schema}`);
+      for (const name of [
+        "20260325160428_init",
+        "20261112060000_settings_and_roles",
+        "20261113090000_signature_evidence",
+        "20261116090000_signer_signatures",
+        "20261202100000_request_evidence_events",
+      ])
+        await apply(name);
+
+      await client.query(`
+      insert into "user" (id, name, email) values ('user', 'Sender', 'sender@example.test');
+      insert into envelopes (id, user_id, title, source_pdf_key, source_pdf_filename,
+        source_pdf_size_bytes, page_count, source_pdf_hash, signed_pdf_key, signed_pdf_sha256,
+        revision_key, revision_sha256, evidence_key)
+      values ('env', 'user', 'Agreement', 'old/input', 'series.pdf', 4571, 2, repeat('a',64),
+        'old/output', repeat('b',64), 'old/revision', repeat('c',64), 'old/evidence');
+      insert into signers (id, envelope_id, name, email, sign_order)
+      values ('s', 'env', 'Signer', 's@example.test', 1);
+      insert into envelope_pages (id,envelope_id,page_number,width_pt,height_pt)
+      values ('p1','env',1,612,792), ('p2','env',2,144,288);
+      insert into fields (id,envelope_id,signer_id,type,page,x,y,width,height)
+      values ('f','env','s','signature',2,.25,.125,.5,.25);
+      insert into provider_signing_sessions (id,envelope_id,signer_id,provider,level,
+        revision_key,content_digest,secret_data,submitted_at,created_at,expires_at)
+      values ('session','env','s','provider','advanced','prepared','digest','sealed',1,1,2);
+    `);
+      const before = (await client.query("select * from envelopes")).rows;
+      await apply("20261207130000_envelope_documents");
+      const documents = (await client.query("select * from envelope_documents"))
+        .rows;
+      assert.equal(documents.length, 1);
+      const doc = documents[0];
+      assert.deepEqual(doc, {
+        id: doc.id,
+        envelope_id: "env",
+        display_order: 1,
+        source_pdf_key: "old/input",
+        source_pdf_filename: "series.pdf",
+        source_pdf_size_bytes: before[0].source_pdf_size_bytes,
+        page_count: 2,
+        source_pdf_hash: "a".repeat(64),
+        signed_pdf_key: "old/output",
+        signed_pdf_sha256: "b".repeat(64),
+        provider_revision_key: "old/revision",
+        provider_revision_sha256: "c".repeat(64),
+      });
+      assert.deepEqual(
+        (await client.query("select * from envelopes")).rows,
+        before,
+      );
+      assert.deepEqual(
+        (
+          await client.query(
+            "select document_id, page_number, width_pt, height_pt from envelope_pages order by page_number",
+          )
+        ).rows,
+        [
+          {
+            document_id: doc.id,
+            page_number: 1,
+            width_pt: 612,
+            height_pt: 792,
+          },
+          {
+            document_id: doc.id,
+            page_number: 2,
+            width_pt: 144,
+            height_pt: 288,
+          },
+        ],
+      );
+      assert.deepEqual(
+        (
+          await client.query(
+            "select document_id,page,x,y,width,height from fields",
+          )
+        ).rows,
+        [
+          {
+            document_id: doc.id,
+            page: 2,
+            x: 0.25,
+            y: 0.125,
+            width: 0.5,
+            height: 0.25,
+          },
+        ],
+      );
+      assert.deepEqual(
+        (
+          await client.query(
+            "select document_id,revision_key from provider_signing_sessions",
+          )
+        ).rows,
+        [{ document_id: doc.id, revision_key: "prepared" }],
+      );
+      await client.query(`update signers set status='reviewed' where id='s'`);
+      await client.query(`insert into audit_events(id,envelope_id,event,actor_type)
+        values ('ack','env','review_completed','signer')`);
+      assert.deepEqual(
+        (await client.query("select status,signed_at from signers")).rows,
+        [{ status: "reviewed", signed_at: null }],
+      );
+    } finally {
+      await client.query("rollback");
+      client.release();
+      await pool.end();
+    }
+  },
+);

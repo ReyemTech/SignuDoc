@@ -16,7 +16,10 @@ import {
   unixTimestampSchema,
 } from "./common.ts";
 
-const sourcePdfHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+import {
+  envelopeDocumentPageSchema,
+  pdfSha256Schema,
+} from "./envelope-document.ts";
 
 export const envelopeStatusSchema = z.enum(envelopeStatuses);
 export const downloadFileTypeSchema = z.enum(downloadFileTypes);
@@ -116,12 +119,10 @@ export const downloadRequestSchema = z.object({
   type: downloadFileTypeSchema,
 });
 
-export const envelopePageSchema = z.object({
+export const envelopePageSchema = envelopeDocumentPageSchema.extend({
+  documentId: idSchema.nullish(),
   id: idSchema.optional(),
   envelopeId: idSchema.optional(),
-  pageNumber: z.number().int().positive(),
-  widthPt: z.number().positive(),
-  heightPt: z.number().positive(),
 });
 
 export const auditEventRecordSchema = z.object({
@@ -159,11 +160,11 @@ export const envelopeRecordSchema = z.object({
   pageCount: z.number().int().positive(),
   signedPdfKey: z.string().trim().min(1).nullable().optional(),
   evidenceKey: z.string().trim().min(1).nullable().optional(),
-  sourcePdfHash: sourcePdfHashSchema,
-  signedPdfSha256: sourcePdfHashSchema.nullable().optional(),
-  publicVerificationTokenHash: sourcePdfHashSchema.nullable().optional(),
-  evidenceSha256: sourcePdfHashSchema.nullable().optional(),
-  recipientEvidenceSha256: sourcePdfHashSchema.nullable().optional(),
+  sourcePdfHash: pdfSha256Schema,
+  signedPdfSha256: pdfSha256Schema.nullable().optional(),
+  publicVerificationTokenHash: pdfSha256Schema.nullable().optional(),
+  evidenceSha256: pdfSha256Schema.nullable().optional(),
+  recipientEvidenceSha256: pdfSha256Schema.nullable().optional(),
   sentAt: unixTimestampSchema.nullable().optional(),
   completedAt: unixTimestampSchema.nullable().optional(),
   declinedAt: unixTimestampSchema.nullable().optional(),
@@ -182,7 +183,7 @@ export const envelopeRecordSchema = z.object({
   signatureProvider: z.string().trim().min(1).nullable().optional(),
   /** The PDF as the last signer signed it, for provider signatures. */
   revisionKey: z.string().trim().min(1).nullable().optional(),
-  revisionSha256: sourcePdfHashSchema.nullable().optional(),
+  revisionSha256: pdfSha256Schema.nullable().optional(),
   createdAt: unixTimestampSchema,
   updatedAt: unixTimestampSchema,
 });

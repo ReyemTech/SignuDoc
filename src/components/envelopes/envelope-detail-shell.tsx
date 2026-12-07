@@ -29,6 +29,7 @@ import {
 import { describeFilesToKeep, keepPronoun } from "@/lib/files-to-keep";
 import type {
   EnvelopeDetailData,
+  EnvelopeDetailSignerView,
   EnvelopeDetailTimelineItem,
 } from "@/lib/envelopes";
 import {
@@ -76,7 +77,7 @@ type EnvelopeDetailShellProps = {
 
 type EnvelopeStatus = "draft" | "sent" | "completed" | "declined" | "voided";
 
-type SignerStatus = "signed" | "waiting" | "declined" | "pending";
+type SignerStatus = EnvelopeDetailSignerView["status"];
 
 type TimelineTone = "accent" | "danger" | "neutral" | "success";
 type DownloadFileType = "evidence" | "signed";
@@ -136,6 +137,7 @@ const statusLabelMap: Record<EnvelopeStatus, string> = {
 const signerStatusPillClasses: Record<SignerStatus, string> = {
   declined: "pill-danger",
   pending: "pill-neutral",
+  reviewed: "pill-success",
   signed: "pill-success",
   waiting: "pill-accent",
 };
@@ -143,6 +145,7 @@ const signerStatusPillClasses: Record<SignerStatus, string> = {
 const signerStatusLabelMap: Record<SignerStatus, string> = {
   declined: "Declined",
   pending: "Pending",
+  reviewed: "Reviewed",
   signed: "Signed",
   waiting: "Waiting",
 };
@@ -150,6 +153,7 @@ const signerStatusLabelMap: Record<SignerStatus, string> = {
 const signerStatusIcons: Record<SignerStatus, LucideIcon> = {
   declined: XIcon,
   pending: MinusIcon,
+  reviewed: FileTextIcon,
   signed: CheckIcon,
   waiting: ClockIcon,
 };

@@ -481,7 +481,7 @@ export type EnvelopeDetailSignerView = {
   order: number;
   /** An approver's "signed" is an approval and "declined" a rejection. */
   role: RecipientRole;
-  status: "declined" | "pending" | "signed" | "waiting";
+  status: "declined" | "pending" | "reviewed" | "signed" | "waiting";
   /** What last happened with this signer, such as "Signed", and when. */
   statusDetail?: { label: string; timestamp?: number };
   /** The step of the signing order; signers who share one sign together. */
@@ -687,6 +687,7 @@ const TIMELINE_TONE_MAP: Record<
   sent: "neutral",
   signing_link_opened: "neutral",
   signed: "success",
+  review_completed: "success",
   verification_failed: "danger",
   verified: "neutral",
   viewed: "neutral",
@@ -1959,6 +1960,8 @@ export function buildTimelineDescription(event: AuditEventRecord): string {
       return declineReason
         ? `Declined by ${targetLabel} — ${declineReason}`
         : `Declined by ${targetLabel}`;
+    case "review_completed":
+      return `Review completed by ${targetLabel}`;
     case "approved":
       return `Approved by ${targetLabel}`;
     case "rejected":
@@ -2014,6 +2017,8 @@ function buildDetailSignerStatusDetail(
   previousSignerName?: string,
 ): EnvelopeDetailSignerView["statusDetail"] {
   const approver = signer.role === "approver";
+
+  if (signer.status === "reviewed") return undefined;
 
   if (signer.status === "signed" && signer.signedAt) {
     return {

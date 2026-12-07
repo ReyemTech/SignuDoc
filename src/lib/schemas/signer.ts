@@ -15,6 +15,7 @@ import {
   unixTimestampSchema,
 } from "./common.ts";
 
+/** A read-only review has its own terminal status and no signature timestamp. */
 export const signerStatusSchema = z.enum(signerStatuses);
 export const recipientRoleSchema = z.enum(recipientRoles);
 export const duplicateSignerEmailMessage =

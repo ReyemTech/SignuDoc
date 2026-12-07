@@ -2418,6 +2418,8 @@ function getSignerCertificateActionLabel(
   const awaiting = approver ? "Awaiting approval" : "Awaiting signature";
 
   switch (signer.status) {
+    case "reviewed":
+      return "Review completed";
     case "signed":
       return `${approver ? "Approved" : "Signed"} at ${formatAuditTimestamp(signer.signedAt)}`;
     case "declined":
