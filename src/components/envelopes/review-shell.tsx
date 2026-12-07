@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import { DocumentSwitcher } from "./document-switcher";
+import { PdfPageCanvas } from "./pdf-page-canvas";
 import { DocumentThumbnail } from "@/components/shared/document-thumbnail";
 import { ShellButton } from "@/components/shared/form-shell";
 import { PageHeader } from "@/components/shared/page-header";
@@ -95,6 +97,9 @@ export function ReviewShell({
   initialState,
   record,
 }: ReviewShellProps) {
+  const [activeDocumentId, setActiveDocumentId] = useState(
+    record?.documents[0]?.id,
+  );
   const [deadlineDays, setDeadlineDays] = useState<number>(
     DEFAULT_ENVELOPE_DEADLINE_DAYS,
   );
@@ -252,12 +257,16 @@ export function ReviewShell({
     );
   }
 
+  const activeDocument =
+    record.documents.find((doc) => doc.id === activeDocumentId) ??
+    record.documents[0];
+  const isPacket = record.documents.length > 1;
   const activeRecord: ReviewRecordView = {
     copyRecipients: record.copyRecipients ?? [],
-    filename: record.filename,
-    pageCount: record.pageCount,
+    filename: activeDocument.filename,
+    pageCount: activeDocument.pageCount,
     signers: record.signers.map((signer) => ({ ...signer })),
-    sizeLabel: record.sizeLabel,
+    sizeLabel: activeDocument.sizeLabel,
     title: record.title,
   };
   const disabledReason = record.disabledReason ?? null;
@@ -302,12 +311,32 @@ export function ReviewShell({
       >
         <div className="grid gap-5 lg:grid-cols-[minmax(0,0.4fr)_minmax(0,0.6fr)]">
           <article className="well flex flex-col gap-5 p-5 sm:p-6">
-            <p className="section-eyebrow">Document</p>
-            <div className="flex h-56 items-center justify-center">
-              <DocumentThumbnail
-                envelopeId={envelopeId}
-                title={activeRecord.title}
+            {isPacket ? (
+              <DocumentSwitcher
+                activeDocumentId={activeDocument.id}
+                documents={record.documents}
+                onChange={setActiveDocumentId}
               />
+            ) : (
+              <p className="section-eyebrow">Document</p>
+            )}
+            <div
+              data-field-viewport
+              className="relative flex h-56 items-center justify-center"
+            >
+              {isPacket ? (
+                <PdfPageCanvas
+                  key={activeDocument.id}
+                  documentLabel={activeDocument.filename}
+                  documentUrl={activeDocument.sourcePreviewUrl}
+                  pageNumber={1}
+                />
+              ) : (
+                <DocumentThumbnail
+                  envelopeId={envelopeId}
+                  title={activeRecord.title}
+                />
+              )}
             </div>
             <div className="space-y-1.5">
               <h2 className="text-[1.375rem] font-extrabold leading-tight text-(--fg)">

@@ -570,7 +570,9 @@ export function UploadShell({
       }
 
       try {
-        await cacheDraftPdfBlob(payload.data.envelopeId, files[0]);
+        if (files.length === 1) {
+          await cacheDraftPdfBlob(payload.data.envelopeId, files[0]);
+        }
       } catch (error) {
         console.error(
           "Failed to cache the uploaded PDF for local preview.",

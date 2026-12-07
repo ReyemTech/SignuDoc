@@ -13,6 +13,10 @@ import { openTestDatabase } from "../db/test-database.ts";
 import {
   createDraftEnvelope,
   getDraftEnvelopeDocumentForUser,
+  getPrepareEnvelopeDataForUser,
+  getReviewEnvelopeDataForUser,
+  replaceDraftEnvelopeFields,
+  replaceDraftEnvelopeSigners,
   EnvelopeMutationError,
 } from "../envelopes.ts";
 import { recordAuditEvent } from "../services/audit.ts";
@@ -929,5 +933,139 @@ test("an invalid later PDF or field leaves no draft rows or source objects", asy
   assert.deepEqual(
     entries.filter((entry) => entry.isFile()),
     [],
+  );
+});
+
+async function createPreparationFixture(t: import("node:test").TestContext) {
+  const previous = process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+  t.after(() => {
+    if (previous === undefined)
+      delete process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+    else process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = previous;
+  });
+  process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = "true";
+  const actor = await createActor();
+  const second = await PDFDocument.create();
+  second.addPage([800, 400]);
+  second.addPage([400, 800]);
+  const { documents, envelope } = await createDraftEnvelope(
+    actor.userId,
+    {
+      title: "Prepare packet",
+      documents: [source(), { ...source(), body: await second.save() }],
+    },
+    { database },
+  );
+  const { signers } = await replaceDraftEnvelopeSigners(
+    actor.userId,
+    envelope.id,
+    {
+      signers: [{ email: "riley@example.test", name: "Riley" }],
+    },
+    database,
+  );
+  const field = { ...request().fields[0], signerId: signers[0].id, page: 1 };
+  return { userId: actor.userId, documents, envelopeId: envelope.id, field };
+}
+
+test("fields are stored with document-local page numbers", async (t) => {
+  const { userId, documents, envelopeId, field } =
+    await createPreparationFixture(t);
+  const [first, second] = documents;
+  const saved = await replaceDraftEnvelopeFields(
+    userId,
+    envelopeId,
+    {
+      fields: [
+        { ...field, documentId: first.id },
+        { ...field, documentId: second.id, page: 2 },
+      ],
+    },
+    database,
+  );
+  assert.deepEqual(
+    saved.fields.map((f) => [f.documentId, f.page]),
+    [
+      [first.id, 1],
+      [second.id, 2],
+    ],
+  );
+  const prepared = await getPrepareEnvelopeDataForUser(userId, envelopeId, {
+    database,
+  });
+  assert.ok(prepared);
+  assert.deepEqual(
+    prepared.documents.map((doc) => [
+      doc.id,
+      doc.filename,
+      doc.pages.map((p) => [p.pageNumber, p.widthPt, p.heightPt]),
+    ]),
+    [
+      [first.id, "agreement.pdf", [[1, 612, 792]]],
+      [
+        second.id,
+        "agreement.pdf",
+        [
+          [1, 800, 400],
+          [2, 400, 800],
+        ],
+      ],
+    ],
+  );
+  assert.deepEqual(
+    prepared.fields.map((f) => [f.documentId, f.page]),
+    [
+      [first.id, 1],
+      [second.id, 2],
+    ],
+  );
+  process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = "false";
+  const review = await getReviewEnvelopeDataForUser(
+    userId,
+    envelopeId,
+    database,
+  );
+  assert.equal(review?.canSend, false);
+  assert.match(review?.disabledReason ?? "", /multiple documents.*disabled/i);
+});
+
+test("field placement rejects a page from another document", async (t) => {
+  const { userId, documents, envelopeId, field } =
+    await createPreparationFixture(t);
+  const foreign = await createDraftEnvelope(
+    userId,
+    { title: "Other draft", sourcePdf: source() },
+    { database },
+  );
+  const original = { ...field, documentId: documents[1].id, page: 2 };
+  const saved = await replaceDraftEnvelopeFields(
+    userId,
+    envelopeId,
+    { fields: [original] },
+    database,
+  );
+  for (const invalid of [
+    { ...field, documentId: documents[0].id, page: 2 },
+    { ...field, documentId: foreign.documents[0].id },
+    field,
+  ]) {
+    await assert.rejects(
+      replaceDraftEnvelopeFields(
+        userId,
+        envelopeId,
+        { fields: [original, invalid] },
+        database,
+      ),
+      (error) =>
+        error instanceof EnvelopeMutationError && error.statusCode === 400,
+    );
+  }
+  const reloaded = await getPrepareEnvelopeDataForUser(userId, envelopeId, {
+    database,
+  });
+  assert.equal(reloaded?.fieldsRevision, saved.fieldsRevision);
+  assert.deepEqual(
+    reloaded?.fields.map((f) => [f.documentId, f.page]),
+    [[documents[1].id, 2]],
   );
 });

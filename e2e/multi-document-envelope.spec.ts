@@ -1,0 +1,282 @@
+import { execFile } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { expect, test as base } from "@playwright/test";
+import { hashPassword } from "better-auth/crypto";
+import { PDFDocument } from "pdf-lib";
+import pg from "pg";
+
+import { writeSamplePdf } from "./support/sample-pdf";
+import { e2eAppUrl, e2eDataDir, e2eDatabaseUrl } from "../playwright.config";
+
+const test = base.extend<{ sender: { database: pg.Pool; userId: string } }>({
+  sender: async ({ page }, runWithSender) => {
+    const database = new pg.Pool({ connectionString: e2eDatabaseUrl });
+    const userId = randomUUID();
+    const email = userId + "@example.test";
+    const password = randomUUID();
+    try {
+      // An independent verified sender lets this run on a fresh install and
+      // leaves the first-run setup and its administrator to the signing suite.
+      await database.query(
+        'insert into public."user" (id, name, email, "emailVerified") values ($1, $2, $3, true)',
+        [userId, "Packet Sender", email],
+      );
+      await database.query(
+        'insert into account (id, "accountId", "providerId", "userId", password) values ($1, $2, $3, $2, $4)',
+        [randomUUID(), userId, "credential", await hashPassword(password)],
+      );
+      const login = await page.request.post("/api/auth/sign-in/email", {
+        data: { email, password },
+        headers: { origin: e2eAppUrl },
+      });
+      expect(login.status(), await login.text()).toBe(200);
+
+      await runWithSender({ database, userId });
+    } finally {
+      await database.query('delete from public."user" where id=$1', [userId]);
+      await database.end();
+    }
+  },
+});
+
+test("prepares three PDFs with document-local fields and preserves document order", async ({
+  page,
+  sender,
+}, info) => {
+  const { database, userId } = sender;
+  const packetsEnabled =
+    process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED === "true";
+  const files = await Promise.all(
+    ["agreement.pdf", "schedule.pdf", "agreement.pdf"].map(
+      async (name, index) => {
+        const pdf = await PDFDocument.create();
+        for (let n = 0; n <= index; n++)
+          pdf
+            .addPage(index === 2 ? [800, 400] : [400, 800])
+            .drawText(name + " " + index);
+        return {
+          name,
+          mimeType: "application/pdf",
+          buffer: Buffer.from(await pdf.save()),
+        };
+      },
+    ),
+  );
+  let envelopeId: string;
+  let documentIds: string[];
+  if (packetsEnabled) {
+    await page.goto("/envelopes/new");
+    await page.getByLabel("Envelope title").fill("Packet preparation");
+    await page.getByLabel("Upload PDF").setInputFiles(files);
+    const created = page.waitForResponse(
+      (r) =>
+        r.url().endsWith("/api/envelopes") && r.request().method() === "POST",
+    );
+    await page.getByRole("button", { name: "Next ->" }).click();
+    const response = await created;
+    const result = await response.json();
+    expect(response.status(), JSON.stringify(result)).toBe(201);
+    envelopeId = result.envelopeId;
+    documentIds = result.documents.map((doc: { id: string }) => doc.id);
+  } else {
+    // Model a packet created before the operator rolled back the flag.
+    // Only the fixture process enables creation. The app still runs with it off.
+    const paths = await Promise.all(
+      files.map(async (file, i) => {
+        const dir = info.outputPath(String(i));
+        await mkdir(dir, { recursive: true });
+        const filePath = path.join(dir, file.name);
+        await writeFile(filePath, file.buffer);
+        return filePath;
+      }),
+    );
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+        "e2e/support/create-existing-packet.ts",
+        userId,
+        ...paths,
+      ],
+      {
+        env: {
+          ...process.env,
+          E2E_DATABASE_URL: e2eDatabaseUrl,
+          DATABASE_URL: e2eDatabaseUrl,
+          STORAGE_DRIVER: process.env.E2E_STORAGE_DRIVER ?? "local",
+          STORAGE_LOCAL_DIR: path.join(e2eDataDir, "storage"),
+          MULTI_DOCUMENT_ENVELOPES_ENABLED: "true",
+          AUDIT_LOG: "off",
+        },
+      },
+    );
+    ({ envelopeId, documentIds } = JSON.parse(stdout));
+    await page.goto(`/envelopes/${envelopeId}/signers`);
+  }
+  await page.getByLabel("Signer 1 name").fill("Riley Packet");
+  await page.getByLabel("Signer 1 email").fill("riley@example.test");
+  await page.getByRole("button", { name: "Next →" }).click();
+  const selector = page.getByRole("combobox", { name: "Active document" });
+  const options = [
+    "1. agreement.pdf (1 page)",
+    "2. schedule.pdf (2 pages)",
+    "3. agreement.pdf (3 pages)",
+  ];
+  await expect(selector.locator("option")).toHaveText(options);
+  await expect(selector).toHaveValue(documentIds[0]);
+  // Self-hosted HTTP origins have crypto.getRandomValues but no randomUUID.
+  await page.evaluate(() =>
+    Object.defineProperty(crypto, "randomUUID", {
+      value: undefined,
+      configurable: true,
+    }),
+  );
+  const signature = page.getByRole("button", {
+    name: "Riley Packet · Sign",
+    exact: true,
+  });
+  await page.getByRole("button", { name: "Signature", exact: true }).click();
+  await page
+    .getByLabel("Place Signature on page 1")
+    .click({ position: { x: 40, y: 80 } });
+  await expect(signature).toHaveCount(1);
+  await page.getByRole("button", { name: "Copy field", exact: true }).click();
+  await selector.selectOption(documentIds[1]);
+  await expect(signature).toHaveCount(0);
+  await page.getByRole("button", { name: "Next page", exact: true }).click();
+  await expect(page.getByText("Page 2 of 2")).toBeVisible();
+  const preview = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).searchParams.get("documentId") === documentIds[2],
+  );
+  await selector.selectOption(documentIds[2]);
+  expect((await preview).ok()).toBe(true);
+  const landscape = page
+    .getByRole("img", { name: "agreement.pdf, page 1" })
+    .locator("canvas");
+  await expect(landscape).toHaveCSS("opacity", "1");
+  expect(
+    await landscape.evaluate(
+      (canvas) =>
+        (canvas as HTMLCanvasElement).width /
+        (canvas as HTMLCanvasElement).height,
+    ),
+  ).toBeCloseTo(2, 1);
+  await expect(page.getByText("Page 1 of 3")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Previous page" }),
+  ).toBeDisabled();
+  await page.getByRole("button", { name: "Paste", exact: true }).click();
+  await expect(signature).toHaveCount(1);
+  await page.getByRole("button", { name: "Repeat on all pages" }).click();
+  await page.getByRole("button", { name: "Date", exact: true }).click();
+  await page
+    .getByLabel("Place Date on page 1")
+    .click({ position: { x: 150, y: 50 } });
+  await page.getByRole("button", { name: "Next →" }).click();
+  await expect(page).toHaveURL(/\/review$/);
+  await expect(selector.locator("option")).toHaveText(options);
+  await selector.selectOption(documentIds[2]);
+  await expect(page.getByRole("img", { name: /agreement.pdf/ })).toBeVisible();
+  await expect(
+    page.getByRole("img", { name: /agreement.pdf/ }).locator("canvas"),
+  ).toHaveCSS("opacity", "1");
+  const send = page.getByRole("button", { name: "Send envelope" });
+  if (packetsEnabled) await expect(send).toBeEnabled();
+  else {
+    await expect(send).toBeDisabled();
+    await expect(
+      page.getByText(/multiple documents are disabled/i),
+    ).toBeVisible();
+  }
+  const fields = await database.query(
+    "select document_id, page, type from fields where envelope_id=$1 order by document_id, page, type",
+    [envelopeId],
+  );
+  expect(
+    fields.rows
+      .filter((f) => f.document_id === documentIds[0])
+      .map((f) => f.page),
+  ).toEqual([1]);
+  expect(fields.rows.filter((f) => f.document_id === documentIds[1])).toEqual(
+    [],
+  );
+  expect(
+    fields.rows
+      .filter((f) => f.document_id === documentIds[2])
+      .map((f) => [f.page, f.type]),
+  ).toEqual([
+    [1, "date"],
+    [1, "signature"],
+    [2, "signature"],
+    [3, "signature"],
+  ]);
+  await page.goto(`/envelopes/${envelopeId}/prepare`);
+  await expect(signature).toHaveCount(1);
+  await selector.selectOption(documentIds[1]);
+  await expect(signature).toHaveCount(0);
+  await selector.selectOption(documentIds[2]);
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(signature).toHaveCount(1);
+  await expect(page.locator("[data-field-viewport]")).toHaveCSS(
+    "aspect-ratio",
+    "800 / 400",
+  );
+});
+
+test("a single PDF keeps its fields when an older pod answers autosave", async ({
+  page,
+  sender,
+}, info) => {
+  await page.goto("/envelopes/new");
+  await page.getByLabel("Envelope title").fill("Single agreement");
+  await page
+    .getByLabel("Upload PDF")
+    .setInputFiles(await writeSamplePdf(info.outputPath("one.pdf")));
+  await page.getByRole("button", { name: "Next ->" }).click();
+  await page.getByLabel("Signer 1 name").fill("Solo Signer");
+  await page.getByLabel("Signer 1 email").fill("solo@example.test");
+  await page.getByRole("button", { name: "Next →" }).click();
+  await expect(
+    page.getByRole("img", { name: "Rendered PDF page 1" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "Active document" }),
+  ).toHaveCount(0);
+  await page.route("**/api/envelopes/*/fields", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    for (const field of data.fields) delete field.documentId;
+    await route.fulfill({ response, json: data });
+  });
+  await page.getByRole("button", { name: "Signature", exact: true }).click();
+  const saved = page.waitForResponse(
+    (r) => r.url().endsWith("/fields") && r.request().method() === "PUT",
+  );
+  await page
+    .getByLabel("Place Signature on page 1")
+    .click({ position: { x: 40, y: 80 } });
+  expect((await saved).status()).toBe(200);
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Solo Signer · Sign", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Next →" }).click();
+  await expect(
+    page.getByRole("button", { name: "Send envelope" }),
+  ).toBeEnabled();
+  await expect(
+    page.getByRole("combobox", { name: "Active document" }),
+  ).toHaveCount(0);
+  expect(
+    (
+      await sender.database.query(
+        "select document_id = envelope_id as sole from fields where envelope_id in (select id from envelopes where user_id=$1)",
+        [sender.userId],
+      )
+    ).rows,
+  ).toEqual([{ sole: true }]);
+});

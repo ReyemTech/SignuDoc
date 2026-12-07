@@ -14,13 +14,13 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useId,
   useRef,
   useState,
   type Dispatch,
   type PointerEvent as ReactPointerEvent,
-  type MutableRefObject,
   type RefObject,
   type MouseEvent,
   type SetStateAction,
@@ -79,6 +79,7 @@ import {
   type FieldResizeHandle,
 } from "@/lib/utils/pdf-coords";
 import { InteractivePlacedField } from "./interactive-placed-field";
+import { DocumentSwitcher } from "./document-switcher";
 import { PdfPageCanvas } from "./pdf-page-canvas";
 import { getSignerPalette } from "./signer-palette";
 import {
@@ -103,22 +104,6 @@ type PrepareLiveShellProps = {
 type PrepareField = FieldPlacement & {
   id: string;
 };
-
-type LiveFieldSource = Array<{
-  dateFormat?: DateFormat;
-  groupId?: string;
-  height: number;
-  id: string;
-  label?: string;
-  options?: string[];
-  page: number;
-  required: boolean;
-  signerId: string;
-  type: PrepareFieldType;
-  width: number;
-  x: number;
-  y: number;
-}>;
 
 type PrepareShellSigner = {
   color: string;
@@ -299,7 +284,7 @@ function isSameChoice(field: PrepareField, other: PrepareField) {
   );
 }
 
-/** An id for a radio group, or for a button added to one. */
+/** Field and radio-group IDs also work on HTTP installs without randomUUID. */
 function newLocalId() {
   return typeof window !== "undefined" &&
     "crypto" in window &&
@@ -330,10 +315,13 @@ function buildLiveSigners(
 }
 
 function buildLiveFields(
-  fields: LiveFieldSource | PrepareEnvelopeData["fields"],
+  fields: ReplaceFieldsResponse["fields"] | PrepareEnvelopeData["fields"],
+  soleDocumentId: string | undefined,
 ) {
   return fields.map((field, index) => ({
     dateFormat: field.dateFormat,
+    // An older pod may answer a single-document save without this ID.
+    documentId: field.documentId ?? soleDocumentId,
     groupId: field.groupId,
     height: field.height,
     id: field.id ?? `field-${index + 1}`,
@@ -391,6 +379,7 @@ function clearSelectedFieldFromViewportClick(
 function buildFieldRequest(fields: readonly PrepareField[]) {
   return {
     fields: fields.map((field) => ({
+      documentId: field.documentId,
       dateFormat: field.type === "date" ? field.dateFormat : undefined,
       groupId: field.type === "radio" ? field.groupId : undefined,
       height: roundNormalized(field.height),
@@ -442,7 +431,12 @@ export function PrepareLiveShell({
   initialState,
   record,
 }: PrepareLiveShellProps) {
-  if (initialState === "error" || !record) {
+  if (
+    initialState === "error" ||
+    !record ||
+    !record.documents.length ||
+    record.documents.some((doc) => !doc.pages.length)
+  ) {
     return <PrepareLiveShellError envelopeId={envelopeId} />;
   }
 
@@ -528,7 +522,15 @@ function PrepareLiveShellContent({
   record: PrepareEnvelopeData;
 }) {
   const signers = buildLiveSigners(record.signers);
-  const initialFields = buildLiveFields(record.fields);
+  const isPacket = record.documents.length > 1;
+  const soleDocumentId = isPacket ? undefined : record.documents[0].id;
+  const initialFields = buildLiveFields(record.fields, soleDocumentId);
+  const [activeDocumentId, setActiveDocumentId] = useState(
+    record.documents[0].id,
+  );
+  const activeDocument = record.documents.find(
+    (doc) => doc.id === activeDocumentId,
+  )!;
   const [activePage, setActivePage] = useState(1);
   const [selectedSignerId, setSelectedSignerId] = useState(
     signers[0]?.id ?? "",
@@ -563,7 +565,6 @@ function PrepareLiveShellContent({
   // letting it overwrite a newer one (a save still on its way from a page
   // the sender left, landing after one made when they came back).
   const fieldsRevisionRef = useRef(record.fieldsRevision);
-  const fieldCounterRef = useRef(initialFields.length);
   const persistFieldsRef = useRef<
     (nextFields: readonly PrepareField[]) => Promise<PersistFieldsResult>
   >(async () => ({
@@ -575,16 +576,15 @@ function PrepareLiveShellContent({
 
   const backHref = `/envelopes/${envelopeId}/signers`;
 
-  const pageCount = record.pages.length;
-  const pageFields = fields.filter((field) => field.page === activePage);
-  const activePageRecord =
-    record.pages.find((page) => page.pageNumber === activePage) ??
-    record.pages[0];
+  const pageCount = activeDocument.pages.length;
+  const pageFields = fields.filter(
+    (field) =>
+      field.documentId === activeDocumentId && field.page === activePage,
+  );
+  const activePageRecord = activeDocument.pages[activePage - 1];
   const selectedField =
-    fields.find(
-      (field) => field.id === selectedFieldId && field.page === activePage,
-    ) ?? null;
-  const selectedFields = fields.filter((field) =>
+    pageFields.find((field) => field.id === selectedFieldId) ?? null;
+  const selectedFields = pageFields.filter((field) =>
     selectedFieldIds.includes(field.id),
   );
   const selectedSigner =
@@ -642,6 +642,7 @@ function PrepareLiveShellContent({
 
   useEffect(() => {
     let isActive = true;
+    if (isPacket) return;
     let localDocumentUrl: string | null = null;
 
     setPreferredDocumentUrl(null);
@@ -677,7 +678,7 @@ function PrepareLiveShellContent({
         URL.revokeObjectURL(localDocumentUrl);
       }
     };
-  }, [envelopeId, record.pdfUrl]);
+  }, [envelopeId, isPacket, record.pdfUrl]);
 
   useEffect(() => {
     // Leaving the page before the autosave ran would drop the last change.
@@ -788,6 +789,22 @@ function PrepareLiveShellContent({
     };
   }, [isFieldInteracting, isMobileToolsOpen, selectedFieldId]);
 
+  const pasteClipboard = useCallback(() => {
+    const pasted = pasteFieldGroup(fieldClipboard, activePage, newLocalId).map(
+      (field) => ({ ...field, documentId: activeDocumentId }),
+    );
+    setFields((current) => [...current, ...pasted]);
+    setSelectedFieldIds(pasted.map((field) => field.id));
+    setSelectedFieldId(pasted[0]?.id ?? null);
+    if (pasted[0]) setSelectedSignerId(pasted[0].signerId);
+  }, [
+    activeDocumentId,
+    activePage,
+    fieldClipboard,
+    setSelectedFieldIds,
+    setSelectedFieldId,
+  ]);
+
   useEffect(() => {
     function handleFieldClipboard(event: KeyboardEvent) {
       if (
@@ -808,21 +825,13 @@ function PrepareLiveShellContent({
         );
       } else if (event.key.toLowerCase() === "v" && fieldClipboard.length > 0) {
         event.preventDefault();
-        const pasted = pasteFieldGroup(
-          fieldClipboard,
-          activePage,
-          newLocalId,
-        ) as PrepareField[];
-        setFields((current) => [...current, ...pasted]);
-        setSelectedFieldIds(pasted.map((field) => field.id));
-        setSelectedFieldId(pasted[0]?.id ?? null);
-        setSelectedSignerId(pasted[0]?.signerId ?? selectedSignerId);
+        pasteClipboard();
       }
     }
 
     window.addEventListener("keydown", handleFieldClipboard);
     return () => window.removeEventListener("keydown", handleFieldClipboard);
-  }, [activePage, fieldClipboard, selectedFields, selectedSignerId]);
+  }, [fieldClipboard, pasteClipboard, selectedFields]);
 
   useEffect(() => {
     if (zoomLevel > DEFAULT_DOCUMENT_ZOOM_LEVEL) {
@@ -836,7 +845,7 @@ function PrepareLiveShellContent({
   useEffect(() => {
     setSelectedFieldIds([]);
     setSelectedFieldId(null);
-  }, [activePage]);
+  }, [activeDocumentId, activePage]);
 
   // Each save replaces the whole list, so saves go one at a time, in the
   // order they were asked for. Otherwise an older autosave still on its
@@ -911,7 +920,7 @@ function PrepareLiveShellContent({
     }
 
     const savedFields = payload.data?.fields
-      ? buildLiveFields(payload.data.fields)
+      ? buildLiveFields(payload.data.fields, soleDocumentId)
       : [...nextFields];
     const savedSignature = serializeFieldRequest(savedFields);
 
@@ -1155,6 +1164,19 @@ function PrepareLiveShellContent({
         </aside>
 
         <section className="flex min-w-0 flex-col gap-4 p-4 sm:p-5">
+          {isPacket ? (
+            <DocumentSwitcher
+              activeDocumentId={activeDocumentId}
+              documents={record.documents}
+              onChange={(id) => {
+                setActiveDocumentId(id);
+                setActivePage(1);
+                setSelectedFieldId(null);
+                setSelectedFieldIds([]);
+                setArmedTool(null);
+              }}
+            />
+          ) : null}
           <div className="panel rounded-[1.25rem] px-4 py-3">
             <div className="flex flex-col gap-3 lg:grid lg:grid-cols-[1fr_auto_1fr] lg:items-center">
               <div className="flex justify-center lg:justify-start">
@@ -1260,19 +1282,7 @@ function PrepareLiveShellContent({
                 <button
                   className="btn-quiet min-h-10"
                   disabled={fieldClipboard.length === 0}
-                  onClick={() => {
-                    const pasted = pasteFieldGroup(
-                      fieldClipboard,
-                      activePage,
-                      newLocalId,
-                    ) as PrepareField[];
-                    setFields((current) => [...current, ...pasted]);
-                    setSelectedFieldIds(pasted.map((field) => field.id));
-                    setSelectedFieldId(pasted[0]?.id ?? null);
-                    setSelectedSignerId(
-                      pasted[0]?.signerId ?? selectedSignerId,
-                    );
-                  }}
+                  onClick={pasteClipboard}
                   type="button"
                 >
                   Paste
@@ -1377,7 +1387,15 @@ function PrepareLiveShellContent({
                     }}
                   >
                     <PdfPageCanvas
-                      documentUrl={preferredDocumentUrl}
+                      key={activeDocumentId}
+                      documentLabel={
+                        isPacket ? activeDocument.filename : undefined
+                      }
+                      documentUrl={
+                        isPacket
+                          ? activeDocument.sourcePreviewUrl
+                          : preferredDocumentUrl
+                      }
                       pageNumber={activePage}
                     />
 
@@ -1388,9 +1406,9 @@ function PrepareLiveShellContent({
                         onClick={(event) =>
                           placeField(
                             event,
+                            activeDocumentId,
                             activePage,
                             armedTool,
-                            fieldCounterRef,
                             selectedSignerId,
                             setArmedTool,
                             setFields,
@@ -2172,9 +2190,9 @@ function handleToolSelect(
 
 function placeField(
   event: MouseEvent<HTMLButtonElement>,
+  documentId: string,
   activePage: number,
   armedTool: FieldToolId,
-  fieldCounterRef: MutableRefObject<number>,
   selectedSignerId: string,
   setArmedTool: Dispatch<SetStateAction<FieldToolId | null>>,
   setFields: Dispatch<SetStateAction<PrepareField[]>>,
@@ -2192,16 +2210,13 @@ function placeField(
     viewportWidth: pageRect.width,
   });
 
-  fieldCounterRef.current += 1;
   const nextField: PrepareField = {
     ...nextRect,
+    documentId,
     // A radio button starts a group of its own; more are added from the
     // inspector.
     groupId: tool.type === "radio" ? newLocalId() : undefined,
-    id:
-      typeof window !== "undefined" && "crypto" in window
-        ? window.crypto.randomUUID()
-        : `field-${fieldCounterRef.current}`,
+    id: newLocalId(),
     label: tool.type === "radio" ? "Option 1" : undefined,
     options: tool.type === "dropdown" ? [] : undefined,
     page: activePage,
@@ -2216,9 +2231,7 @@ function placeField(
   };
 
   const placed =
-    tool.id === "yes-no"
-      ? buildYesNoQuestion(nextField, fieldCounterRef)
-      : [nextField];
+    tool.id === "yes-no" ? buildYesNoQuestion(nextField) : [nextField];
 
   releaseStaleFocusForCanvas(document.activeElement);
   setFields((currentFields) => [...currentFields, ...placed]);
@@ -2232,21 +2245,13 @@ function placeField(
  * clicked and "No" beside it (or below or above it near the page's edge).
  * It is required, so the signer must pick exactly one.
  */
-function buildYesNoQuestion(
-  yes: PrepareField,
-  fieldCounterRef: MutableRefObject<number>,
-): PrepareField[] {
-  fieldCounterRef.current += 1;
-
+function buildYesNoQuestion(yes: PrepareField): PrepareField[] {
   return [
     { ...yes, label: "Yes", required: true },
     {
       ...yes,
       ...placeNoButton(yes),
-      id:
-        typeof window !== "undefined" && "crypto" in window
-          ? window.crypto.randomUUID()
-          : `field-${fieldCounterRef.current}`,
+      id: newLocalId(),
       label: "No",
       required: true,
     },
@@ -2337,7 +2342,10 @@ function addRadioButton(
     // Below the lowest button of the group on this page, or as low as the
     // page allows.
     const lowest = group
-      .filter((field) => field.page === source.page)
+      .filter(
+        (field) =>
+          field.documentId === source.documentId && field.page === source.page,
+      )
       .reduce((bottom, field) => Math.max(bottom, field.y), source.y);
 
     return [

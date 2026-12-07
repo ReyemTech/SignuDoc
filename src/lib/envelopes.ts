@@ -193,14 +193,14 @@ type CreateDraftEnvelopeInput = { title: string } & (
   { sourcePdf: DraftPdfSource } | { documents: DraftPdfSource[] }
 );
 
+const MULTI_DOCUMENT_DISABLED =
+  "Multiple documents are disabled on this install.";
+
 function checkDraftDocumentCount(count: number) {
   if (count === 0)
     throw new EnvelopeMutationError("A PDF file is required.", 400);
   if (count > 1 && !isMultiDocumentEnvelopesEnabled()) {
-    throw new EnvelopeMutationError(
-      "Multiple documents are disabled on this install.",
-      400,
-    );
+    throw new EnvelopeMutationError(MULTI_DOCUMENT_DISABLED, 400);
   }
 }
 
@@ -440,7 +440,10 @@ export type ReviewSignerSummary = {
   step: number;
 };
 
+type SenderDocumentPreview = ReturnType<typeof documentPreview>;
+
 export type ReviewEnvelopeData = {
+  documents: readonly (SenderDocumentPreview & { sizeLabel: string })[];
   canSend: boolean;
   /**
    * The install's signing provider, when the sender may choose signatures
@@ -487,6 +490,9 @@ export type DraftSignerStepData = {
 };
 
 export type PrepareEnvelopeData = {
+  documents: readonly (SenderDocumentPreview & {
+    pages: readonly EnvelopePageRecord[];
+  })[];
   envelopeId: string;
   fields: readonly FieldRecord[];
   /** Sent back with each save, so a save from an older page is refused. */
@@ -2800,7 +2806,8 @@ export async function getPrepareEnvelopeDataForUser(
   // refused and it asks for a reload, rather than an older list being
   // taken as the latest.
   const fieldsRevision = await readFieldsRevision(envelopeId, database);
-  const [fieldsByEnvelope, pages, signers] = await Promise.all([
+  const [documents, fieldsByEnvelope, pages, signers] = await Promise.all([
+    listEnvelopeDocuments(database, envelopeId),
     listFieldsForEnvelopeIds([envelopeId], database),
     listEnvelopePagesForEnvelopeId(envelopeId, database),
     listSignersForEnvelopeId(envelopeId, database),
@@ -2808,6 +2815,10 @@ export async function getPrepareEnvelopeDataForUser(
 
   return {
     envelopeId,
+    documents: documents.map((document) => ({
+      ...documentPreview(document, "browser"),
+      pages: pages.filter((page) => page.documentId === document.id),
+    })),
     fields: fieldsByEnvelope.get(envelopeId) ?? [],
     fieldsRevision,
     pageCount: envelope.pageCount,
@@ -2837,8 +2848,9 @@ export async function getReviewEnvelopeDataForUser(
     return null;
   }
 
-  const [signersByEnvelope, fieldsByEnvelope, copyRecipients] =
+  const [documents, signersByEnvelope, fieldsByEnvelope, copyRecipients] =
     await Promise.all([
+      listEnvelopeDocuments(database, envelopeId),
       listSignersForEnvelopeIds([envelopeId], database),
       listFieldsForEnvelopeIds([envelopeId], database),
       listCopyRecipientsForEnvelopeId(envelopeId, database),
@@ -2862,6 +2874,9 @@ export async function getReviewEnvelopeDataForUser(
       ? PART11_SHARED_EMAIL_MESSAGE
       : describeSharedEmailSameStep(signersWithSteps(signers));
   const disabledReason =
+    (documents.length > 1 && !isMultiDocumentEnvelopesEnabled()
+      ? MULTI_DOCUMENT_DISABLED
+      : null) ??
     signingOrderProblem ??
     choiceProblem ??
     approverProblem ??
@@ -2875,6 +2890,10 @@ export async function getReviewEnvelopeDataForUser(
       provider && !part11Mode && !hasApprovers ? { name: provider.name } : null,
     copyRecipients,
     disabledReason,
+    documents: documents.map((doc) => ({
+      ...documentPreview(doc, "browser"),
+      sizeLabel: formatFileSize(doc.sourcePdfSizeBytes),
+    })),
     envelopeId,
     filename: envelope.sourcePdfFilename,
     isEmpty,
