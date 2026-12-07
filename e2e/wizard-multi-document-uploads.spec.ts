@@ -2,6 +2,8 @@ import {
   Client,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
+import { stripTypeScriptTypes } from "node:module";
+import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 import { writeLargePdf, writeSamplePdf } from "./support/sample-pdf";
@@ -77,6 +79,9 @@ test("local storage prepares ordered packets using the browser, REST API keys an
   for (const doc of data.documents) {
     const preview = await page.request.get(doc.sourcePreviewUrl);
     expect(preview.status()).toBe(200);
+    expect(preview.headers()["cache-control"]).toBe("private, no-store");
+    expect(preview.headers()["x-content-type-options"]).toBe("nosniff");
+    expect(preview.headers()["content-disposition"]).toMatch(/^inline;/);
     expect((await preview.body()).byteLength).toBe(doc.sizeBytes);
   }
   await page.goto("/settings");
@@ -261,4 +266,70 @@ test("local storage prepares ordered packets using the browser, REST API keys an
   } finally {
     await client.close();
   }
+});
+
+test("a plain HTTP origin can submit single and multiple PDFs through Blob", async ({
+  page,
+}) => {
+  const uploadModule = stripTypeScriptTypes(
+    await readFile(resolve("src/lib/browser-draft-upload.ts"), "utf8"),
+  );
+  const keys: string[] = [];
+  const submitted: unknown[] = [];
+  await page.route("http://blob-upload.test/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/")
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<script type="importmap">{"imports":{"@vercel/blob/client":"/blob.js"}}</script>',
+      });
+    if (path === "/upload.js")
+      return route.fulfill({
+        contentType: "text/javascript",
+        body: uploadModule,
+      });
+    if (path === "/blob.js")
+      return route.fulfill({
+        contentType: "text/javascript",
+        body: 'export async function uploadPresigned(key,file){await fetch("/stored/"+key,{method:"PUT",body:file});}',
+      });
+    if (path.startsWith("/stored/")) {
+      keys.push(path.slice("/stored/".length));
+      expect(route.request().postData()).toBe("%PDF");
+      return route.fulfill({ status: 201 });
+    }
+    if (path === "/api/envelopes") {
+      submitted.push(route.request().postDataJSON());
+      return route.fulfill({ status: 201 });
+    }
+    return route.abort();
+  });
+  await page.goto("http://blob-upload.test/");
+  const platform = await page.evaluate(() => ({
+    secure: isSecureContext,
+    uuid: typeof crypto.randomUUID,
+  }));
+  expect(platform).toEqual({ secure: false, uuid: "undefined" });
+  await page.evaluate(async () => {
+    const path = "/upload.js";
+    const { createDraftFromUploads } = await import(path);
+    const files = ["a.pdf", "b.pdf"].map(
+      (name) => new File(["%PDF"], name, { type: "application/pdf" }),
+    );
+    await createDraftFromUploads(files.slice(0, 1), "One", "uploads/owner/");
+    await createDraftFromUploads(files, "Two", "uploads/owner/");
+  });
+  expect(new Set(keys).size).toBe(3);
+  for (const key of keys)
+    expect(key).toMatch(/^uploads\/owner\/[a-f0-9-]{36}\.pdf$/);
+  expect(submitted).toEqual([
+    { title: "One", filename: "a.pdf", uploadKey: keys[0] },
+    {
+      title: "Two",
+      documents: [
+        { filename: "a.pdf", uploadKey: keys[1] },
+        { filename: "b.pdf", uploadKey: keys[2] },
+      ],
+    },
+  ]);
 });

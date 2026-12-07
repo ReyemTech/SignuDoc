@@ -1,5 +1,6 @@
 "use client";
 
+import { createDraftFromUploads } from "@/lib/browser-draft-upload";
 import { FileTextIcon, UploadIcon } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -308,44 +309,6 @@ function UploadShellLayout({
       </section>
     </div>
   );
-}
-
-async function createDraftFromUploads(
-  files: File[],
-  title: string,
-  uploadPrefix: string | null,
-) {
-  const documents = [];
-  for (const file of files) {
-    let uploadKey: string;
-    if (uploadPrefix) {
-      const { uploadPresigned } = await import("@vercel/blob/client");
-      uploadKey = `${uploadPrefix}${crypto.randomUUID()}.pdf`;
-      await uploadPresigned(uploadKey, file, {
-        access: "private",
-        contentType: "application/pdf",
-        handleUploadUrl: "/api/uploads",
-      });
-    } else {
-      const response = await fetch("/api/uploads", {
-        method: "POST",
-        headers: { "content-type": "application/pdf" },
-        body: file,
-      });
-      if (!response.ok) return response;
-      ({ uploadKey } = await response.json());
-    }
-    documents.push({ filename: file.name, uploadKey });
-  }
-  return fetch("/api/envelopes", {
-    body: JSON.stringify(
-      documents.length === 1
-        ? { ...documents[0], title }
-        : { documents, title },
-    ),
-    headers: { "content-type": "application/json" },
-    method: "POST",
-  });
 }
 
 async function createDraftFromForm(input: { file: File; title: string }) {
