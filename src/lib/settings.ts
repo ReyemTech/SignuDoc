@@ -34,6 +34,11 @@ export type AppSettings = {
    * electronic-records-disclosure.ts.
    */
   consentDisclosure: string | null;
+  /**
+   * Signers agree to electronic records in the Finish dialog, after reading
+   * the document, instead of before it opens. Simple signatures only.
+   */
+  consentAtFinish: boolean;
   emailReadyAt: number | null;
   /**
    * A short hash of the install's logo, or null when it has none. The logo
@@ -105,6 +110,7 @@ export type SetupRequiredDecision = {
 type AppSettingsRow = {
   allowed_email_domains: string[] | null;
   brand_color: string | null;
+  consent_at_finish: boolean;
   consent_disclosure: string | null;
   email_ready_at: number | null;
   logo_hash: string | null;
@@ -147,6 +153,7 @@ const LATER_SETTINGS_COLUMNS = [
   ["require_two_factor"], // 20261117090000_sign_in_security
   ["session_idle_minutes", "session_max_hours"], // 20261117100000_session_controls
   ["consent_disclosure"], // 20261119130000_consent_disclosure
+  ["consent_at_finish"], // 20261205120000_consent_at_finish
 ] as const;
 
 type LaterSettingsColumn = (typeof LATER_SETTINGS_COLUMNS)[number][number];
@@ -171,6 +178,7 @@ const SETTINGS_COLUMNS = settingsColumnsAfter(LATER_SETTINGS_COLUMNS.length);
 const UNSET_SETTINGS: AppSettings = {
   allowedEmailDomains: [],
   brandColor: null,
+  consentAtFinish: false,
   consentDisclosure: null,
   emailReadyAt: null,
   logoVersion: null,
@@ -250,6 +258,7 @@ function mapSettingsRow(row: StoredSettingsRow): AppSettings {
   return {
     allowedEmailDomains: row.allowed_email_domains ?? [],
     brandColor: row.brand_color ?? null,
+    consentAtFinish: row.consent_at_finish ?? false,
     consentDisclosure: row.consent_disclosure ?? null,
     emailReadyAt: row.email_ready_at,
     logoVersion: row.logo_hash ?? null,
@@ -339,6 +348,7 @@ export function resolveSettings(
   return {
     ...settings,
     // The hosted service shows its own disclosure whatever is stored.
+    consentAtFinish: hosted ? false : settings.consentAtFinish,
     consentDisclosure: hosted ? null : settings.consentDisclosure,
     hosted,
     senderAddress: emailEnv.senderAddress ?? settings.senderAddress,
@@ -458,10 +468,11 @@ async function saveSettingsLocked(
         session_idle_minutes,
         session_max_hours,
         consent_disclosure,
+        consent_at_finish,
         created_at,
         updated_at
       )
-      values (true, $1, $2, $3, $4, $5, $6, $7, $8, $9, $11, $12, $13, $14, $15, $16, $17, $10, $10)
+      values (true, $1, $2, $3, $4, $5, $6, $7, $8, $9, $11, $12, $13, $14, $15, $16, $17, $18, $10, $10)
       on conflict (id) do update set
         allowed_email_domains = excluded.allowed_email_domains,
         email_ready_at = excluded.email_ready_at,
@@ -479,6 +490,7 @@ async function saveSettingsLocked(
         session_idle_minutes = excluded.session_idle_minutes,
         session_max_hours = excluded.session_max_hours,
         consent_disclosure = excluded.consent_disclosure,
+        consent_at_finish = excluded.consent_at_finish,
         updated_at = excluded.updated_at
       returning ${SETTINGS_COLUMNS}
     `,
@@ -500,6 +512,7 @@ async function saveSettingsLocked(
       next.sessionIdleMinutes,
       next.sessionMaxHours,
       next.consentDisclosure,
+      next.consentAtFinish,
     ],
   );
 

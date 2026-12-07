@@ -72,6 +72,25 @@ type EmailResponse = {
 
 type EmailAction = "add_domain" | "recheck" | "send_test";
 
+const consentTimingOptions: Array<{
+  atFinish: boolean;
+  description: string;
+  label: string;
+}> = [
+  {
+    atFinish: false,
+    description:
+      "Signers agree before the document opens. Choose this if you send consumers anything a law says they must get in writing, such as loan or insurance notices.",
+    label: "Before they see the document",
+  },
+  {
+    atFinish: true,
+    description:
+      "Signers open the document straight away and agree in the Finish dialog, just before they sign. Approvers, Part 11 envelopes and certificate signatures still agree first.",
+    label: "When they finish signing",
+  },
+];
+
 const signupModeOptions: Array<{
   description: string;
   label: string;
@@ -189,6 +208,7 @@ export function OrganizationSettings({
         body: JSON.stringify({
           allowedEmailDomains: values.allowedEmailDomains,
           brandColor: values.brandColor,
+          consentAtFinish: values.consentAtFinish,
           consentDisclosure: values.consentDisclosure,
           consentDisclosureAcknowledged: disclosureNoticeAgreed,
           organizationName: values.organizationName,
@@ -505,6 +525,41 @@ export function OrganizationSettings({
                   </ShellButton>
                 ) : null}
               </div>
+              <fieldset className="space-y-3">
+                <legend className="mb-3 text-[0.8125rem] font-semibold text-(--secondary)">
+                  When signers agree
+                </legend>
+                {consentTimingOptions.map((option) => (
+                  <label
+                    className="flex cursor-pointer items-start gap-3 rounded-2xl bg-(--surface) px-4 py-3.5 ring-2 ring-transparent transition has-[:checked]:bg-(--accent-softer) has-[:checked]:ring-(--accent)"
+                    key={option.label}
+                  >
+                    <input
+                      checked={values.consentAtFinish === option.atFinish}
+                      className="mt-1 size-4 accent-(--accent)"
+                      disabled={isSaving}
+                      name="consent-timing"
+                      onChange={() => {
+                        setValues((currentValues) => ({
+                          ...currentValues,
+                          consentAtFinish: option.atFinish,
+                        }));
+                        setFeedback(null);
+                      }}
+                      type="radio"
+                      value={option.atFinish ? "at-finish" : "before-viewing"}
+                    />
+                    <span className="space-y-1">
+                      <span className="block text-sm font-bold text-(--fg)">
+                        {option.label}
+                      </span>
+                      <span className="block text-sm leading-6 text-(--secondary)">
+                        {option.description}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </fieldset>
             </div>
           ) : null}
 

@@ -13,6 +13,7 @@ import {
   optionalTrimmedString,
   unixTimestampSchema,
 } from "./common.ts";
+import { dateFormats } from "../signing-date.ts";
 
 export const signingUnavailableStateSchema = z.enum([
   "expired",
@@ -23,6 +24,8 @@ export const signingUnavailableStateSchema = z.enum([
 ]);
 
 const signingFieldBaseSchema = z.object({
+  /** What a date field stamps. Left out, the day. */
+  dateFormat: z.enum(dateFormats).optional(),
   /** The group a radio button belongs to. */
   groupId: z.string().trim().min(1).optional(),
   height: normalizedSizeSchema,
@@ -53,6 +56,12 @@ export const signingVisibleFieldSchema = signingFieldBaseSchema.extend({
 });
 
 export const signingDisclosureSchema = z.object({
+  /**
+   * The install asks for the agreement in the Finish dialog instead of
+   * before the document opens. The page still asks first for approvers,
+   * Part 11 envelopes and certificate signatures.
+   */
+  atFinish: z.boolean().default(false),
   sections: z.array(
     z.object({
       // Empty when the section is a plain paragraph with no heading.

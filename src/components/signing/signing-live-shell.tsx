@@ -22,6 +22,11 @@ import {
 } from "@/components/layout/nav-items";
 import { PublicLegalFooter } from "@/components/layout/public-legal-links";
 import {
+  type DateFormat,
+  dateFormats,
+  formatSigningDate,
+} from "@/lib/signing-date";
+import {
   beginDocumentPanGesture,
   clampDocumentZoomLevel,
   DEFAULT_DOCUMENT_ZOOM_LEVEL,
@@ -40,6 +45,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Checkbox } from "@/components/ui/checkbox";
+import { FittedFieldText } from "@/components/ui/fitted-field-text";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -129,12 +135,6 @@ function shouldShowInlineFieldLabel(
     field.width >= compactFieldWidthThreshold &&
     field.height >= compactFieldHeightThreshold
   );
-}
-
-function shouldShowInlineFieldValue(
-  field: Pick<SigningCurrentField | SigningVisibleField, "height" | "width">,
-) {
-  return field.width >= 0.08 && field.height >= 0.03;
 }
 
 function getCanvasFieldLabel(
@@ -313,11 +313,14 @@ function getCompletionValue(
   fields: readonly SigningCurrentField[],
   {
     checkboxValues,
-    localDateLabel,
+    localDateLabels,
     signatureValues,
     signerName,
     textValues,
-  }: EnteredValues & { localDateLabel: string; signerName: string },
+  }: EnteredValues & {
+    localDateLabels: Record<DateFormat, string>;
+    signerName: string;
+  },
 ) {
   if (field.type === "signature" || field.type === "initials") {
     return signatureValues[field.id]?.value ?? "Tap to sign";
@@ -359,7 +362,7 @@ function getCompletionValue(
     return chosen ? getFieldLabel(chosen) : "Choose one";
   }
 
-  return localDateLabel;
+  return localDateLabels[field.dateFormat ?? "date"];
 }
 
 function isFieldComplete(
@@ -546,6 +549,12 @@ export function SigningLiveShell({
   // An approver reviews the document and approves or rejects it. They have
   // no fields, and Finish and Decline become Approve and Reject.
   const isApprover = record.signer.role === "approver";
+  const needsConsent = consentedAt === null;
+  // The install chose to ask in the Finish dialog. Approvers, Part 11 and
+  // certificate signatures still agree before the document opens.
+  const consentAtFinish =
+    record.disclosure.atFinish && !isApprover && !part11 && !providerSignature;
+  const needsConsentAtFinish = needsConsent && consentAtFinish;
   const isReauthReady =
     part11 === null ||
     (isMeaningConfirmed &&
@@ -579,13 +588,32 @@ export function SigningLiveShell({
   const latestTextValuesRef = useRef(textValues);
   const [drawnSignatureVersion, setDrawnSignatureVersion] = useState(0);
   const [zoomLevel, setZoomLevel] = useState(DEFAULT_DOCUMENT_ZOOM_LEVEL);
-  const [localDateLabel] = useState(() =>
-    new Intl.DateTimeFormat("en-US", {
-      day: "numeric",
-      month: "long",
-      year: "numeric",
-    }).format(new Date()),
+  // What each kind of date field will stamp. A time is kept current while
+  // the signer reads; the stamp itself is the moment they finish.
+  const [signingNow, setSigningNow] = useState(() => Date.now());
+  const showsTime = record.currentSignerFields.some(
+    (field) => field.type === "date" && (field.dateFormat ?? "date") !== "date",
   );
+  const localDateLabels = Object.fromEntries(
+    dateFormats.map((format) => [
+      format,
+      formatSigningDate(
+        signingNow,
+        new Date(signingNow).getTimezoneOffset(),
+        format,
+      ),
+    ]),
+  ) as Record<DateFormat, string>;
+
+  useEffect(() => {
+    if (!showsTime) {
+      return;
+    }
+
+    const timer = window.setInterval(() => setSigningNow(Date.now()), 15_000);
+
+    return () => window.clearInterval(timer);
+  }, [showsTime]);
   const paperGridRef = useRef<HTMLDivElement | null>(null);
   const lastFocusedFieldIdRef = useRef<string | null>(null);
   const documentPanGestureRef = useRef<DocumentPanGesture | null>(null);
@@ -889,7 +917,12 @@ export function SigningLiveShell({
   }
 
   async function handleFinishSigning() {
-    if (!canFinish || isSubmitting || !isReauthReady) {
+    if (
+      !canFinish ||
+      isSubmitting ||
+      !isReauthReady ||
+      (needsConsentAtFinish && !isConsentChecked)
+    ) {
       return;
     }
 
@@ -897,6 +930,11 @@ export function SigningLiveShell({
     setSubmitError(null);
 
     try {
+      if (needsConsentAtFinish && !(await handleConsent())) {
+        setIsSubmitting(false);
+        return;
+      }
+
       const response = await fetch(
         isApprover && record.approveUrl
           ? record.approveUrl
@@ -995,12 +1033,14 @@ export function SigningLiveShell({
         setConsentError(
           payload?.error ?? "Your agreement could not be saved right now.",
         );
-        return;
+        return false;
       }
 
       setConsentedAt(payload.consentedAt);
+      return true;
     } catch {
       setConsentError("Your agreement could not be saved right now.");
+      return false;
     } finally {
       setIsSavingConsent(false);
     }
@@ -1104,6 +1144,49 @@ export function SigningLiveShell({
       />
     );
   }
+
+  const disclosureConsent = needsConsent ? (
+    <>
+      <div
+        aria-label="Electronic records and signatures disclosure"
+        className="well max-h-[45vh] space-y-4 overflow-y-auto px-4 py-4 text-sm leading-6 text-(--secondary) sm:px-5"
+        role="region"
+        tabIndex={0}
+      >
+        {record.disclosure.sections.map((section, index) => (
+          <section key={`${index}-${section.heading}`}>
+            {section.heading ? (
+              <h3 className="font-bold text-(--fg)">{section.heading}</h3>
+            ) : null}
+            <p
+              className={
+                section.heading
+                  ? "mt-1 whitespace-pre-line"
+                  : "whitespace-pre-line"
+              }
+            >
+              {section.text}
+            </p>
+          </section>
+        ))}
+      </div>
+      <label className="flex items-start gap-3 text-sm leading-6 text-(--fg)">
+        <Checkbox
+          aria-label="I agree to use electronic records and signatures"
+          checked={isConsentChecked}
+          className="mt-1"
+          disabled={isSavingConsent}
+          onCheckedChange={(checked) => setIsConsentChecked(checked === true)}
+        />
+        <span>{record.disclosure.statement}</span>
+      </label>
+      {consentError ? (
+        <div className="notice notice-danger" role="alert">
+          {consentError}
+        </div>
+      ) : null}
+    </>
+  ) : null;
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -1298,7 +1381,7 @@ export function SigningLiveShell({
                               checkboxValue={Boolean(checkboxValues[field.id])}
                               field={field}
                               key={field.id}
-                              localDateLabel={localDateLabel}
+                              localDateLabels={localDateLabels}
                               isInvalid={isInvalidEntry(field)}
                               tooLongMessage={
                                 tooLongAnswers[field.id] !== undefined
@@ -1458,7 +1541,7 @@ export function SigningLiveShell({
                       record.currentSignerFields,
                       {
                         ...enteredValues,
-                        localDateLabel,
+                        localDateLabels,
                         signerName: record.signer.name,
                       },
                     )}
@@ -1557,6 +1640,7 @@ export function SigningLiveShell({
               intended to be binding for this document.
             </p>
           )}
+          {needsConsentAtFinish ? disclosureConsent : null}
           {part11 ? (
             <div className="grid gap-4">
               <div className="well rounded-xl px-3.5 py-3">
@@ -1624,7 +1708,9 @@ export function SigningLiveShell({
               Back
             </ShellButton>
             <ShellButton
-              disabled={!isReauthReady}
+              disabled={
+                !isReauthReady || (needsConsentAtFinish && !isConsentChecked)
+              }
               loading={isSubmitting}
               onClick={handleFinishSigning}
             >
@@ -1644,47 +1730,13 @@ export function SigningLiveShell({
         </DialogFrame>
       ) : null}
 
-      {consentedAt === null && !isDeclineDialogOpen ? (
+      {needsConsent && !consentAtFinish && !isDeclineDialogOpen ? (
         <DialogFrame
           description={`${record.senderName} sent you "${record.envelopeTitle}" to ${isApprover ? "review and approve" : "sign"} electronically.`}
           onClose={() => undefined}
           title={isApprover ? "Before you approve" : "Before you sign"}
         >
-          <div className="well max-h-[45vh] space-y-4 overflow-y-auto px-4 py-4 text-sm leading-6 text-(--secondary) sm:px-5">
-            {record.disclosure.sections.map((section, index) => (
-              <section key={`${index}-${section.heading}`}>
-                {section.heading ? (
-                  <h3 className="font-bold text-(--fg)">{section.heading}</h3>
-                ) : null}
-                <p
-                  className={
-                    section.heading
-                      ? "mt-1 whitespace-pre-line"
-                      : "whitespace-pre-line"
-                  }
-                >
-                  {section.text}
-                </p>
-              </section>
-            ))}
-          </div>
-          <label className="flex items-start gap-3 text-sm leading-6 text-(--fg)">
-            <Checkbox
-              aria-label="I agree to use electronic records and signatures"
-              checked={isConsentChecked}
-              className="mt-1"
-              disabled={isSavingConsent}
-              onCheckedChange={(checked) =>
-                setIsConsentChecked(checked === true)
-              }
-            />
-            <span>{record.disclosure.statement}</span>
-          </label>
-          {consentError ? (
-            <div className="notice notice-danger" role="alert">
-              {consentError}
-            </div>
-          ) : null}
+          {disclosureConsent}
           <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
             <ShellButton
               disabled={isSavingConsent}
@@ -1833,7 +1885,7 @@ function CurrentSignerField({
   checkboxValue,
   field,
   isInvalid,
-  localDateLabel,
+  localDateLabels,
   onCheckboxChange,
   onSignatureClick,
   onTextChange,
@@ -1846,7 +1898,7 @@ function CurrentSignerField({
   field: SigningCurrentField;
   /** True for a number field holding something that is not a number. */
   isInvalid: boolean;
-  localDateLabel: string;
+  localDateLabels: Record<DateFormat, string>;
   onCheckboxChange: (checked: boolean) => void;
   onSignatureClick: () => void;
   onTextChange: (value: string) => void;
@@ -1859,13 +1911,12 @@ function CurrentSignerField({
 }) {
   const frame = getFieldFrame(field);
   const showInlineLabel = shouldShowInlineFieldLabel(field);
-  const showInlineValue = shouldShowInlineFieldValue(field);
 
   if (field.type === "signature" || field.type === "initials") {
     return (
       <button
         aria-label={getSummaryLabel(field)}
-        className={`absolute z-2 overflow-hidden rounded-[0.375rem] border-2 border-(--accent) text-(--accent-ink) transition ${
+        className={`field-box absolute z-2 overflow-hidden rounded-[0.375rem] border-2 border-(--accent) text-(--accent-ink) transition ${
           signatureEntry?.value
             ? "bg-[rgb(var(--accent-rgb)/0.10)]"
             : "bg-[rgb(var(--accent-rgb)/0.07)] hover:bg-[rgb(var(--accent-rgb)/0.16)]"
@@ -1889,27 +1940,25 @@ function CurrentSignerField({
                 unoptimized
               />
             </span>
-          ) : signatureEntry?.value && showInlineValue ? (
-            <span
-              className="block max-w-full truncate px-1 text-sm"
+          ) : signatureEntry?.value ? (
+            <FittedFieldText
+              className="block max-w-full truncate px-1"
+              maxPixels={signatureEntry.inputMethod === "typed" ? 17 : 14}
               style={{
                 fontFamily:
                   signatureEntry.inputMethod === "typed"
                     ? typedSignatureFont
                     : undefined,
-                fontSize:
-                  signatureEntry.inputMethod === "typed"
-                    ? "1.05rem"
-                    : undefined,
               }}
-            >
-              {signatureEntry.value}
-            </span>
-          ) : showInlineLabel ? (
-            <span className="block max-w-full truncate px-1 text-xs font-bold">
-              {getCanvasFieldLabel(field)}
-            </span>
-          ) : null}
+              text={signatureEntry.value}
+            />
+          ) : (
+            <FittedFieldText
+              className="block max-w-full truncate px-1 font-bold"
+              maxPixels={12}
+              text={getCanvasFieldLabel(field)}
+            />
+          )}
         </span>
       </button>
     );
@@ -1917,17 +1966,24 @@ function CurrentSignerField({
 
   // Filled in for the signer: the day they sign, or their name.
   if (field.type === "date" || field.type === "name") {
+    const value =
+      field.type === "date"
+        ? localDateLabels[field.dateFormat ?? "date"]
+        : signerName;
+
+    // One line, made smaller if need be, as the signed PDF stamps it.
     return (
       <div
-        className="absolute z-2 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-white/92 text-sm text-(--fg)"
+        className="field-box absolute z-2 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-white/92 text-(--fg)"
         data-signing-field="true"
         style={frame}
       >
-        {showInlineValue ? (
-          <p className="flex h-full items-center truncate px-2 text-[12px] font-semibold">
-            {field.type === "date" ? localDateLabel : signerName}
-          </p>
-        ) : null}
+        <FittedFieldText
+          as="p"
+          className="flex h-full items-center justify-center px-1.5 font-semibold whitespace-nowrap"
+          maxPixels={12}
+          text={value}
+        />
       </div>
     );
   }
@@ -2087,8 +2143,6 @@ function CurrentSignerField({
 
 function VisibleFieldStamp({ field }: { field: SigningVisibleField }) {
   const frame = getFieldFrame(field);
-  const showInlineLabel = shouldShowInlineFieldLabel(field);
-  const showInlineValue = shouldShowInlineFieldValue(field);
 
   if (field.type === "radio") {
     return (
@@ -2155,38 +2209,32 @@ function VisibleFieldStamp({ field }: { field: SigningVisibleField }) {
     );
   }
 
+  const visibleValue = getVisibleFieldValue(field);
+  const isTypedSignature =
+    field.inputMethod === "typed" &&
+    (field.type === "signature" || field.type === "initials");
+
   return (
     <div
-      className="pointer-events-none absolute z-1 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-[rgba(28,29,43,0.03)] text-(--secondary)"
+      className="field-box pointer-events-none absolute z-1 overflow-hidden rounded-[0.375rem] border border-(--border-strong) bg-[rgba(28,29,43,0.03)] text-(--secondary)"
       data-signing-field="true"
       style={frame}
     >
       <div className="flex h-full w-full items-center overflow-hidden px-1">
-        {showInlineValue ? (
-          <p
-            className={`truncate ${
-              showInlineLabel ? "text-[12px]" : "w-full text-center text-[11px]"
-            } font-medium`}
-            style={{
-              fontFamily:
-                field.inputMethod === "typed" &&
-                (field.type === "signature" || field.type === "initials")
-                  ? typedSignatureFont
-                  : undefined,
-              fontSize:
-                field.inputMethod === "typed" &&
-                (field.type === "signature" || field.type === "initials")
-                  ? "1rem"
-                  : undefined,
-            }}
-          >
-            {getVisibleFieldValue(field)}
-          </p>
-        ) : showInlineLabel ? (
-          <p className="w-full truncate text-center text-[11px] font-semibold text-(--tertiary)">
-            {getCanvasFieldLabel(field)}
-          </p>
-        ) : null}
+        {/* Centred like the signed PDF stamps them. */}
+        <FittedFieldText
+          as="p"
+          className={`truncate font-medium ${
+            field.type === "date" || field.type === "name" || isTypedSignature
+              ? "w-full text-center"
+              : ""
+          }`}
+          maxPixels={isTypedSignature ? 16 : 12}
+          style={{
+            fontFamily: isTypedSignature ? typedSignatureFont : undefined,
+          }}
+          text={visibleValue}
+        />
       </div>
     </div>
   );

@@ -98,8 +98,8 @@ test("deadline banner and dialog copy match embedded vs email link recovery (iss
   const embeddedExpiredBanner = describeEnvelopeDeadline({
     delivery: "embedded",
     expired: true,
-    expiresAtLabel: label,
-  });
+    expiresAt: label,
+  }).join("");
 
   assert.equal(
     embeddedExpiredBanner,
@@ -109,24 +109,24 @@ test("deadline banner and dialog copy match embedded vs email link recovery (iss
     describeEnvelopeDeadline({
       delivery: "email",
       expired: true,
-      expiresAtLabel: label,
-    }),
+      expiresAt: label,
+    }).join(""),
     `Expired ${label}. Nobody can sign until you set a new deadline.`,
   );
   assert.equal(
     describeEnvelopeDeadline({
       delivery: "embedded",
       expired: false,
-      expiresAtLabel: label,
-    }),
+      expiresAt: label,
+    }).join(""),
     `Expires ${label}.`,
   );
   assert.equal(
     describeEnvelopeDeadline({
       delivery: "email",
       expired: false,
-      expiresAtLabel: null,
-    }),
+      expiresAt: null,
+    }).join(""),
     "No deadline. Each signing link lasts seven days.",
   );
 

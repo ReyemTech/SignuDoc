@@ -41,7 +41,7 @@ const workflowSteps: readonly WorkflowStep[] = [
   },
   {
     title: "Place fields",
-    body: "Drop signature, initials, date, text, and checkbox fields onto the page.",
+    body: "Drop signature, initials, date, name, text, number, checkbox, dropdown, and radio fields onto the page.",
   },
   {
     title: "Send and track",
@@ -83,7 +83,7 @@ const faqItems: readonly FaqItem[] = [
   {
     question: "What field types can I place on a document?",
     answer:
-      "Signature, initials, date, text, and checkbox. Everything most documents need.",
+      "Signature, initials, date, name, text, number, checkbox, dropdown, and radio.",
   },
   {
     question: "Can I remind a signer if they are taking too long?",

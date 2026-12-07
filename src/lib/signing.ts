@@ -96,7 +96,11 @@ import {
   storeEnvelopeCertificatePdf,
   storeRecipientEnvelopeCertificatePdf,
 } from "./services/pdf-finalize.ts";
-import { buildSigningInvitationEmail } from "./services/signing-invitation-email.ts";
+import {
+  buildSigningInvitationEmail,
+  subjectForSigner,
+} from "./services/signing-invitation-email.ts";
+import { findSignersSharingEmailOrNone } from "./signers-sharing-email.ts";
 import { readEmbedEvidence } from "./embedding.ts";
 import { issueSigningLink } from "./services/signing-links.ts";
 import { signingProviderById } from "./services/signing-providers.ts";
@@ -147,6 +151,7 @@ import {
   routeAfterSignatures,
   signingStepOf,
 } from "./signing-steps.ts";
+import { type DateFormat, formatSigningDate } from "./signing-date.ts";
 
 export type SigningRequestMeta = {
   cloudFrontEvidence?: Record<string, string>;
@@ -218,6 +223,7 @@ type SigningSignerRow = {
 type SigningFieldRow = {
   checked: boolean | null;
   createdAt: number;
+  dateFormat: DateFormat | null;
   envelopeId: string;
   groupId: string | null;
   height: number;
@@ -570,6 +576,7 @@ function mapFieldRow(row: SigningFieldRow) {
     checked: row.checked,
     createdAt: row.createdAt,
     envelopeId: row.envelopeId,
+    dateFormat: row.dateFormat ?? undefined,
     groupId: row.groupId ?? undefined,
     height: row.height,
     id: row.id,
@@ -751,6 +758,7 @@ async function listFieldRows(
         checked,
         options,
         group_id AS "groupId",
+        date_format AS "dateFormat",
         submitted_at AS "submittedAt",
         created_at AS "createdAt",
         updated_at AS "updatedAt"
@@ -2087,6 +2095,9 @@ async function readSignerDisclosure(
   );
 
   return {
+    // Where this install asks for the agreement: before the document opens,
+    // or in the Finish dialog. Read with the words, so both are current.
+    atFinish: settings.consentAtFinish,
     customDisclosure,
     sections,
     // A custom disclosure is named by the words as this signer reads them,
@@ -2367,6 +2378,7 @@ export async function getSigningPayloadForToken(
   const currentSignerFields = context.fields
     .filter((field) => field.signerId === context.signer.id)
     .map((field) => ({
+      dateFormat: field.dateFormat,
       groupId: field.groupId,
       height: field.height,
       id: field.id,
@@ -2424,6 +2436,7 @@ export async function getSigningPayloadForToken(
     consentedAt: checkState.consentedAt,
     currentSignerFields,
     disclosure: {
+      atFinish: disclosure.atFinish,
       sections: disclosure.sections,
       statement: CONSENT_STATEMENT,
       version: disclosure.version,
@@ -2793,10 +2806,6 @@ function buildSignerSubmission(
 
   // Names this submission's drawn signatures apart from any other's.
   const submissionId = randomUUID();
-  const localDateValue = formatLocalSigningDate(
-    submittedAt,
-    parsedInput.clientTimezoneOffsetMinutes,
-  );
   const drawnSignatureUploads: Array<{
     body: Uint8Array;
     imageKey: string;
@@ -2864,7 +2873,11 @@ function buildSignerSubmission(
         imageKey: null,
         inputMethod: "auto",
         submittedAt,
-        value: localDateValue,
+        value: formatSigningDate(
+          submittedAt * 1000,
+          parsedInput.clientTimezoneOffsetMinutes,
+          field.dateFormat,
+        ),
       });
       continue;
     }
@@ -3446,6 +3459,12 @@ async function submitSigningOnce(
       // an embedded envelope nobody is emailed: the app starts the next
       // step's turns, and the signer.signed webhook shows who is next.
       const invitations = embedded ? [] : nextSignerDeliveries;
+      // The signature is saved by now, so a failed lookup only leaves the
+      // invitations without the name of who each is for.
+      const sharingEmail =
+        invitations.length > 0
+          ? await findSignersSharingEmailOrNone(context.envelope.id, database)
+          : new Set<string>();
 
       if (durable) {
         await tryDeliverWorkflowEmails(emailJobs, { database, emailService });

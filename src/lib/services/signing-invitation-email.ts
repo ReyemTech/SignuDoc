@@ -19,6 +19,12 @@ type SigningInvitationEmailInput = {
   /** An approver is asked to approve, not to sign. A signer by default. */
   role?: "approver" | "signer";
   senderName: string;
+  /**
+   * Another signer of the envelope has the same email address, such as a
+   * couple with one inbox. The email then names who it is for, in its
+   * subject and its text, so each person opens their own link.
+   */
+  sharedAddress?: boolean;
   signerEmail: string;
   signerName: string;
   signingUrl: string;
@@ -87,6 +93,7 @@ export function buildSigningInvitationEmail(
     "",
     `${action.linkText} here:`,
     input.signingUrl,
+    ...(sharedAddressLine ? ["", sharedAddressLine] : []),
     ...(deadlineLine ? ["", deadlineLine] : []),
     "",
     accountLine,
@@ -96,6 +103,7 @@ export function buildSigningInvitationEmail(
     `<p>Hi ${escapeHtml(input.signerName)},</p>`,
     `<p>${escapeHtml(input.senderName)} sent you &ldquo;${escapeHtml(input.envelopeTitle)}&rdquo; through ${escapeHtml(productName)}.</p>`,
     `<p><a href="${escapeHtml(input.signingUrl)}">${escapeHtml(action.linkText)}</a></p>`,
+    sharedAddressLine ? `<p>${escapeHtml(sharedAddressLine)}</p>` : "",
     deadlineLine ? `<p>${escapeHtml(deadlineLine)}</p>` : "",
     `<p>${escapeHtml(accountLine)}</p>`,
     "<p>If you receive a newer invitation or reminder link, use the newest one.</p>",

@@ -2,11 +2,17 @@
 # signed build provenance, attached to the release.
 #
 # - signudoc-<version>.cdx.json: every npm package the app ships, with
-#   versions and licenses, in CycloneDX format (npm sbom).
+#   versions and licenses, in CycloneDX format: what `npm ci --omit=dev`
+#   installs (scripts/release-sbom.ts; src/lib/sbom.ts says why it is not
+#   `npm sbom --omit=dev`).
 # - signudoc-<version>.tar.gz: the source of the tagged commit.
 # - GitHub artifact attestations for both, signed through Sigstore, so
 #   anyone can check they were made by this workflow from this repository:
 #     gh attestation verify signudoc-<version>.tar.gz -R NYLLON-SOFTWARE/SignuDoc
+#
+# The SBOM is made with the code of the commit this workflow runs from, not
+# the tag's, so running it by hand for an earlier release makes that
+# release's SBOM again with the current code.
 #
 # Only in the SignuDoc repository itself; a copy skips it.
 
@@ -40,6 +46,12 @@ jobs:
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
+      # The SBOM code, from this workflow's own commit (see above).
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .nvmrc
@@ -50,7 +62,7 @@ jobs:
           version="${TAG#v}"
           echo "VERSION=${version}" >> "$GITHUB_ENV"
           mkdir -p dist
-          npm sbom --omit=dev --sbom-format=cyclonedx --sbom-type=application > "dist/signudoc-${version}.cdx.json"
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON release-tools/scripts/release-sbom.ts > "dist/signudoc-${version}.cdx.json"
           git archive --format=tar.gz --prefix="signudoc-${version}/" -o "dist/signudoc-${version}.tar.gz" HEAD
           (cd dist && sha256sum * > SHA256SUMS)
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0

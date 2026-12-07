@@ -11,10 +11,11 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
-import { type ReactNode, useState } from "react";
+import { Fragment, type ReactNode, useState } from "react";
 
 import { DocumentThumbnail } from "@/components/shared/document-thumbnail";
 import { ShellButton } from "@/components/shared/form-shell";
+import { LocalTime } from "@/components/shared/local-time";
 import { Textarea } from "@/components/ui/textarea";
 import { StatusPanel } from "@/components/shared/status-panel";
 import { SaveTemplateDialog } from "@/components/templates/save-template-dialog";
@@ -48,7 +49,8 @@ import { getSignerPalette } from "./signer-palette";
 
 /** A finished envelope an administrator has scheduled to be deleted. */
 export type EnvelopeDeletionNotice = {
-  deleteOnLabel: string;
+  /** Unix seconds. */
+  deleteAfter: number;
   /** Shown to administrators only. */
   reason: string | null;
   requestedByEmail: string;
@@ -89,14 +91,14 @@ type EnvelopeDetailSigner = {
   /** An approver's "signed" is shown as approved, "declined" as rejected. */
   role?: "approver" | "signer";
   status: SignerStatus;
-  statusDateLabel?: string;
+  statusDetail?: { label: string; timestamp?: number };
   /** Signers who share a step sign at the same time. */
   step?: number;
   tint?: string;
 };
 
 type EnvelopeDetailRecord = {
-  createdAtLabel: string;
+  createdAt: number;
   signers: readonly EnvelopeDetailSigner[];
   status: EnvelopeStatus;
   timeline: readonly EnvelopeDetailTimelineItem[];
@@ -235,7 +237,7 @@ export function EnvelopeDetailShell({
   }
 
   const activeRecord: EnvelopeDetailRecord = {
-    createdAtLabel: record.createdAtLabel,
+    createdAt: record.createdAt,
     signers: record.signers,
     status: record.status,
     timeline: record.timeline,
@@ -259,8 +261,11 @@ export function EnvelopeDetailShell({
     : describeEnvelopeDeadline({
         delivery: record.delivery,
         expired: isExpired,
-        expiresAtLabel: deadline.expiresAtLabel,
-      });
+        expiresAt:
+          deadline.expiresAt === null ? null : (
+            <LocalTime timestamp={deadline.expiresAt} />
+          ),
+      }).map((part, index) => <Fragment key={index}>{part}</Fragment>);
   const isEmbedded = record.delivery === "embedded";
   const reminderIntervalDays = isEmbedded
     ? null
@@ -636,7 +641,8 @@ export function EnvelopeDetailShell({
                       : statusLabelMap[activeRecord.status]}
                 </span>
                 <p className="text-sm text-(--secondary)">
-                  Created {activeRecord.createdAtLabel}
+                  Created{" "}
+                  <LocalTime format="date" timestamp={activeRecord.createdAt} />
                 </p>
                 {ownerLabel ? (
                   <p className="text-sm text-(--secondary)">
@@ -789,7 +795,11 @@ export function EnvelopeDetailShell({
             role="status"
           >
             <p className="font-semibold">
-              Scheduled to be deleted on {scheduledDeletion.deleteOnLabel}
+              Scheduled to be deleted on{" "}
+              <LocalTime
+                format="date"
+                timestamp={scheduledDeletion.deleteAfter}
+              />
             </p>
             <p className="text-(--secondary)">
               {canDeleteFinished
@@ -966,9 +976,18 @@ export function EnvelopeDetailShell({
                                 ? "Rejected"
                                 : signerStatusLabelMap[signer.status]}
                           </span>
-                          {signer.statusDateLabel ? (
+                          {signer.statusDetail ? (
                             <p className="text-xs text-(--tertiary)">
-                              {signer.statusDateLabel}
+                              {signer.statusDetail.label}
+                              {signer.statusDetail.timestamp !== undefined ? (
+                                <>
+                                  {" "}
+                                  <LocalTime
+                                    format="shortDate"
+                                    timestamp={signer.statusDetail.timestamp}
+                                  />
+                                </>
+                              ) : null}
                             </p>
                           ) : null}
                           {isOwnEnvelope &&
@@ -1052,10 +1071,19 @@ export function EnvelopeDetailShell({
                   />
                 ) : null}
                 <p className="text-[0.8125rem] font-semibold text-(--tertiary)">
-                  {event.timestamp}
+                  <LocalTime
+                    format="shortDateTime"
+                    timestamp={event.timestamp}
+                  />
                 </p>
                 <p className="mt-0.5 text-sm leading-6 text-(--fg)">
-                  {event.description}
+                  {event.deadlineAt === undefined ? (
+                    event.description
+                  ) : (
+                    <>
+                      Deadline set to <LocalTime timestamp={event.deadlineAt} />
+                    </>
+                  )}
                 </p>
                 {event.requestEvidence ? (
                   <details className="mt-2 rounded-lg border border-(--border) bg-(--surface) px-3 py-2">

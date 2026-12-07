@@ -3,7 +3,11 @@ import {
   envelopeTitleSchema,
   nameSchema,
 } from "./schemas/common.ts";
-import { duplicateSignerEmailMessage } from "./schemas/signer.ts";
+import {
+  describeSharedEmailSameStep,
+  duplicateSignerEmailMessage,
+  signerIdentityKey,
+} from "./schemas/signer.ts";
 
 // CSV for sending one template to many people: a header that names the
 // template's signer roles, then one envelope per row. The parser is small
@@ -373,10 +377,10 @@ function duplicateRowMessage(rowNumber: number): string {
   return `This row is the same as row ${String(rowNumber)}.`;
 }
 
-function signerEmailKey(signers: readonly BulkSendSigner[]): string {
-  return signers
-    .map((signer) => signer.email.trim().toLowerCase())
-    .join("\u0000");
+// Who fills each role, in order. Two people may share an address, so a
+// row is told apart by each signer's address and name together.
+function rowSignersKey(signers: readonly BulkSendSigner[]): string {
+  return JSON.stringify(signers.map((signer) => signerIdentityKey(signer)));
 }
 
 export function summarizeBulkSendRows(
@@ -405,8 +409,10 @@ function skipped(row: ParsedBulkSendRow, reason: string): BulkSendRowResult {
 function firstSignerProblem(
   signers: readonly BulkSendSigner[],
   copyRecipientEmails: ReadonlySet<string>,
+  roleSteps: readonly number[],
 ): string | null {
-  const emails = new Set<string>();
+  // Two signers of a row may share an address when their names differ.
+  const people = new Set<string>();
 
   for (const signer of signers) {
     if (signer.name.length === 0) {
@@ -430,8 +436,9 @@ function firstSignerProblem(
     }
 
     const email = addressed.data.toLowerCase();
+    const person = signerIdentityKey({ email, name: named.data });
 
-    if (emails.has(email)) {
+    if (people.has(person)) {
       return duplicateSignerEmailMessage;
     }
 
@@ -439,10 +446,18 @@ function firstSignerProblem(
       return "This address is already a signer or a copy recipient.";
     }
 
-    emails.add(email);
+    people.add(person);
   }
 
-  return null;
+  // Two who share an address sign one after the other, so they cannot
+  // fill roles of the same step of the template's signing order.
+  return describeSharedEmailSameStep(
+    signers.map((signer, index) => ({
+      email: signer.email,
+      name: signer.name,
+      step: roleSteps[index] ?? index + 1,
+    })),
+  );
 }
 
 /**
@@ -453,6 +468,9 @@ function firstSignerProblem(
 export function validateBulkSendRows(
   rows: readonly ParsedBulkSendRow[],
   copyRecipientEmails: readonly string[] = [],
+  // Each role's step of the signing order, in role order. Left out, or
+  // for a template saved before steps, each role has a step of its own.
+  roleSteps: readonly number[] = [],
 ): BulkSendRowResult[] {
   const seen = new Map<string, number>();
   const copyEmails = new Set(
@@ -478,14 +496,18 @@ export function validateBulkSendRows(
       continue;
     }
 
-    const signerProblem = firstSignerProblem(row.signers, copyEmails);
+    const signerProblem = firstSignerProblem(
+      row.signers,
+      copyEmails,
+      roleSteps,
+    );
 
     if (signerProblem) {
       results.push(skipped(row, signerProblem));
       continue;
     }
 
-    const key = signerEmailKey(row.signers);
+    const key = rowSignersKey(row.signers);
     const earlier = seen.get(key);
 
     if (earlier !== undefined) {

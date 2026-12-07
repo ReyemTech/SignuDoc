@@ -1154,7 +1154,18 @@ export async function collectValidationData(
   const queue: Certificate[] = [];
 
   for (const signature of signatures) {
-    for (const certificate of cmsCertificates(signature)) {
+    let certificates: Buffer[];
+
+    try {
+      certificates = cmsCertificates(signature);
+    } catch {
+      // A damaged signature in a file someone else signed carries nothing
+      // to collect, and must not cost the seal its validation data.
+      result.problems.push("A signature in the file could not be read.");
+      continue;
+    }
+
+    for (const certificate of certificates) {
       queue.push(addToPool(parseCertificate(certificate)));
     }
   }
