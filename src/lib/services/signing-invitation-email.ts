@@ -74,12 +74,42 @@ export function buildAccountLine(
     : `You do not need a ${productName} account to ${accountLine}.`;
 }
 
+/**
+ * Prefixes messages addressed to a shared inbox so each signer can find
+ * their own link.
+ */
+export function subjectForSigner(
+  subject: string,
+  signerName: string,
+  sharedAddress = false,
+): string {
+  return sharedAddress ? `For ${signerName}: ${subject}` : subject;
+}
+
+/** Tells people who share an address which link is theirs, or nothing. */
+export function buildSharedAddressLine(
+  signerName: string,
+  sharedAddress = false,
+): string | null {
+  return sharedAddress
+    ? `This link is for ${signerName} only. Anyone else who shares this email address gets their own link.`
+    : null;
+}
+
 export function buildSigningInvitationEmail(
   input: SigningInvitationEmailInput,
 ): TransactionalEmailMessage {
   const { productName } = input.branding;
   const action = describeRequestedAction(input.role);
-  const subject = emailSubject`${input.senderName} requested your ${action.noun} on "${input.envelopeTitle}"`;
+  const subject = subjectForSigner(
+    emailSubject`${input.senderName} requested your ${action.noun} on "${input.envelopeTitle}"`,
+    input.signerName,
+    input.sharedAddress,
+  );
+  const sharedAddressLine = buildSharedAddressLine(
+    input.signerName,
+    input.sharedAddress,
+  );
   const deadlineLine = buildDeadlineLine(input.expiresAt, input.durable);
   const accountLine = buildAccountLine(
     productName,

@@ -330,6 +330,7 @@ export async function sealForTheLongTerm(
       prepared,
       await buildCadesSignature(prepared.signedRanges, identity, {
         timestampUrl,
+        signal: options.signal,
       }),
     );
   } catch (error) {

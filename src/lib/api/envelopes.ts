@@ -99,6 +99,7 @@ export const apiCopyRecipientSchema = z.object({
 });
 
 export const apiFieldSchema = z.object({
+  dateFormat: z.enum(dateFormats).optional(),
   groupId: z.string().trim().min(1).max(64).optional(),
   height: z
     .number()

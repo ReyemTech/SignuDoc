@@ -274,9 +274,17 @@ function buildReminderEmail(input: {
 }) {
   const automatic = input.kind === "automatic";
   const action = describeRequestedAction(input.signerRole);
-  const subject = automatic
-    ? emailSubject`Reminder: ${input.senderName} is waiting for your ${action.noun} on "${input.envelopeTitle}"`
-    : emailSubject`${input.senderName} sent you a reminder to ${action.verb} "${input.envelopeTitle}"`;
+  const subject = subjectForSigner(
+    automatic
+      ? emailSubject`Reminder: ${input.senderName} is waiting for your ${action.noun} on "${input.envelopeTitle}"`
+      : emailSubject`${input.senderName} sent you a reminder to ${action.verb} "${input.envelopeTitle}"`,
+    input.signerName,
+    input.sharedAddress,
+  );
+  const sharedAddressLine = buildSharedAddressLine(
+    input.signerName,
+    input.sharedAddress,
+  );
   const introLine = automatic
     ? `${input.senderName} is still waiting for your ${action.noun} on "${input.envelopeTitle}", sent through ${input.branding.productName}.`
     : `${input.senderName} sent you a reminder to ${action.verb} "${input.envelopeTitle}" through ${input.branding.productName}.`;
@@ -586,6 +594,7 @@ async function persistReminder(
       userId: persistedEnvelope.userId,
     };
     if (durable) {
+      const sharingEmail = await findSignersSharingEmailOrNone(envelopeId, tx);
       const { id } = await enqueueEmail(
         {
           message: reminderMessage(
@@ -593,6 +602,7 @@ async function persistReminder(
             request.kind,
             await getBranding(process.env, tx),
             true,
+            sharingEmail.has(persisted.signerId),
           ),
           dedupeKey: `reminder/${auditEvent.id}`,
           envelopeId,
@@ -621,6 +631,7 @@ function reminderMessage(
   kind: ReminderRequest["kind"],
   branding: Branding,
   durable = false,
+  sharedAddress = false,
 ) {
   return buildReminderEmail({
     branding,
@@ -631,6 +642,7 @@ function reminderMessage(
     kind,
     part11: persisted.envelopePart11,
     senderName: persisted.senderName,
+    sharedAddress,
     signerEmail: persisted.signerEmail,
     signerName: persisted.signerName,
     signerRole: persisted.signerRole,
@@ -659,7 +671,13 @@ async function deliverReminder(
 
     reminderMessageId = (
       await emailService.send(
-        reminderMessage(persisted, kind, await getBranding()),
+        reminderMessage(
+          persisted,
+          kind,
+          await getBranding(),
+          false,
+          sharingEmail.has(persisted.signerId),
+        ),
       )
     ).messageId;
   } catch (error) {

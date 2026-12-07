@@ -309,7 +309,13 @@ function buildSignerErrors(
 
   for (const [index, signer] of signers.entries()) {
     const signerErrors: SignerErrors = {};
-    const normalizedEmail = signer.email.trim().toLowerCase();
+    const email = signer.email.trim().toLowerCase();
+    const sameStepIndex = signers.findIndex(
+      (other, otherIndex) =>
+        otherIndex < index &&
+        steps[otherIndex] === steps[index] &&
+        other.email.trim().toLowerCase() === email,
+    );
 
     const nameProblem = describeNameProblem(signer.name);
     const emailProblem = describeEmailProblem(signer.email);
@@ -320,7 +326,7 @@ function buildSignerErrors(
 
     if (emailProblem) {
       signerErrors.email = emailProblem;
-    } else if (emailCounts[normalizedEmail] > 1) {
+    } else if ((personCounts[signerIdentityKey(signer)] ?? 0) > 1) {
       signerErrors.email = duplicateSignerEmailMessage;
     } else if (email.length > 0 && sameStepIndex >= 0) {
       signerErrors.email = `Signer ${String(sameStepIndex + 1)} has this address too, so they sign one after the other. Put them in different steps.`;

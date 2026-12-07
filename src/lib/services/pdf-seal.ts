@@ -425,24 +425,149 @@ export type PreparedSealPdf = {
   slot: { close: number; open: number };
 };
 
-  readonly signal?: AbortSignal;
-  constructor(
-    identity: SealIdentity,
-    timestampUrl: string | null,
-    signal?: AbortSignal,
-  ) {
-    super();
-    this.identity = identity;
-    this.timestampUrl = timestampUrl;
-    this.signal = signal;
+/**
+ * The placeholder helper reads the form's /Fields and /SigFlags without
+ * resolving a reference: an indirect /Fields is replaced by an empty list,
+ * dropping every field the document had (a signature made before upload
+ * among them). Both are made direct first.
+ */
+function resolveFormEntries(pdfDocument: PDFDocument): void {
+  const acroForm = pdfDocument.catalog.lookupMaybe(
+    PDFName.of("AcroForm"),
+    PDFDict,
+  );
+
+  if (!acroForm) {
+    return;
   }
 
-  async sign(content: Buffer): Promise<Buffer> {
-    return Buffer.from(
-      await buildCadesSignature(new Uint8Array(content), this.identity, {
-        timestampUrl: this.timestampUrl,
-        signal: this.signal,
-      }),
+  const fields = acroForm.lookupMaybe(PDFName.of("Fields"), PDFArray);
+
+  if (fields && acroForm.get(PDFName.of("Fields")) !== fields) {
+    acroForm.set(PDFName.of("Fields"), fields.clone());
+  }
+
+  const flags = acroForm.lookupMaybe(PDFName.of("SigFlags"), PDFNumber);
+
+  if (flags && acroForm.get(PDFName.of("SigFlags")) !== flags) {
+    acroForm.set(PDFName.of("SigFlags"), PDFNumber.of(flags.asNumber()));
+  }
+}
+
+/**
+ * The placeholder's field is always named "Signature1". A document someone
+ * signed before has a field by that name, and two may not share one, so
+ * the seal's takes the first of Signature1, Signature2 and so on that is
+ * free. The seal's field is the last in the form's list.
+ */
+function nameSealField(pdfDocument: PDFDocument): void {
+  const fields = pdfDocument.catalog
+    .lookupMaybe(PDFName.of("AcroForm"), PDFDict)
+    ?.lookupMaybe(PDFName.of("Fields"), PDFArray);
+
+  if (!fields || fields.size() < 2) {
+    return;
+  }
+
+  const name = (index: number) =>
+    fields
+      .lookupMaybe(index, PDFDict)
+      ?.lookupMaybe(PDFName.of("T"), PDFString, PDFHexString)
+      ?.decodeText();
+  const taken = new Set<string | undefined>();
+
+  for (let index = 0; index < fields.size() - 1; index += 1) {
+    taken.add(name(index));
+  }
+
+  let number = 1;
+
+  while (taken.has(`Signature${String(number)}`)) {
+    number += 1;
+  }
+
+  fields
+    .lookupMaybe(fields.size() - 1, PDFDict)
+    ?.set(PDFName.of("T"), PDFString.of(`Signature${String(number)}`));
+}
+
+/**
+ * Adds the seal's placeholder to the document, saves it, and writes the
+ * byte range the seal will cover into the saved file. Nothing may change
+ * the document after this.
+ */
+export async function prepareSealedPdf(
+  pdfDocument: PDFDocument,
+  options: SealOptions,
+): Promise<PreparedSealPdf> {
+  resolveFormEntries(pdfDocument);
+  pdflibAddPlaceholder({
+    appName: "SignuDoc",
+    contactInfo: options.contactInfo ?? "",
+    location: options.location ?? "",
+    name: options.name,
+    pdfDoc: pdfDocument,
+    reason: options.reason,
+    signatureLength: SIGNATURE_PLACEHOLDER_BYTES,
+    signingTime: options.signingTime ?? new Date(),
+    subFilter: SUBFILTER_ETSI_CADES_DETACHED,
+  });
+  nameSealField(pdfDocument);
+
+  const saved = await saveDocument(pdfDocument);
+  // Without its trailing newline, as @signpdf writes a sealed file: the
+  // byte range must end exactly at the end of the file.
+  const pdf = removeTrailingNewLine(bufferView(saved));
+  const { byteRangePlaceholder, byteRangePlaceholderPosition } =
+    findByteRange(pdf);
+
+  if (!byteRangePlaceholder || byteRangePlaceholderPosition === undefined) {
+    throw new PdfSealError("The PDF has no seal placeholder.");
+  }
+
+  const contentsAt = pdf.indexOf(
+    "/Contents ",
+    byteRangePlaceholderPosition + byteRangePlaceholder.length,
+  );
+  const open = contentsAt === -1 ? -1 : pdf.indexOf("<", contentsAt);
+  const close = open === -1 ? -1 : pdf.indexOf(">", open);
+
+  if (close === -1) {
+    throw new PdfSealError("The PDF has no slot for its seal.");
+  }
+
+  const rangeText = `/ByteRange [${[0, open, close + 1, pdf.length - close - 1].join(" ")}]`;
+
+  if (rangeText.length > byteRangePlaceholder.length) {
+    throw new PdfSealError("The PDF is too large to seal.");
+  }
+
+  pdf.write(
+    rangeText.padEnd(byteRangePlaceholder.length, " "),
+    byteRangePlaceholderPosition,
+    "latin1",
+  );
+
+  const bytes = new Uint8Array(pdf.buffer, pdf.byteOffset, pdf.byteLength);
+
+  return {
+    bytes,
+    signedRanges: [bytes.subarray(0, open), bytes.subarray(close + 1)],
+    slot: { close, open },
+  };
+}
+
+/** Puts the seal's CMS into its slot, in place, and returns the file. */
+export function fillSealSignature(
+  prepared: PreparedSealPdf,
+  cms: Uint8Array,
+): Uint8Array {
+  const { close, open } = prepared.slot;
+  const hex = bufferView(cms).toString("hex");
+
+  if (hex.length > close - open - 1) {
+    throw new PdfSealError(
+      `The seal (${String(cms.length)} bytes) does not fit its placeholder.`,
     );
   }
 
@@ -466,23 +591,12 @@ export async function saveSealedPdf(
 ): Promise<Uint8Array> {
   const prepared = await prepareSealedPdf(pdfDocument, options);
 
-  pdflibAddPlaceholder({
-    appName: "SignuDoc",
-    contactInfo: options.contactInfo ?? "",
-    location: options.location ?? "",
-    name: options.name,
-    pdfDoc: pdfDocument,
-    reason: options.reason,
-    signatureLength: SIGNATURE_PLACEHOLDER_BYTES,
-    signingTime,
-    subFilter: SUBFILTER_ETSI_CADES_DETACHED,
-  });
-
-  const unsigned = await pdfDocument.save({ useObjectStreams: false });
-  const signed = await new SignPdf().sign(
-    Buffer.from(unsigned),
-    new CadesSigner(identity, options.timestampUrl ?? null, options.signal),
-    signingTime,
+  return fillSealSignature(
+    prepared,
+    await buildCadesSignature(prepared.signedRanges, identity, {
+      timestampUrl: options.timestampUrl ?? null,
+      signal: options.signal,
+    }),
   );
 }
 

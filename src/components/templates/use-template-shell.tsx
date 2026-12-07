@@ -10,7 +10,10 @@ import {
   describeEmailProblem,
   describeNameProblem,
 } from "@/lib/recipient-validation";
-import { duplicateSignerEmailMessage } from "@/lib/schemas/signer";
+import {
+  duplicateSignerEmailMessage,
+  signerIdentityKey,
+} from "@/lib/schemas/signer";
 import type { UseTemplateData } from "@/lib/templates";
 
 type UseTemplateShellProps = {
@@ -73,7 +76,7 @@ function findErrors(
 
     if (emailProblem) {
       errors.email = emailProblem;
-    } else if ((emailCounts.get(email) ?? 0) > 1) {
+    } else if ((personCounts.get(signerIdentityKey(person)) ?? 0) > 1) {
       errors.email = duplicateSignerEmailMessage;
     } else if (email.length > 0 && sameStepIndex >= 0) {
       errors.email = `${roles[sameStepIndex]?.name ?? "Another signer"} has this address too and signs at the same time. People who share an address sign one after the other, so use a different address here.`;

@@ -959,22 +959,6 @@ async function buildImageDataUrl(
   return `data:${imageObject.contentType ?? "image/png"};base64,${Buffer.from(imageObject.body).toString("base64")}`;
 }
 
-function formatLocalSigningDate(
-  submittedAt: number,
-  timezoneOffsetMinutes: number,
-): string {
-  const localDateTime = new Date(
-    submittedAt * 1000 - timezoneOffsetMinutes * 60 * 1000,
-  );
-
-  return new Intl.DateTimeFormat("en-US", {
-    day: "numeric",
-    month: "long",
-    timeZone: "UTC",
-    year: "numeric",
-  }).format(localDateTime);
-}
-
 export function parsePngDataUrl(dataUrl: string): Uint8Array {
   const match = dataUrl
     .trim()
@@ -1692,6 +1676,9 @@ export async function sendSignerEmailCode(
     );
 
   const minutes = Math.round(EMAIL_CODE_TTL_SECONDS / 60);
+  const sharedAddress = (
+    await findSignersSharingEmailOrNone(context.envelope.id, database)
+  ).has(context.signer.id!);
   const textBody = [
     `Hi ${context.signer.name},`,
     "",
@@ -1710,7 +1697,11 @@ export async function sendSignerEmailCode(
   const body = withUserEmailLegalFooter({ htmlBody, textBody }, branding);
   const message: TransactionalEmailMessage = {
     htmlBody: body.htmlBody,
-    subject: emailSubject`Your code for "${context.envelope.title}"`,
+    subject: subjectForSigner(
+      emailSubject`Your code for "${context.envelope.title}"`,
+      context.signer.name,
+      sharedAddress,
+    ),
     template: "signing_code",
     textBody: body.textBody,
     to: context.signer.email,
@@ -3416,6 +3407,11 @@ async function submitSigningOnce(
         );
 
         if (durableBranding && !embedded) {
+          const sharingEmail = await findSignersSharingEmailOrNone(
+            context.envelope.id,
+            tx,
+          );
+
           for (const delivery of deliveries) {
             const { id } = await enqueueEmail(
               {
@@ -3426,6 +3422,7 @@ async function submitSigningOnce(
                   expiresAt: nextSignerDeadline,
                   role: delivery.role,
                   senderName: normalizeSenderName(context.sender),
+                  sharedAddress: sharingEmail.has(delivery.id),
                   signerEmail: delivery.email,
                   signerName: delivery.name,
                   signingUrl: delivery.url,
@@ -3479,6 +3476,7 @@ async function submitSigningOnce(
                 role: nextSignerDelivery.role,
                 part11: Boolean(context.envelope.part11),
                 senderName: normalizeSenderName(context.sender),
+                sharedAddress: sharingEmail.has(nextSignerDelivery.id),
                 signerEmail: nextSignerDelivery.email,
                 signerName: nextSignerDelivery.name,
                 signingUrl: nextSignerDelivery.url,

@@ -723,6 +723,7 @@ async function createApiActor(): Promise<ApiActor> {
     email,
     ipAddress: "203.0.113.7",
     name: "Billing App",
+    scope: "write",
     userAgent: "billing-app/1.0",
     userId,
   };

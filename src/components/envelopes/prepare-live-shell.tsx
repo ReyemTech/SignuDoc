@@ -536,7 +536,7 @@ function PrepareLiveShellContent({
   const [selectedFieldId, setSelectedFieldId] = useState<string | null>(null);
   const [selectedFieldIds, setSelectedFieldIds] = useState<string[]>([]);
   const [fieldClipboard, setFieldClipboard] = useState<PrepareField[]>([]);
-  const [armedTool, setArmedTool] = useState<PrepareFieldType | null>(null);
+  const [armedTool, setArmedTool] = useState<FieldToolId | null>(null);
   const [fields, setFields] = useState<PrepareField[]>(initialFields);
   const [isMobileToolsOpen, setIsMobileToolsOpen] = useState(false);
   const openMobileToolsRef = useRef<HTMLButtonElement>(null);
@@ -625,6 +625,8 @@ function PrepareLiveShellContent({
             setSelectedFieldId,
             setSelectedFieldIds,
           ),
+        onSetDateFormat: (dateFormat: DateFormat) =>
+          setDateFormat(selectedField.id, dateFormat, setFields),
         onSetLabel: (label: string | undefined) =>
           updateField(selectedField.id, { label }, setFields),
         onSetOptions: (options: string[]) =>

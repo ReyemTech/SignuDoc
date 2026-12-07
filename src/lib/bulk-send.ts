@@ -30,6 +30,7 @@ import {
   describePart11SignerProblem,
   describePart11TemplateProblem,
   findSignerAccounts,
+  PART11_SHARED_EMAIL_MESSAGE,
 } from "./part11.ts";
 import {
   bulkSendRequestSchema,

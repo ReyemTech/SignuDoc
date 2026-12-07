@@ -253,9 +253,13 @@ export function EnvelopeDetailShell({
     manualReminderState !== null &&
     !manualReminderState.canSend;
   const reminderHelperText =
-    awaitingSignatures && manualReminderState?.nextAvailableAtLabel
-      ? `You can send another reminder after ${manualReminderState.nextAvailableAtLabel}.`
-      : null;
+    awaitingSignatures &&
+    typeof manualReminderState?.nextAvailableAt === "number" ? (
+      <>
+        You can send another reminder after{" "}
+        <LocalTime timestamp={manualReminderState.nextAvailableAt} />.
+      </>
+    ) : null;
   const deadlineText = !deadline
     ? null
     : describeEnvelopeDeadline({

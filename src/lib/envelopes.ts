@@ -78,6 +78,7 @@ import {
   describePart11SignerProblem,
   findSignerAccounts,
   PART11_APPROVER_MESSAGE,
+  PART11_SHARED_EMAIL_MESSAGE,
   PART11_SHARED_STEP_MESSAGE,
   parseSignatureMeaning,
   signatureMeaningLabel,
@@ -497,7 +498,7 @@ export type EnvelopeDetailTimelineItem = {
     signedDocumentSha256?: string;
     sourceDocumentSha256?: string;
   };
-  timestamp: string;
+  timestamp: number;
   tone: "accent" | "danger" | "neutral" | "success";
 };
 
@@ -2372,7 +2373,7 @@ export async function getEnvelopeDetailDataForUser(
       description: buildTimelineDescription(event),
       id: event.id,
       ...(requestEvidence ? { requestEvidence } : {}),
-      timestamp: formatTimelineTimestamp(event.createdAt),
+      timestamp: event.createdAt,
       tone: TIMELINE_TONE_MAP[event.event],
     };
   });
@@ -2456,16 +2457,13 @@ export async function getEnvelopeDetailDataForUser(
 
   return {
     copyRecipients,
-    createdAtLabel: formatLongDate(envelope.createdAt),
+    createdAt: envelope.createdAt,
     finalizationPending: Boolean(envelope.finalizationPending),
     deadline:
       envelope.status === "sent" && !envelope.finalizationPending
         ? {
             expired,
-            expiresAtLabel:
-              typeof envelope.expiresAt === "number"
-                ? formatDeadline(envelope.expiresAt)
-                : null,
+            expiresAt: envelope.expiresAt ?? null,
           }
         : null,
     delivery: envelope.delivery ?? "email",
@@ -4104,6 +4102,7 @@ export async function correctSentEnvelopeSigner(
         role: signer.role === "approver" ? "approver" : "signer",
         part11: envelope.part11,
         senderName: context.senderName,
+        sharedAddress,
         signerEmail: nextEmail,
         signerName: nextName,
         signingUrl: issuedLink.url,
