@@ -430,6 +430,11 @@ export function buildOpenApiDocument(
         },
         Upload: {
           properties: {
+            requiresApiKey: {
+              type: "boolean",
+              description:
+                "When true, supply the issuing API key on this local SignuDoc PUT.",
+            },
             expiresAt: { format: "date-time", type: "string" },
             headers: {
               additionalProperties: { type: "string" },
@@ -996,6 +1001,28 @@ export function buildOpenApiDocument(
         },
       },
       "/uploads": {
+        put: {
+          summary:
+            "Stage one PDF on a local-disk install using the issuing API key",
+          parameters: ["uploadId", "expires", "signature"].map((name) => ({
+            name,
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+          })),
+          requestBody: {
+            required: true,
+            content: {
+              "application/pdf": {
+                schema: { type: "string", format: "binary" },
+              },
+            },
+          },
+          responses: {
+            "201": { description: "PDF staged for draft creation." },
+            ...errors,
+          },
+        },
         post: {
           responses: {
             "201": {
@@ -1005,7 +1032,7 @@ export function buildOpenApiDocument(
                 },
               },
               description:
-                "An uploadId and target for one PDF. Send a PUT with the returned headers on Vercel Blob or a multipart POST with all returned form fields and the file on S3.",
+                "An uploadId and target for one PDF. Send a PUT with the returned headers on Vercel Blob, an authenticated PUT on local disk, or a multipart POST with all returned form fields and the file on S3.",
             },
             ...errors,
           },

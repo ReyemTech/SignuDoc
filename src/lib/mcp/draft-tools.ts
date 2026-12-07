@@ -1,3 +1,4 @@
+import { isMultiDocumentEnvelopesEnabled } from "../multi-document-config.ts";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 
@@ -172,7 +173,10 @@ export function createDraftToolHandlers(
 
   return {
     async requestPdfUpload(): Promise<DraftToolResult> {
-      if (!deps.supportsMcpDirectUploads()) {
+      if (
+        !deps.supportsMcpDirectUploads() &&
+        !isMultiDocumentEnvelopesEnabled()
+      ) {
         return toolError(
           "Direct upload targets are not supported by this storage setup. Use inline PDF data up to 3 MiB.",
         );
@@ -186,12 +190,16 @@ export function createDraftToolHandlers(
         });
         if (refused) return toolError(apiMessage(await refused.json()));
 
-        const upload = await deps.issueApiUpload(context.actor.userId);
+        const upload = await deps.issueApiUpload(context.actor.userId, {
+          apiKeyId: context.actor.apiKeyId,
+        });
         return toolResult(
           upload,
           upload.method === "POST"
             ? "Upload the PDF as a multipart POST to the provided URL, including every returned form field and a file field named file, before it expires."
-            : `Upload the PDF with ${upload.method} to the provided URL before it expires.`,
+            : upload.requiresApiKey
+              ? "PUT the PDF to the provided SignuDoc URL with the issuing API key as an Authorization bearer token."
+              : `Upload the PDF with ${upload.method} to the provided URL before it expires.`,
         );
       } catch {
         return toolError(
@@ -361,7 +369,7 @@ export function registerDraftTools(
     "request_pdf_upload",
     {
       description:
-        "Create a short-lived PDF upload target. Upload using the returned method, URL, and headers (PUT) or form fields (POST). The server validates and consumes the upload once. Otherwise provide inline PDF data up to 3 MiB.",
+        "Create a short-lived PDF upload target. Upload using the returned method, URL, and headers (PUT) or form fields (POST). When requiresApiKey is true, send the issuing key on the SignuDoc PUT. The server validates and consumes the upload once. Otherwise provide inline PDF data up to 3 MiB.",
       inputSchema: uploadInputSchema,
     },
     () => handlers.requestPdfUpload(),

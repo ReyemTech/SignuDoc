@@ -226,13 +226,11 @@ curl https://sign.example.com/api/v1/envelopes \
 ```
 
 The upload URL works for 10 minutes, and an upload that is never used is
-deleted after a day. Installs that keep files on their own disk (not on
-Vercel) do not need this and answer 404: send PDFs of up to 20 MB in the
-form.
+eligible for expiry after a day. With multi-document envelopes enabled, local-disk installs return a SignuDoc URL with `requiresApiKey: true`. Include the issuing API key as a bearer token on that PUT. With the flag disabled, local-disk installs accept the existing single-PDF create form.
 
 ### Multiple PDFs in one draft
 
-On Blob or S3 installs with multi-document envelopes enabled, upload each PDF separately using the target returned by `POST /api/v1/uploads`. For S3, send a multipart POST including every returned form field and the PDF as the final `file` part. In the JSON request to `POST /api/v1/envelopes`, supply an ordered `documents` array of `{ "filename": "...", "uploadId": "..." }` objects. Set each field's `documentId` to the upload ID for its source PDF and its `page` to the page number within that PDF, starting at 1. The response lists each document's stable ID, filename, size in bytes, page count and authenticated `sourcePreviewUrl`. Each source PDF can contain up to 1,000 pages and 20 MiB.
+On installs with multi-document envelopes enabled, upload each PDF separately using the target returned by `POST /api/v1/uploads`. For S3, send a multipart POST including every returned form field and the PDF as the final `file` part. In the JSON request to `POST /api/v1/envelopes`, supply an ordered `documents` array of `{ "filename": "...", "uploadId": "..." }` objects. Set each field's `documentId` to the upload ID for its source PDF and its `page` to the page number within that PDF, starting at 1. The response lists each document's stable ID, filename, size in bytes, page count and authenticated `sourcePreviewUrl`. Each source PDF can contain up to 1,000 pages and 20 MiB.
 
 ## The envelope
 

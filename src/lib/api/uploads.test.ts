@@ -9,6 +9,7 @@ test("an upload goes to the account's own pending folder, PDFs only", async () =
   const issued: unknown[] = [];
   const presigned: unknown[] = [];
   const upload = await issueApiUpload(USER, {
+    env: { STORAGE_DRIVER: "blob" },
     issueToken: async (options) => {
       issued.push(options);
       return { clientSigningToken: "c", delegationToken: "d" } as never;
@@ -89,4 +90,24 @@ test("S3 upload targets return a POST form and a unique user-scoped key", async 
   assert.equal(request.expiresInSeconds, 600);
   assert.equal(request.key, upload.fields.key);
   assert.equal(request.maxBytes, 20 * 1024 * 1024);
+});
+
+test("a local upload target is scoped to its issuing key and expires in ten minutes", async () => {
+  const { isLocalUploadTargetValid } = await import("./uploads.ts");
+  const env = {
+    STORAGE_DRIVER: "local",
+    APP_URL: "http://example.test",
+    MULTI_DOCUMENT_ENVELOPES_ENABLED: "true",
+    BETTER_AUTH_SECRET: "test-local-secret-long-enough-for-tests",
+  };
+  const now = Date.now();
+  const target = await issueApiUpload(USER, { env, apiKeyId: "key1", now });
+  const url = new URL(target.url);
+  assert.equal(url.pathname, "/api/v1/uploads");
+  assert.equal(isLocalUploadTargetValid(url, USER, "key1", env, now), true);
+  assert.equal(isLocalUploadTargetValid(url, USER, "key2", env, now), false);
+  assert.equal(
+    isLocalUploadTargetValid(url, USER, "key1", env, now + 601000),
+    false,
+  );
 });

@@ -115,7 +115,7 @@ required headers (PUT) or form fields (POST). Upload the PDF directly to that
 URL, then call `create_envelope_draft` with the returned `uploadId` instead of
 `pdfBase64`. SignuDoc checks the size and PDF data on the server, binds the
 upload to its requesting user, allows it to create one draft, then deletes the
-pending object. Local-disk storage does not support direct upload URLs.
+pending object. Local-disk installs with multi-document envelopes enabled also issue upload targets. A target with `requiresApiKey: true` accepts an authenticated PUT to SignuDoc with the same prepare key. Send the PDF bytes with `Content-Type: application/pdf`.
 
 Blob uses a single-use PUT URL:
 
