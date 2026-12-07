@@ -145,6 +145,8 @@ function createFakeRetentionPool(
     const sql = text.replace(/\s+/g, " ").trim();
 
     hooks.beforeQuery?.(sql, values, state);
+    if (sql.startsWith("SELECT id FROM draft_storage_cleanup"))
+      return queryResult([]);
 
     if (sql.toLowerCase().startsWith("select pg_try_advisory_xact_lock")) {
       return queryResult([{ locked: true }]);

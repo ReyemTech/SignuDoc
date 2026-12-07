@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { getDb, type DbExecutor } from "../db/connection.ts";
+import { queueClaimRelease } from "../draft-storage-recovery.ts";
 import { MAX_UPLOAD_SIZE_BYTES } from "../types/domain.ts";
 import { DocumentImportError } from "./document-import.ts";
 import {
@@ -28,6 +31,7 @@ export class PendingUploadAlreadyUsedError extends PendingUploadError {
 type PendingUploadInput = {
   key: string;
   storageService: StorageService;
+  generation?: string;
 };
 
 /**
@@ -38,6 +42,7 @@ export async function claimPendingUpload({
   key,
   storageService,
   userId,
+  generation = "1",
 }: PendingUploadInput & { userId: string }): Promise<{
   allowed: boolean;
   claimed: boolean;
@@ -50,7 +55,10 @@ export async function claimPendingUpload({
     return { allowed: true, claimed: false };
   }
 
-  const claimed = await storageService.claimObject(`${key}.consumed`);
+  const claimed = await storageService.claimObject(
+    `${key}.consumed`,
+    generation,
+  );
   return { allowed: claimed, claimed };
 }
 
@@ -58,9 +66,24 @@ export async function claimPendingUpload({
 export async function releasePendingUploadClaim({
   key,
   storageService,
+  generation = "1",
 }: PendingUploadInput): Promise<void> {
-  if (storageService.claimObject) {
-    await storageService.deleteObject(`${key}.consumed`);
+  if (storageService.releaseClaim)
+    await storageService.releaseClaim(key + ".consumed", generation);
+  else if (storageService.claimObject)
+    throw new Error("Upload reservations require a generation-aware release.");
+}
+
+export async function releaseOrQueuePendingClaim(
+  key: string,
+  generation: string,
+  storageService: StorageService,
+  database?: DbExecutor,
+) {
+  try {
+    await releasePendingUploadClaim({ key, generation, storageService });
+  } catch {
+    await queueClaimRelease(database ?? getDb(), generation, key + ".consumed");
   }
 }
 
@@ -69,6 +92,7 @@ export async function claimAndReadPendingUpload({
   key,
   maxBytes,
   read = readPendingUpload,
+  generation = randomUUID(),
   storageService,
   userId,
 }: PendingUploadInput & {
@@ -79,7 +103,12 @@ export async function claimAndReadPendingUpload({
   body: Uint8Array;
   claimed: boolean;
 }> {
-  const claim = await claimPendingUpload({ key, storageService, userId });
+  const claim = await claimPendingUpload({
+    key,
+    storageService,
+    userId,
+    generation,
+  });
 
   if (!claim.allowed) {
     throw new PendingUploadAlreadyUsedError();
@@ -95,9 +124,7 @@ export async function claimAndReadPendingUpload({
     return { body, claimed: claim.claimed };
   } catch (error) {
     if (claim.claimed) {
-      await releasePendingUploadClaim({ key, storageService }).catch(
-        () => undefined,
-      );
+      await releaseOrQueuePendingClaim(key, generation, storageService);
     }
     throw error;
   }
@@ -228,21 +255,24 @@ export async function withPendingUploadSources<T>(
   ) {
     throw new PendingUploadError("Invalid or duplicate upload reference.");
   }
-  const reservations: { key: string; claimed: boolean }[] = [];
+  const reservations: { key: string; generation: string; claimed: boolean }[] =
+    [];
   let committed = false;
   let discardFailed = false;
   const sources = uploads.map(({ key, filename }) => ({
     filename,
     contentType: "application/pdf",
     body: async () => {
-      const { body, claimed } = await claimAndReadPendingUpload({
+      const generation = randomUUID();
+      const claim = await claimPendingUpload({
         key,
+        generation,
         storageService,
         userId,
-        read,
       });
-      reservations.push({ key, claimed });
-      return body;
+      if (!claim.allowed) throw new PendingUploadAlreadyUsedError();
+      reservations.push({ key, claimed: claim.claimed, generation });
+      return read({ key, storageService, userId });
     },
   }));
   try {
@@ -255,12 +285,14 @@ export async function withPendingUploadSources<T>(
     discardFailed = discardAfterFailure?.(error) ?? false;
     throw error;
   } finally {
-    for (const { key, claimed } of reservations) {
-      if (committed || discardFailed) await discard({ key, storageService });
-      if (!committed && claimed)
-        await releasePendingUploadClaim({ key, storageService }).catch(
-          (error) => console.error("Failed to release a pending upload", error),
-        );
-    }
+    const results = await Promise.allSettled(
+      reservations.map(async ({ key, claimed, generation }) => {
+        if (committed || discardFailed) await discard({ key, storageService });
+        if (!committed && claimed)
+          await releaseOrQueuePendingClaim(key, generation, storageService);
+      }),
+    );
+    for (const result of results)
+      if (result.status === "rejected") throw result.reason;
   }
 }

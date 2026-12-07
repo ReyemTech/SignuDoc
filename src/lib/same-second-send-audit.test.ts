@@ -197,6 +197,13 @@ function createFakeAuditDb() {
       ]);
     }
 
+    if (
+      sql.startsWith("INSERT INTO draft_storage_cleanup") ||
+      sql.startsWith("DELETE FROM draft_storage_cleanup")
+    )
+      return queryResult([], 1);
+    if (sql.startsWith("SELECT id FROM draft_storage_cleanup"))
+      return queryResult([{ id: values[0] }]);
     if (sql.startsWith("INSERT INTO envelopes")) {
       const row: StoredEnvelope = {
         completedAt: (values[12] as number | null) ?? null,

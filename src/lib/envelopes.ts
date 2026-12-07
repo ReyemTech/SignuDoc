@@ -1,7 +1,13 @@
 import { emailSubject } from "./services/email-subject.ts";
 import { randomUUID } from "node:crypto";
 
-import { queueFileDeletions } from "./retention.ts";
+import {
+  abandonDraftSources,
+  clearDraftStorageIntent,
+  lockDraftSources,
+  registerDraftSources,
+} from "./draft-storage-recovery.ts";
+import { deletePendingFile, queueFileDeletions } from "./retention.ts";
 import { isMultiDocumentEnvelopesEnabled } from "./multi-document-config.ts";
 import {
   listEnvelopeDocuments,
@@ -722,30 +728,6 @@ const shortDateFormatter = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
 });
 
-async function removeDraftObjects(
-  envelopeId: string,
-  keys: string[],
-  storageService: StorageService,
-  database: DbExecutor,
-) {
-  const failed: string[] = [];
-  for (const key of keys) {
-    try {
-      await storageService.deleteObject(key);
-    } catch (error) {
-      failed.push(key);
-      console.error("Failed to remove draft object", key, error);
-    }
-  }
-  if (failed.length)
-    await queueFileDeletions(
-      envelopeId,
-      failed,
-      Math.floor(Date.now() / 1000),
-      database,
-    );
-}
-
 export async function createDraftEnvelope(
   userId: string,
   input: CreateDraftEnvelopeInput,
@@ -760,70 +742,80 @@ export async function createDraftEnvelope(
   const now = Math.floor(Date.now() / 1000);
   const documents: EnvelopeDocumentRecord[] = [];
   const pages: EnvelopePageRecord[] = [];
-  const attemptedKeys: string[] = [];
-  try {
-    for (const [i, source] of sources.entries()) {
-      const body =
-        typeof source.body === "function" ? await source.body() : source.body;
-      const imported = await importPdfDocument({ ...source, body });
-      const id = i === 0 ? envelopeId : randomUUID();
-      const key = buildEnvelopeOriginalPdfKey({
+  const identities = sources.map((_, i) => {
+    const id = i === 0 ? envelopeId : randomUUID();
+    return {
+      id,
+      key: buildEnvelopeOriginalPdfKey({
         envelopeId,
         userId,
         documentId: sources.length === 1 ? undefined : id,
-      });
-      documents.push({
-        id,
-        envelopeId,
-        displayOrder: i + 1,
-        sourcePdfKey: key,
-        sourcePdfFilename: imported.filename,
-        sourcePdfSizeBytes: imported.sizeBytes,
-        pageCount: imported.pageCount,
-        sourcePdfHash: imported.sourceHash,
-        signedPdfKey: null,
-        signedPdfSha256: null,
-        providerRevisionKey: null,
-        providerRevisionSha256: null,
-      });
-      for (const page of imported.pages) {
-        pages.push(
-          envelopePageSchema.parse({
-            ...page,
-            documentId: id,
-            envelopeId,
-            id: randomUUID(),
-          }),
-        );
+      }),
+    };
+  });
+  await registerDraftSources(
+    database,
+    envelopeId,
+    identities.map((doc) => doc.key),
+  );
+  try {
+    return await withTransaction(async (tx) => {
+      await lockDraftSources(tx, envelopeId);
+      for (const [i, source] of sources.entries()) {
+        const body =
+          typeof source.body === "function" ? await source.body() : source.body;
+        const imported = await importPdfDocument({ ...source, body });
+        const { id, key } = identities[i];
+        documents.push({
+          id,
+          envelopeId,
+          displayOrder: i + 1,
+          sourcePdfKey: key,
+          sourcePdfFilename: imported.filename,
+          sourcePdfSizeBytes: imported.sizeBytes,
+          pageCount: imported.pageCount,
+          sourcePdfHash: imported.sourceHash,
+          signedPdfKey: null,
+          signedPdfSha256: null,
+          providerRevisionKey: null,
+          providerRevisionSha256: null,
+        });
+        for (const page of imported.pages) {
+          pages.push(
+            envelopePageSchema.parse({
+              ...page,
+              documentId: id,
+              envelopeId,
+              id: randomUUID(),
+            }),
+          );
+        }
+        await storageService.putObject({
+          key,
+          body,
+          contentType: "application/pdf",
+        });
       }
-      attemptedKeys.push(key);
-      await storageService.putObject({
-        key,
-        body,
-        contentType: "application/pdf",
+      const first = documents[0];
+      const envelope = envelopeRecordSchema.parse({
+        completedAt: null,
+        createdAt: now,
+        declinedAt: null,
+        evidenceKey: null,
+        id: envelopeId,
+        pageCount: first.pageCount,
+        sentAt: null,
+        signedPdfKey: null,
+        sourcePdfFilename: first.sourcePdfFilename,
+        sourcePdfHash: first.sourcePdfHash,
+        sourcePdfKey: first.sourcePdfKey,
+        sourcePdfSizeBytes: first.sourcePdfSizeBytes,
+        status: "draft",
+        title: input.title,
+        updatedAt: now,
+        userId,
+        voidedAt: null,
       });
-    }
-    const first = documents[0];
-    const envelope = envelopeRecordSchema.parse({
-      completedAt: null,
-      createdAt: now,
-      declinedAt: null,
-      evidenceKey: null,
-      id: envelopeId,
-      pageCount: first.pageCount,
-      sentAt: null,
-      signedPdfKey: null,
-      sourcePdfFilename: first.sourcePdfFilename,
-      sourcePdfHash: first.sourcePdfHash,
-      sourcePdfKey: first.sourcePdfKey,
-      sourcePdfSizeBytes: first.sourcePdfSizeBytes,
-      status: "draft",
-      title: input.title,
-      updatedAt: now,
-      userId,
-      voidedAt: null,
-    });
-    await withTransaction(async (tx) => {
       await tx.query(
         `
           INSERT INTO envelopes (
@@ -920,20 +912,13 @@ export async function createDraftEnvelope(
         },
         tx,
       );
+      await clearDraftStorageIntent(tx, envelopeId);
+      return { envelope, documents, pages };
     }, database);
-
-    return {
-      envelope,
-      documents,
-      pages,
-    };
   } catch (error) {
-    await removeDraftObjects(
-      envelopeId,
-      attemptedKeys,
-      storageService,
-      database,
-    );
+    for (const key of await abandonDraftSources(database, envelopeId)) {
+      await deletePendingFile(key, database, storageService);
+    }
     throw error;
   }
 }
@@ -5363,52 +5348,59 @@ export async function deleteDraftEnvelope(
     database = getDb(),
     storageService = createStorageService(),
   }: {
-    database?: DbExecutor;
+    database?: DbPool;
     storageService?: StorageService;
   } = {},
 ): Promise<EnvelopeRecord> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const { envelope, keys } = await withTransaction(async (tx) => {
+    const envelope = await getEnvelopeByIdForUser(userId, envelopeId, tx);
 
-  if (!envelope) {
-    throw new EnvelopeMutationError("Envelope not found.", 404);
-  }
+    if (!envelope) {
+      throw new EnvelopeMutationError("Envelope not found.", 404);
+    }
 
-  if (envelope.status !== "draft") {
-    throw new EnvelopeMutationError(
-      "Only draft envelopes can be deleted.",
-      409,
-    );
-  }
+    if (envelope.status !== "draft") {
+      throw new EnvelopeMutationError(
+        "Only draft envelopes can be deleted.",
+        409,
+      );
+    }
 
-  const documents = await listEnvelopeDocuments(database, envelopeId);
-  const deleteResult = await database.query(
-    `
+    await lockDraftEnvelope(userId, envelopeId, tx);
+    const documents = await listEnvelopeDocuments(tx, envelopeId);
+    const deleteResult = await tx.query(
+      `
       DELETE FROM envelopes
       WHERE id = $1 AND user_id = $2 AND status = 'draft'
     `,
-    [envelopeId, userId],
-  );
-
-  if (deleteResult.rowCount !== 1) {
-    throw new EnvelopeMutationError(
-      "This draft envelope can no longer be deleted.",
-      409,
+      [envelopeId, userId],
     );
-  }
 
-  await removeDraftObjects(
-    envelopeId,
-    [
+    if (deleteResult.rowCount !== 1) {
+      throw new EnvelopeMutationError(
+        "This draft envelope can no longer be deleted.",
+        409,
+      );
+    }
+
+    const keys = [
       ...documents.map((doc) => doc.sourcePdfKey),
       buildEnvelopeThumbnailKey({
         envelopeId,
         sourcePdfKey: envelope.sourcePdfKey,
         userId,
       }),
-    ],
-    storageService,
-    database,
-  );
+    ];
+    await queueFileDeletions(
+      envelopeId,
+      keys,
+      Math.floor(Date.now() / 1000),
+      tx,
+    );
+    return { envelope, keys };
+  }, database);
+  for (const key of keys)
+    await deletePendingFile(key, database, storageService);
 
   return envelope;
 }

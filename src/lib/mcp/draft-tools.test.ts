@@ -101,7 +101,7 @@ function fixtureEnvelope(): ApiEnvelope {
 function fakeDependencies(overrides: Record<string, unknown> = {}) {
   const envelope = fixtureEnvelope();
   const pending = new Map<string, Uint8Array>();
-  const claimed = new Set<string>();
+  const claimed = new Map<string, string>();
   const created: unknown[] = [];
   const completed = new Map<string, { body: unknown; status: number }>();
 
@@ -124,13 +124,16 @@ function fakeDependencies(overrides: Record<string, unknown> = {}) {
     },
     created,
     createStorageService: () => ({
-      claimObject: async (key: string) => {
+      claimObject: async (key: string, generation = "1") => {
         if (claimed.has(key)) return false;
-        claimed.add(key);
+        claimed.set(key, generation);
         return true;
       },
+      releaseClaim: async (key: string, generation: string) => {
+        if (claimed.get(key) === generation) claimed.delete(key);
+      },
       deleteObject: async (key: string) => {
-        claimed.delete(key);
+        pending.delete(key);
       },
       getObject: async () => ({
         bucketName: "test",

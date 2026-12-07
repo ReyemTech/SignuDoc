@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
+import { recoverDraftStorage } from "./draft-storage-recovery.ts";
 import { deleteExpiredIdempotencyKeys } from "./api/idempotency.ts";
 import { getDb, type DbPool } from "./db/connection.ts";
 import { deleteOldWebhookDeliveries } from "./webhooks/log.ts";
@@ -173,6 +174,7 @@ export async function runRetentionJob({
     }
 
     const storage = storageService ?? createStorageService();
+    await recoverDraftStorage(database, storage);
     const summary = await runRetentionSweep({
       database,
       emailService,

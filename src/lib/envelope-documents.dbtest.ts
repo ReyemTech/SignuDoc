@@ -1,11 +1,15 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import path from "node:path";
+import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { PDFDocument } from "pdf-lib";
-import { createDraftEnvelope } from "./envelopes.ts";
+import { createDraftEnvelope, deleteDraftEnvelope } from "./envelopes.ts";
 import { createLocalStorageService } from "./services/storage/local.ts";
 
 import "../../db/envelope-documents-migration.test.mjs";
+import { deletePendingFile } from "./retention.ts";
 import { listEnvelopeDocuments } from "./envelope-documents.ts";
 import { envelopeDocumentPageSchema } from "./schemas/envelope-document.ts";
 import {
@@ -138,6 +142,16 @@ test("a failed source write queues every object that storage cannot immediately 
   const storage = {
     ...createLocalStorageService(),
     putObject: async ({ key }: { key: string }) => {
+      const intent = await pool.query(
+        "select storage_keys from draft_storage_cleanup where $1 = any(storage_keys)",
+        [key],
+      );
+      assert.equal(
+        intent.rowCount,
+        1,
+        "source intent must already be committed before a write starts",
+      );
+      assert.equal(intent.rows[0].storage_keys.length, 2);
       keys.push(key);
       if (keys.length === 2) throw new Error("injected write failure");
       return { key, bucketName: "test" };
@@ -163,4 +177,159 @@ test("a failed source write queues every object that storage cannot immediately 
     queued.rows.map((row) => row.storage_key).sort(),
     [...keys].sort(),
   );
+});
+
+test("a source owner fences cleanup until commit and abandoned sources survive restart in the cleanup queue", async (t) => {
+  const pool = await openTestDatabase();
+  const owner = randomUUID();
+  const key = "users/u/envelopes/" + owner + "/original.pdf";
+  const rootDir = await mkdtemp(path.join(tmpdir(), "abandoned-source-"));
+  t.after(() => rm(rootDir, { recursive: true, force: true }));
+  const storage = createLocalStorageService({ rootDir });
+  const client = await pool.connect();
+  t.after(async () => {
+    await client.query("rollback");
+    client.release();
+    await pool.query(
+      "delete from pending_file_deletions where storage_key=$1",
+      [key],
+    );
+    await pool.end();
+  });
+  const recovery = await import("./draft-storage-recovery.ts");
+  await recovery.registerDraftSources(pool, owner, [key]);
+  await pool.query("update draft_storage_cleanup set due_at=0 where id=$1", [
+    owner,
+  ]);
+  await client.query("begin");
+  await recovery.lockDraftSources(client, owner);
+  await storage.putObject({
+    key,
+    body: Buffer.from("private source bytes"),
+    contentType: "application/pdf",
+  });
+  await recovery.recoverDraftStorage(pool, storage);
+  assert.equal(
+    (
+      await pool.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [key],
+      )
+    ).rowCount,
+    0,
+  );
+  await client.query("rollback");
+  await recovery.recoverDraftStorage(pool, storage);
+  assert.equal(
+    (
+      await pool.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [key],
+      )
+    ).rowCount,
+    1,
+  );
+  assert.equal(
+    (
+      await pool.query("select 1 from draft_storage_cleanup where id=$1", [
+        owner,
+      ])
+    ).rowCount,
+    0,
+  );
+  assert.equal((await storage.headObject(key)).exists, true);
+  assert.equal(await deletePendingFile(key, pool, storage), true);
+  assert.equal((await storage.headObject(key)).exists, false);
+});
+
+test("a failed pending marker release is retried without releasing a later generation", async (t) => {
+  const pool = await openTestDatabase();
+  const key = "uploads/test/" + randomUUID() + ".pdf";
+  const rootDir = await mkdtemp(path.join(tmpdir(), "release-test-"));
+  t.after(() => rm(rootDir, { recursive: true, force: true }));
+  const storage = createLocalStorageService({ rootDir });
+  t.after(async () => {
+    await pool.end();
+  });
+  const outage = {
+    ...storage,
+    releaseClaim: async () => {
+      throw new Error("offline");
+    },
+  };
+  const pending = await import("./services/pending-uploads.ts");
+  const recovery = await import("./draft-storage-recovery.ts");
+  for (const replace of [false, true]) {
+    const generation = randomUUID();
+    await storage.claimObject!(key + ".consumed", generation);
+    await pending.releaseOrQueuePendingClaim(key, generation, outage, pool);
+    assert.equal(
+      (
+        await pool.query("select 1 from draft_storage_cleanup where id=$1", [
+          generation,
+        ])
+      ).rowCount,
+      1,
+    );
+    const next = randomUUID();
+    if (replace) {
+      await storage.releaseClaim!(key + ".consumed", generation);
+      assert.equal(await storage.claimObject!(key + ".consumed", next), true);
+    }
+    await recovery.recoverDraftStorage(pool, storage);
+    assert.equal(await storage.claimObject!(key + ".consumed", next), !replace);
+    await storage.releaseClaim!(key + ".consumed", next);
+  }
+});
+
+test("draft removal commits all source deletion intents before touching storage", async (t) => {
+  const pool = await openTestDatabase();
+  const user = randomUUID();
+  const id = randomUUID();
+  const first = "test/" + id + "/first.pdf";
+  const second = "test/" + id + "/second.pdf";
+  t.after(async () => {
+    await pool.query(
+      "delete from pending_file_deletions where envelope_id=$1",
+      [id],
+    );
+    await pool.query('delete from "user" where id=$1', [user]);
+    await pool.end();
+  });
+  await pool.query('insert into "user" (id,name,email) values ($1,$1,$2)', [
+    user,
+    user + "@example.test",
+  ]);
+  await pool.query(
+    "insert into envelopes (id,user_id,title,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash) values ($1,$2,'Draft',$3,'file.pdf',692,1,repeat('a',64))",
+    [id, user, first],
+  );
+  await pool.query(
+    "insert into envelope_documents (id,envelope_id,display_order,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash) values ($1,$2,2,$3,'second.pdf',692,1,repeat('b',64))",
+    [randomUUID(), id, second],
+  );
+  let queued: string[] = [];
+  let remaining: number | null = null;
+  const storage = {
+    ...createLocalStorageService(),
+    deleteObject: async () => {
+      if (remaining === null) {
+        remaining = (
+          await pool.query("select 1 from envelopes where id=$1", [id])
+        ).rowCount;
+        queued = (
+          await pool.query(
+            "select storage_key from pending_file_deletions where envelope_id=$1",
+            [id],
+          )
+        ).rows.map((r) => r.storage_key);
+      }
+    },
+  };
+  await deleteDraftEnvelope(user, id, {
+    database: pool,
+    storageService: storage,
+  });
+  assert.equal(remaining, 0);
+  assert.ok(queued.includes(first) && queued.includes(second));
 });

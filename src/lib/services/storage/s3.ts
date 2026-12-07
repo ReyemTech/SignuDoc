@@ -135,12 +135,12 @@ export function createS3StorageService({
   }
 
   return {
-    async claimObject(key) {
+    async claimObject(key, generation = "1") {
       const normalizedKey = normalizeStorageKey(key);
       const command = new PutObjectCommand({
         Bucket: bucketName,
         Key: normalizedKey,
-        Body: Uint8Array.of(1),
+        Body: Buffer.from(generation),
         ContentType: "application/octet-stream",
         IfNoneMatch: "*",
       });
@@ -158,6 +158,28 @@ export function createS3StorageService({
             throw error;
           }
         }
+      }
+    },
+    async releaseClaim(key, generation) {
+      try {
+        const { normalizedKey, result, body } = await fetchObject(key);
+        if ((await body.transformToString()) !== generation) return;
+        if (!result.ETag) throw new Error("Missing upload reservation ETag.");
+        await client.send(
+          new DeleteObjectCommand({
+            Bucket: bucketName,
+            Key: normalizedKey,
+            IfMatch: result.ETag,
+          }),
+          { abortSignal: signal },
+        );
+      } catch (error) {
+        if (!(
+          error instanceof StorageObjectNotFoundError ||
+          (error instanceof S3ServiceException &&
+            [404, 412].includes(error.$metadata.httpStatusCode ?? 0))
+        ))
+          throw error;
       }
     },
     async deleteObject(key) {

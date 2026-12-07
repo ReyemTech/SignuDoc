@@ -105,15 +105,15 @@ test("only the user's own pending uploads can be read", async () => {
 });
 
 test("pending uploads share an atomic one-draft claim across readers", async () => {
-  const claims = new Set<string>();
+  const claims = new Map<string, string>();
   const storageService = storageWith({
-    async claimObject(key) {
+    async claimObject(key, generation = "1") {
       if (claims.has(key)) return false;
-      claims.add(key);
+      claims.set(key, generation);
       return true;
     },
-    async deleteObject(key) {
-      claims.delete(key);
+    async releaseClaim(key, generation) {
+      if (claims.get(key) === generation) claims.delete(key);
     },
   });
 
@@ -133,15 +133,15 @@ test("pending uploads share an atomic one-draft claim across readers", async () 
 });
 
 test("a failed pending upload read releases its claim for a retry", async () => {
-  const claims = new Set<string>();
+  const claims = new Map<string, string>();
   const storageService = storageWith({
-    async claimObject(key) {
+    async claimObject(key, generation = "1") {
       if (claims.has(key)) return false;
-      claims.add(key);
+      claims.set(key, generation);
       return true;
     },
-    async deleteObject(key) {
-      claims.delete(key);
+    async releaseClaim(key, generation) {
+      if (claims.get(key) === generation) claims.delete(key);
     },
   });
 
