@@ -29,3 +29,15 @@ jobs:
           version: v4.2.3
       # The Ubuntu runner provides Mike Farah's yq.
       - run: node charts/signudoc/tests/validate.mjs
+      - name: Lint Artifact Hub metadata
+        shell: bash
+        run: |
+          ah_dir=$(mktemp -d "$RUNNER_TEMP/artifacthub.XXXXXX")
+          trap 'rm -rf -- "$ah_dir"' EXIT
+          archive="$ah_dir/ah_1.23.0_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" \
+            https://github.com/artifacthub/hub/releases/download/v1.23.0/ah_1.23.0_linux_amd64.tar.gz
+          printf '%s  %s\n' '062dbd849d8d6de688627baca9042b3dd2ce4cf6c9767fba1d4d0b4e8476c18c' "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$ah_dir" ah
+          "$ah_dir"/ah lint --kind helm --path charts/signudoc
