@@ -24,3 +24,52 @@ test("source previews stream from storage with the inline disposition", async ()
   assert.equal(result.headers.get("content-length"), "4");
   assert.deepEqual(new Uint8Array(await result.arrayBuffer()), bytes);
 });
+
+test("a failed preview evidence write cancels the already-open storage stream", async () => {
+  let cancelled = false;
+  const stream = new ReadableStream({
+    cancel: () => {
+      cancelled = true;
+    },
+  });
+  const storageService = {
+    getObjectStream: async () => ({ stream }),
+  } as unknown as StorageService;
+  await assert.rejects(
+    createDownloadResponse(
+      { key: "source", fileName: "source.pdf", contentType: "application/pdf" },
+      {
+        storageService,
+        disposition: "inline",
+        beforeSend: async () => {
+          throw new Error("evidence unavailable");
+        },
+      },
+    ),
+    /evidence unavailable/,
+  );
+  assert.equal(cancelled, true);
+});
+
+test("missing source files fail before recording preview evidence", async () => {
+  const { StorageObjectNotFoundError } = await import("./services/storage.ts");
+  const storageService = {
+    getObjectStream: async () => {
+      throw new StorageObjectNotFoundError("missing");
+    },
+  } as unknown as StorageService;
+  let calls = 0;
+  await assert.rejects(
+    createDownloadResponse(
+      { key: "missing", fileName: "file.pdf", contentType: "application/pdf" },
+      {
+        storageService,
+        beforeSend: async () => {
+          calls++;
+        },
+      },
+    ),
+    /no longer available/,
+  );
+  assert.equal(calls, 0);
+});

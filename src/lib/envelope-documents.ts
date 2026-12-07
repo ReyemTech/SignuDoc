@@ -49,11 +49,11 @@ export function documentPreview(
   };
 }
 
-export async function getApiSourcePreview(
+export async function getOwnedSourcePreview(
   database: DbExecutor,
   userId: string,
   envelopeId: string,
-  documentId: string,
+  documentId: string | null,
   apiKeyId?: string,
 ) {
   return queryOne<{
@@ -65,7 +65,7 @@ export async function getApiSourcePreview(
     database,
     `select d.source_pdf_key as key, d.source_pdf_filename as "fileName", 'application/pdf' as "contentType",
      d.source_pdf_hash as "sourcePdfSha256" from envelope_documents d join envelopes e on e.id=d.envelope_id
-     where e.user_id=$1 and e.id=$2 and d.id=$3 and ($4::text is null or e.api_key_id=$4)`,
+     where e.user_id=$1 and e.id=$2 and (case when $3::text is null then d.display_order=1 else d.id=$3 end) and ($4::text is null or e.api_key_id=$4)`,
     [userId, envelopeId, documentId, apiKeyId ?? null],
   );
 }

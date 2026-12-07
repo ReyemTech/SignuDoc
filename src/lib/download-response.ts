@@ -11,6 +11,7 @@ import {
 
 type CreateDownloadResponseOptions = {
   storageService?: StorageService;
+  beforeSend?: () => Promise<void>;
   disposition?: "inline" | "attachment";
 };
 
@@ -25,6 +26,7 @@ export async function createDownloadResponse(
     | { key: string; fileName: string; contentType: string },
   {
     storageService,
+    beforeSend,
     disposition = "attachment",
   }: CreateDownloadResponseOptions = {},
 ): Promise<Response> {
@@ -39,6 +41,7 @@ export async function createDownloadResponse(
   });
 
   if ("body" in download) {
+    await beforeSend?.();
     headers.set("content-length", String(download.contentLength));
 
     return new Response(download.body.slice().buffer as ArrayBuffer, {
@@ -47,21 +50,20 @@ export async function createDownloadResponse(
     });
   }
 
+  const object = await (storageService ?? createStorageService())
+    .getObjectStream(download.key)
+    .catch((error) => {
+      if (error instanceof StorageObjectNotFoundError)
+        throw new DownloadAccessError("This file is no longer available.", 404);
+      throw error;
+    });
   try {
-    const object = await (
-      storageService ?? createStorageService()
-    ).getObjectStream(download.key);
-
-    if (typeof object.contentLength === "number") {
+    if (typeof object.contentLength === "number")
       headers.set("content-length", String(object.contentLength));
-    }
-
+    await beforeSend?.();
     return new Response(object.stream, { headers, status: 200 });
   } catch (error) {
-    if (error instanceof StorageObjectNotFoundError) {
-      throw new DownloadAccessError("This file is no longer available.", 404);
-    }
-
+    await object.stream.cancel().catch(() => undefined);
     throw error;
   }
 }

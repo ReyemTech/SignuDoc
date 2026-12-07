@@ -486,6 +486,9 @@ test("attaches server evidence to existing signing events and successful file ro
   for (const path of successfulDownloadRoutes) {
     const source = await readFile(resolve(sourceRoot, path), "utf8");
     assert.match(source, /recordRequestEvidence/, path);
-    assert.match(source, /response\.ok/, path);
+    const evidenceGuard = path.includes("api/v1/envelopes/")
+      ? /beforeSend:\s*\(\) =>\s*recordRequestEvidence/
+      : /response\.ok/;
+    assert.match(source, evidenceGuard, path);
   }
 });

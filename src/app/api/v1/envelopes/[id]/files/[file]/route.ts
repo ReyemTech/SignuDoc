@@ -1,4 +1,4 @@
-import { getApiSourcePreview } from "@/lib/envelope-documents";
+import { getOwnedSourcePreview } from "@/lib/envelope-documents";
 import { getDb } from "@/lib/db/connection";
 import { apiError } from "@/lib/api/http";
 import { getApiEnvelope } from "@/lib/api/envelopes";
@@ -39,7 +39,7 @@ export async function GET(request: Request, context: Context) {
         const documentId = new URL(request.url).searchParams.get("documentId");
         if (!documentId)
           return apiError(400, "invalid_request", "Specify a documentId.");
-        const document = await getApiSourcePreview(
+        const document = await getOwnedSourcePreview(
           getDb(),
           actor.userId,
           id,
@@ -47,24 +47,24 @@ export async function GET(request: Request, context: Context) {
           actor.scope === "prepare" ? actor.apiKeyId : undefined,
         );
         if (!document) return apiError(404, "not_found", "Document not found.");
-        const response = await createDownloadResponse(document, {
+        return createDownloadResponse(document, {
           disposition: "inline",
+          beforeSend: () =>
+            recordRequestEvidence({
+              actorType: "sender",
+              envelopeId: id,
+              event: "document_requested",
+              headers: request.headers,
+              ipAddress: getClientIpAddress(request.headers),
+              userAgent: request.headers.get("user-agent"),
+              metadata: {
+                documentId,
+                fileType: "original",
+                sourceDocumentSha256: document.sourcePdfSha256,
+                viewerUserId: actor.userId,
+              },
+            }),
         });
-        await recordRequestEvidence({
-          actorType: "sender",
-          envelopeId: id,
-          event: "document_requested",
-          headers: request.headers,
-          ipAddress: getClientIpAddress(request.headers),
-          userAgent: request.headers.get("user-agent"),
-          metadata: {
-            documentId,
-            fileType: "original",
-            sourceDocumentSha256: document.sourcePdfSha256,
-            viewerUserId: actor.userId,
-          },
-        });
-        return response;
       }
       const envelope = await getApiEnvelope(
         actor.userId,
@@ -78,27 +78,24 @@ export async function GET(request: Request, context: Context) {
       }
 
       const download = await getSenderEnvelopeDownload(actor.userId, id, type);
-      const response = await createDownloadResponse(download);
-
-      if (response.ok) {
-        await recordRequestEvidence({
-          actorType: "sender",
-          envelopeId: download.envelopeId,
-          event: "downloaded",
-          headers: request.headers,
-          ipAddress: getClientIpAddress(request.headers),
-          metadata: {
-            fileSha256: download.fileSha256 ?? null,
-            fileType: download.fileType,
-            signedDocumentSha256: download.signedDocumentSha256 ?? null,
-            sourceDocumentSha256: download.sourceDocumentSha256,
-            viewerUserId: actor.userId,
-          },
-          userAgent: request.headers.get("user-agent"),
-        });
-      }
-
-      return response;
+      return createDownloadResponse(download, {
+        beforeSend: () =>
+          recordRequestEvidence({
+            actorType: "sender",
+            envelopeId: download.envelopeId,
+            event: "downloaded",
+            headers: request.headers,
+            ipAddress: getClientIpAddress(request.headers),
+            metadata: {
+              fileSha256: download.fileSha256 ?? null,
+              fileType: download.fileType,
+              signedDocumentSha256: download.signedDocumentSha256 ?? null,
+              sourceDocumentSha256: download.sourceDocumentSha256,
+              viewerUserId: actor.userId,
+            },
+            userAgent: request.headers.get("user-agent"),
+          }),
+      });
     },
   );
 }
