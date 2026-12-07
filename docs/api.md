@@ -158,6 +158,15 @@ Things to know:
   `accessCode` and `requireEmailCode: true` add the same extra checks the web
   app offers. On a Part 11 install, give each signer a `signatureMeaning`
   (`approval`, `review`, `responsibility` or `authorship`) before sending.
+- **Two signers may share an email address**, such as a couple with one
+  inbox, when their names differ. They sign one after the other: two
+  signers at one address in the same `step` are refused, so each
+  gets their own invitation in turn. Each gets their own link, and the
+  emails they get name who each is for. Anyone who reads that inbox can open both
+  links, so give each a different `accessCode` to tell them apart. Match
+  signers by `id` or `ref`, not by email. The same name at the same address
+  is refused, and so is an address a copy recipient has. On a Part 11
+  install each signer needs their own address.
 - **Fields** are placed on a page by fractions of its width and height from
   its top left corner: `"x": 0.1, "y": 0.8` is 10% in from the left and 80%
   down. Types: `signature`, `initials`, `date`, `name` (filled in with the
@@ -166,7 +175,11 @@ Things to know:
   `required` defaults to `true`. `signature`, `initials`, `date` and `name`
   fields are always required (`"required": false` is refused with 400); only
   `text`, `checkbox`, `number`, `dropdown` and `radio` fields may be set to
-  `"required": false`. Every signer needs at least one `signature` field.
+  `"required": false`. Every signer needs at least one `signature` field
+  before the envelope is sent. A draft (no `send`) is kept without one, but
+  sending it is refused until each signer has one. The API cannot change a
+  draft's fields, so add the missing ones in the web app, or delete the draft
+  and create it again.
 - **Sending** needs `"permittedUseConfirmed": true`: your app confirms, as the
   web app's send button asks a person to, that the envelope is an ordinary
   business agreement and not one of the kinds of document that the law does
@@ -176,9 +189,11 @@ Things to know:
   installs with a signing provider. `"delivery": "embedded"` sends no
   emails and has your app show the signing page instead (see
   [Embedded signing](#embedded-signing)); the default is `"email"`.
-- **All or nothing.** If anything about the request is wrong, a field off
-  its page or a signer without a signature field, nothing is kept: no
-  half-made draft is left behind.
+- **All or nothing.** If anything about the request is wrong, such as a
+  field off its page, nothing is kept: no half-made draft is left behind.
+  The same goes for a request with `send` that cannot be sent, for example
+  because a signer has no signature field: it is refused and no draft is
+  kept.
 - **`metadata`** is up to 2 KB of JSON of your own, returned with the
   envelope, for matching it to your records.
 - **`Idempotency-Key`** makes a retry safe. A request with a key SignuDoc has

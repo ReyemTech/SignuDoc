@@ -167,7 +167,9 @@ function buildResendPayload(
     ...(message.attachments?.length
       ? {
           attachments: message.attachments.map((attachment) => ({
-            content: Buffer.from(attachment.content),
+            // As it is, not copied: Resend reads it through a view to
+            // base64-encode it, and a signed PDF can be tens of megabytes.
+            content: attachment.content,
             contentType: attachment.contentType,
             filename: attachment.filename,
           })),

@@ -50,6 +50,12 @@ Open [http://localhost:3000](http://localhost:3000).
 
 The first time you open the app it takes you to `/setup`, where you name the organization, give a support address and create the administrator. [Set the site up](self-hosting.md#set-the-site-up), in the self-hosting guide, explains each choice.
 
+### If the dev server stalls on a slow drive
+
+If `npm run dev` reports `Ready` but repeatedly stalls at `Compiling ...` on a slow or removable drive, try running the checkout from a fast local disk. Keep `.next` as a regular directory in the checkout. Moving only `.next` to another drive with a symlink can cause module resolution or compilation failures. The Next.js [`distDir` setting](https://nextjs.org/docs/app/api-reference/config/next-config-js/distDir) requires a dedicated directory inside the application or workspace.
+
+If restarting the dev server does not help, stop it and remove the generated `.next/dev` directory. Then run `npm run dev` again to rebuild the [development cache](https://nextjs.org/docs/app/api-reference/config/next-config-js/turbopackFileSystemCache#options).
+
 ## Built with
 
 - Next.js App Router

@@ -1,13 +1,25 @@
 import { createHash, createSign, randomBytes } from "node:crypto";
 
-import { SignPdf } from "@signpdf/signpdf";
 import { pdflibAddPlaceholder } from "@signpdf/placeholder-pdf-lib";
-import { Signer, SUBFILTER_ETSI_CADES_DETACHED } from "@signpdf/utils";
+import {
+  findByteRange,
+  removeTrailingNewLine,
+  SUBFILTER_ETSI_CADES_DETACHED,
+} from "@signpdf/utils";
 import forge from "node-forge";
-import type { PDFDocument } from "pdf-lib";
+import {
+  PDFArray,
+  PDFDict,
+  PDFHexString,
+  PDFName,
+  PDFNumber,
+  PDFString,
+  type PDFDocument,
+} from "pdf-lib";
 
 import { truncateToWholeCharacters } from "../text-truncate.ts";
 import { children, elementBytes, readTlv } from "./der.ts";
+import { saveDocument } from "./pdf-signed-source.ts";
 
 // A PAdES baseline (B-B, or B-T with a timestamp) seal on a finished PDF.
 //
@@ -62,6 +74,28 @@ export class PdfSealError extends Error {
 
 export function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * What a signature covers: the bytes in one piece, or in parts that are
+ * hashed in turn. A PDF signature covers the file around its own slot, and
+ * passing the two parts as views saves joining them into a copy of the file.
+ */
+export type SignedContent = Uint8Array | readonly Uint8Array[];
+
+function digestOf(content: SignedContent): Buffer {
+  const hash = createHash("sha256");
+
+  for (const part of content instanceof Uint8Array ? [content] : content) {
+    hash.update(part);
+  }
+
+  return hash.digest();
+}
+
+/** A Buffer over the same memory, for its string and search methods. */
+function bufferView(bytes: Uint8Array): Buffer {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
 function oid(value: string) {
@@ -127,7 +161,7 @@ function certificateIssuerAsn1(certificate: forge.asn1.Asn1): forge.asn1.Asn1 {
 }
 
 export async function buildCadesSignature(
-  content: Uint8Array,
+  content: SignedContent,
   identity: SealIdentity,
   {
     timestampUrl,
@@ -149,7 +183,7 @@ export async function buildCadesSignature(
     signingCertificateAsn1,
   );
   const signingCertificateDer = derOf(signingCertificateAsn1);
-  const contentDigest = createHash("sha256").update(content).digest();
+  const contentDigest = digestOf(content);
   const certificateDigest = createHash("sha256")
     .update(Buffer.from(signingCertificateDer, "binary"))
     .digest();
@@ -377,30 +411,173 @@ async function fetchTimestampToken(
   return { asn1: parts[1], der: tokenDer };
 }
 
-class CadesSigner extends Signer {
-  readonly identity: SealIdentity;
-  readonly timestampUrl: string | null;
+/**
+ * A saved PDF with its seal's byte range written in, waiting for the
+ * signature. The seal is made over `signedRanges` and put in with
+ * fillSealSignature, both in the same memory as `bytes`: sealing a file
+ * makes no copies of it.
+ */
+export type PreparedSealPdf = {
+  bytes: Uint8Array;
+  /** The file before and after the signature slot, as views into `bytes`. */
+  signedRanges: readonly [Uint8Array, Uint8Array];
+  /** Where the slot's "<" and ">" are. */
+  slot: { close: number; open: number };
+};
 
-  readonly signal?: AbortSignal;
-  constructor(
-    identity: SealIdentity,
-    timestampUrl: string | null,
-    signal?: AbortSignal,
-  ) {
-    super();
-    this.identity = identity;
-    this.timestampUrl = timestampUrl;
-    this.signal = signal;
+/**
+ * The placeholder helper reads the form's /Fields and /SigFlags without
+ * resolving a reference: an indirect /Fields is replaced by an empty list,
+ * dropping every field the document had (a signature made before upload
+ * among them). Both are made direct first.
+ */
+function resolveFormEntries(pdfDocument: PDFDocument): void {
+  const acroForm = pdfDocument.catalog.lookupMaybe(
+    PDFName.of("AcroForm"),
+    PDFDict,
+  );
+
+  if (!acroForm) {
+    return;
   }
 
-  async sign(content: Buffer): Promise<Buffer> {
-    return Buffer.from(
-      await buildCadesSignature(new Uint8Array(content), this.identity, {
-        timestampUrl: this.timestampUrl,
-        signal: this.signal,
-      }),
+  const fields = acroForm.lookupMaybe(PDFName.of("Fields"), PDFArray);
+
+  if (fields && acroForm.get(PDFName.of("Fields")) !== fields) {
+    acroForm.set(PDFName.of("Fields"), fields.clone());
+  }
+
+  const flags = acroForm.lookupMaybe(PDFName.of("SigFlags"), PDFNumber);
+
+  if (flags && acroForm.get(PDFName.of("SigFlags")) !== flags) {
+    acroForm.set(PDFName.of("SigFlags"), PDFNumber.of(flags.asNumber()));
+  }
+}
+
+/**
+ * The placeholder's field is always named "Signature1". A document someone
+ * signed before has a field by that name, and two may not share one, so
+ * the seal's takes the first of Signature1, Signature2 and so on that is
+ * free. The seal's field is the last in the form's list.
+ */
+function nameSealField(pdfDocument: PDFDocument): void {
+  const fields = pdfDocument.catalog
+    .lookupMaybe(PDFName.of("AcroForm"), PDFDict)
+    ?.lookupMaybe(PDFName.of("Fields"), PDFArray);
+
+  if (!fields || fields.size() < 2) {
+    return;
+  }
+
+  const name = (index: number) =>
+    fields
+      .lookupMaybe(index, PDFDict)
+      ?.lookupMaybe(PDFName.of("T"), PDFString, PDFHexString)
+      ?.decodeText();
+  const taken = new Set<string | undefined>();
+
+  for (let index = 0; index < fields.size() - 1; index += 1) {
+    taken.add(name(index));
+  }
+
+  let number = 1;
+
+  while (taken.has(`Signature${String(number)}`)) {
+    number += 1;
+  }
+
+  fields
+    .lookupMaybe(fields.size() - 1, PDFDict)
+    ?.set(PDFName.of("T"), PDFString.of(`Signature${String(number)}`));
+}
+
+/**
+ * Adds the seal's placeholder to the document, saves it, and writes the
+ * byte range the seal will cover into the saved file. Nothing may change
+ * the document after this.
+ */
+export async function prepareSealedPdf(
+  pdfDocument: PDFDocument,
+  options: SealOptions,
+): Promise<PreparedSealPdf> {
+  resolveFormEntries(pdfDocument);
+  pdflibAddPlaceholder({
+    appName: "SignuDoc",
+    contactInfo: options.contactInfo ?? "",
+    location: options.location ?? "",
+    name: options.name,
+    pdfDoc: pdfDocument,
+    reason: options.reason,
+    signatureLength: SIGNATURE_PLACEHOLDER_BYTES,
+    signingTime: options.signingTime ?? new Date(),
+    subFilter: SUBFILTER_ETSI_CADES_DETACHED,
+  });
+  nameSealField(pdfDocument);
+
+  const saved = await saveDocument(pdfDocument);
+  // Without its trailing newline, as @signpdf writes a sealed file: the
+  // byte range must end exactly at the end of the file.
+  const pdf = removeTrailingNewLine(bufferView(saved));
+  const { byteRangePlaceholder, byteRangePlaceholderPosition } =
+    findByteRange(pdf);
+
+  if (!byteRangePlaceholder || byteRangePlaceholderPosition === undefined) {
+    throw new PdfSealError("The PDF has no seal placeholder.");
+  }
+
+  const contentsAt = pdf.indexOf(
+    "/Contents ",
+    byteRangePlaceholderPosition + byteRangePlaceholder.length,
+  );
+  const open = contentsAt === -1 ? -1 : pdf.indexOf("<", contentsAt);
+  const close = open === -1 ? -1 : pdf.indexOf(">", open);
+
+  if (close === -1) {
+    throw new PdfSealError("The PDF has no slot for its seal.");
+  }
+
+  const rangeText = `/ByteRange [${[0, open, close + 1, pdf.length - close - 1].join(" ")}]`;
+
+  if (rangeText.length > byteRangePlaceholder.length) {
+    throw new PdfSealError("The PDF is too large to seal.");
+  }
+
+  pdf.write(
+    rangeText.padEnd(byteRangePlaceholder.length, " "),
+    byteRangePlaceholderPosition,
+    "latin1",
+  );
+
+  const bytes = new Uint8Array(pdf.buffer, pdf.byteOffset, pdf.byteLength);
+
+  return {
+    bytes,
+    signedRanges: [bytes.subarray(0, open), bytes.subarray(close + 1)],
+    slot: { close, open },
+  };
+}
+
+/** Puts the seal's CMS into its slot, in place, and returns the file. */
+export function fillSealSignature(
+  prepared: PreparedSealPdf,
+  cms: Uint8Array,
+): Uint8Array {
+  const { close, open } = prepared.slot;
+  const hex = bufferView(cms).toString("hex");
+
+  if (hex.length > close - open - 1) {
+    throw new PdfSealError(
+      `The seal (${String(cms.length)} bytes) does not fit its placeholder.`,
     );
   }
+
+  const pdf = bufferView(prepared.bytes);
+
+  pdf.write(hex, open + 1, "latin1");
+  // The rest of the slot is zero padding, as it was.
+  pdf.fill("0", open + 1 + hex.length, close, "latin1");
+
+  return prepared.bytes;
 }
 
 /**
@@ -412,28 +589,15 @@ export async function saveSealedPdf(
   identity: SealIdentity,
   options: SealOptions,
 ): Promise<Uint8Array> {
-  const signingTime = options.signingTime ?? new Date();
+  const prepared = await prepareSealedPdf(pdfDocument, options);
 
-  pdflibAddPlaceholder({
-    appName: "SignuDoc",
-    contactInfo: options.contactInfo ?? "",
-    location: options.location ?? "",
-    name: options.name,
-    pdfDoc: pdfDocument,
-    reason: options.reason,
-    signatureLength: SIGNATURE_PLACEHOLDER_BYTES,
-    signingTime,
-    subFilter: SUBFILTER_ETSI_CADES_DETACHED,
-  });
-
-  const unsigned = await pdfDocument.save({ useObjectStreams: false });
-  const signed = await new SignPdf().sign(
-    Buffer.from(unsigned),
-    new CadesSigner(identity, options.timestampUrl ?? null, options.signal),
-    signingTime,
+  return fillSealSignature(
+    prepared,
+    await buildCadesSignature(prepared.signedRanges, identity, {
+      timestampUrl: options.timestampUrl ?? null,
+      signal: options.signal,
+    }),
   );
-
-  return new Uint8Array(signed);
 }
 
 export type GeneratedSealIdentity = SealIdentity & { certificatePem: string };

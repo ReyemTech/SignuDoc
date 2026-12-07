@@ -20,6 +20,7 @@ import {
   reminderIntervalDaysSchema,
 } from "../schemas/envelope.ts";
 import { fieldTypeSchema } from "../schemas/field.ts";
+import { dateFormats } from "../signing-date.ts";
 import {
   MAX_COPY_RECIPIENTS_PER_ENVELOPE,
   MAX_SIGNERS_CEILING,
@@ -98,6 +99,7 @@ export const apiCopyRecipientSchema = z.object({
 });
 
 export const apiFieldSchema = z.object({
+  dateFormat: z.enum(dateFormats).optional(),
   groupId: z.string().trim().min(1).max(64).optional(),
   height: z
     .number()
@@ -329,13 +331,15 @@ export async function createEnvelopeForApi(
       },
       database,
     );
-    const idByEmail = new Map(
-      signers.signers.map((signer) => [signer.email.toLowerCase(), signer.id]),
+    // Matched by place in the list, which the save keeps as the signing
+    // order: two signers may share an email address.
+    const idBySignOrder = new Map(
+      signers.signers.map((signer) => [signer.signOrder, signer.id]),
     );
     const idByRef = new Map<string, string>();
 
-    for (const signer of input.signers) {
-      const id = idByEmail.get(signer.email.toLowerCase());
+    for (const [index, signer] of input.signers.entries()) {
+      const id = idBySignOrder.get(index + 1);
 
       if (!id) {
         throw new Error("A signer that was just saved could not be found.");
@@ -353,6 +357,7 @@ export async function createEnvelopeForApi(
       envelopeId,
       {
         fields: input.fields.map((field) => ({
+          dateFormat: field.dateFormat,
           groupId: field.groupId,
           height: field.height,
           label: field.label,

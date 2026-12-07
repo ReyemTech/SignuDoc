@@ -48,22 +48,30 @@ export function canEditAutomaticReminders(input: {
 
 /**
  * Deadline banner text on the sender's envelope detail page while the
- * envelope is out for signature.
+ * envelope is out for signature. The sentence comes back in parts with the
+ * deadline itself as one part, so the page can write that moment in the
+ * reader's own time zone.
  */
-export function describeEnvelopeDeadline(input: {
+export function describeEnvelopeDeadline<Time>(input: {
   delivery?: EnvelopeDelivery;
   expired: boolean;
-  expiresAtLabel: string | null;
-}): string {
-  if (input.expired) {
-    return input.delivery === "embedded"
-      ? `Expired ${input.expiresAtLabel}. Nobody can sign until you set a new deadline and your app requests a fresh signing link.`
-      : `Expired ${input.expiresAtLabel}. Nobody can sign until you set a new deadline.`;
+  expiresAt: Time | null;
+}): Array<string | Time> {
+  if (input.expiresAt === null) {
+    return ["No deadline. Each signing link lasts seven days."];
   }
 
-  return input.expiresAtLabel
-    ? `Expires ${input.expiresAtLabel}.`
-    : "No deadline. Each signing link lasts seven days.";
+  if (input.expired) {
+    return [
+      "Expired ",
+      input.expiresAt,
+      input.delivery === "embedded"
+        ? ". Nobody can sign until you set a new deadline and your app requests a fresh signing link."
+        : ". Nobody can sign until you set a new deadline.",
+    ];
+  }
+
+  return ["Expires ", input.expiresAt, "."];
 }
 
 /**

@@ -290,7 +290,7 @@ test("premature manual reminder returns 429 with UTC availability message matchi
     );
 
     assert.equal(detail?.manualReminder?.canSend, false);
-    assert.equal(detail?.manualReminder?.nextAvailableAtLabel, expectedLabel);
+    assert.equal(detail?.manualReminder?.nextAvailableAt, expectedAvailableAt);
 
     let caught: unknown;
 
