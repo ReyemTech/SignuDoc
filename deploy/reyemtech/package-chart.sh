@@ -104,16 +104,22 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp -R "$chart" "$work/signudoc"
 export SIGNUDOC_COMMIT="$commit"
+SIGNUDOC_CHART_PRERELEASE=false
+if [[ $version != "$chart_version" ]]; then
+  SIGNUDOC_CHART_PRERELEASE=true
+fi
+export SIGNUDOC_CHART_PRERELEASE
 yq -i '
   .image.repository = "ghcr.io/reyemtech/signudoc" |
   .image.tag = strenv(SIGNUDOC_COMMIT) |
   .migration.image.repository = "ghcr.io/reyemtech/signudoc-migrate" |
   .migration.image.tag = strenv(SIGNUDOC_COMMIT)
 ' "$work/signudoc/values.yaml"
-# Share ownership with the fork when GHCR creates the chart package.
+# Share ownership with the fork and mark versioned prerelease packages.
 yq -i '
   .sources = ["https://github.com/ReyemTech/SignuDoc"] |
-  .annotations."org.opencontainers.image.source" = "https://github.com/ReyemTech/SignuDoc"
+  .annotations."org.opencontainers.image.source" = "https://github.com/ReyemTech/SignuDoc" |
+  .annotations."artifacthub.io/prerelease" = strenv(SIGNUDOC_CHART_PRERELEASE)
 ' "$work/signudoc/Chart.yaml"
 
 mkdir -p "$output_directory"

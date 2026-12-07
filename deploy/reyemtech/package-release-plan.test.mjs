@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { planPackageRelease, rtReleaseTag } from "./package-release-plan.mjs";
 
@@ -162,4 +165,81 @@ test("the ORAS chart alias uses a registry reference without oci scheme", () => 
     publishWorkflow,
     /oras tag "\$\{chart_ref#oci:\/\/\}:\$CHART_VERSION" latest/,
   );
+});
+
+function workflowStep(name) {
+  const marker = `      - name: ${name}\n`;
+  const step = publishWorkflow.split(marker)[1]?.split(/^      - /m)[0];
+  assert.ok(step, `Expected the workflow step "${name}"`);
+  return step;
+}
+
+test("versioned charts select the OCI registry for their planned version", (t) => {
+  const releaseRegistry = publishWorkflow.match(
+    /^      CHART_REGISTRY: (.+)$/m,
+  )?.[1];
+  const snapshotRegistry = publishWorkflow.match(
+    /^      CHART_SNAPSHOT_REGISTRY: (.+)$/m,
+  )?.[1];
+  assert.equal(releaseRegistry, "oci://ghcr.io/reyemtech/charts");
+  assert.equal(snapshotRegistry, "oci://ghcr.io/reyemtech/charts-snapshots");
+
+  const step = workflowStep("Select the versioned chart registry");
+  const script = step.split("        run: |\n")[1];
+  const tempDir = mkdtempSync(join(tmpdir(), "signudoc-chart-routing-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  for (const [index, [release, expected]] of [
+    [plan({ refType: "tag", refName: "v0.9.0" }), releaseRegistry],
+    [plan(), releaseRegistry],
+    [plan({ refType: "tag", refName: "v0.9.1-rt.42" }), releaseRegistry],
+    [plan({ refName: "feature/docs" }), snapshotRegistry],
+  ].entries()) {
+    const envFile = join(tempDir, String(index));
+    execFileSync("bash", ["-eu", "-c", script], {
+      env: {
+        ...process.env,
+        CHART_REGISTRY: releaseRegistry,
+        CHART_SNAPSHOT_REGISTRY: snapshotRegistry,
+        CHART_VERSION: release.chartVersion,
+        GITHUB_ENV: envFile,
+      },
+    });
+    assert.equal(
+      readFileSync(envFile, "utf8").trim(),
+      `CHART_PUBLISH_REGISTRY=${expected}`,
+    );
+  }
+});
+
+test("versioned chart registry is used for inspection, publication and verification", () => {
+  const existing = workflowStep("Check existing immutable packages");
+  assert.match(
+    existing,
+    /chart_ref="\$\{CHART_PUBLISH_REGISTRY#oci:\/\/\}\/signudoc:\$CHART_VERSION"/,
+  );
+  assert.match(existing, /helm pull "\$CHART_PUBLISH_REGISTRY\/signudoc"/);
+
+  const publish = workflowStep("Publish the OCI chart");
+  assert.match(publish, /if: steps\.existing\.outputs\.chart == 'false'/);
+  assert.match(
+    publish,
+    /helm push "\$CHART_ARCHIVE" "\$CHART_PUBLISH_REGISTRY"/,
+  );
+
+  const verify = workflowStep("Verify the published OCI chart");
+  assert.match(verify, /chart_ref="\$CHART_PUBLISH_REGISTRY\/signudoc"/);
+  assert.match(verify, /helm pull "\$chart_ref"/);
+  assert.match(
+    verify,
+    /imagetools inspect "\$\{chart_ref#oci:\/\/\}:\$CHART_VERSION"/,
+  );
+});
+
+test("latest chart aliases only run against the release registry", () => {
+  const step = workflowStep("Move main latest aliases");
+  assert.match(
+    step,
+    /if: env\.CHART_LATEST_TAG != '' && env\.CHART_PUBLISH_REGISTRY == env\.CHART_REGISTRY/,
+  );
+  assert.match(step, /chart_ref="\$CHART_REGISTRY\/signudoc"/);
 });

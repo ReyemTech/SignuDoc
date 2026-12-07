@@ -649,12 +649,20 @@ const [appMajor, appMinor, appPatch] = packageVersion.split(".");
 const rtVersion = `${appMajor}.${appMinor}.${Number(appPatch) + 1}-rt.142`;
 const packageDirectory = mkdtempSync(join(tmpdir(), "signudoc-chart-package-"));
 try {
-  for (const [refType, refName, expected, packageMode] of [
-    ["tag", `v${packageVersion}`, packageVersion, "stable"],
-    ["branch", "main", `${packageVersion}-sha-${commit}`, "snapshot"],
-    ["branch", "main", packageVersion, "stable"],
-    ["branch", "main", rtVersion, "rt"],
-    ["tag", `v${rtVersion}`, rtVersion, "rt"],
+  for (const [refType, refName, expected, packageMode, prerelease] of [
+    ["tag", `v${packageVersion}`, packageVersion, "stable", "false"],
+    ["branch", "main", packageVersion, "stable", "false"],
+    ["branch", "main", rtVersion, "rt", "true"],
+    ["tag", `v${rtVersion}`, rtVersion, "rt", "true"],
+    [
+      "branch",
+      "feature/docs",
+      `${packageVersion}-sha-${commit}`,
+      "snapshot",
+      "true",
+    ],
+    ["branch", "main", `${packageVersion}-sha-${commit}`, "auto", "true"],
+    ["tag", `v${packageVersion}`, packageVersion, "auto", "false"],
   ]) {
     const output = execFileSync(
       "bash",
@@ -671,17 +679,18 @@ try {
     ).trim();
     assert.equal(output, expected);
     const archive = join(packageDirectory, `signudoc-${expected}.tgz`);
-    assert.equal(
-      execFileSync("helm", ["show", "chart", archive], {
+    const packagedChart = JSON.parse(
+      execFileSync("yq", ["-o=json", ".", "-"], {
+        input: execFileSync("helm", ["show", "chart", archive]),
         encoding: "utf8",
-      }).match(/^version: (.+)$/m)?.[1],
-      expected,
+      }),
     );
+    assert.equal(packagedChart.version, expected);
+    assert.equal(packagedChart.appVersion, packageVersion);
     assert.equal(
-      execFileSync("helm", ["show", "chart", archive], {
-        encoding: "utf8",
-      }).match(/^appVersion: (.+)$/m)?.[1],
-      packageVersion,
+      packagedChart.annotations?.["artifacthub.io/prerelease"],
+      prerelease,
+      `Unexpected prerelease annotation for ${refType} ${refName} in ${packageMode} mode`,
     );
     const values = execFileSync("helm", ["show", "values", archive], {
       encoding: "utf8",

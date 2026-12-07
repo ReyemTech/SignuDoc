@@ -25,6 +25,7 @@ jobs:
       APP_IMAGE: ghcr.io/reyemtech/signudoc
       MIGRATION_IMAGE: ghcr.io/reyemtech/signudoc-migrate
       CHART_REGISTRY: oci://ghcr.io/reyemtech/charts
+      CHART_SNAPSHOT_REGISTRY: oci://ghcr.io/reyemtech/charts-snapshots
     defaults:
       run:
         shell: bash
@@ -134,6 +135,13 @@ jobs:
             echo "EOF"
             echo "CHART_ARCHIVE=$archive"
           } >> "$GITHUB_ENV"
+      - name: Select the versioned chart registry
+        run: |
+          chart_publish_registry=$CHART_REGISTRY
+          if [[ $CHART_VERSION == *-sha-* ]]; then
+            chart_publish_registry=$CHART_SNAPSHOT_REGISTRY
+          fi
+          echo "CHART_PUBLISH_REGISTRY=$chart_publish_registry" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
@@ -163,11 +171,11 @@ jobs:
               return 2
             fi
           }
-          chart_ref="${CHART_REGISTRY#oci://}/signudoc:$CHART_VERSION"
+          chart_ref="${CHART_PUBLISH_REGISTRY#oci://}/signudoc:$CHART_VERSION"
           if chart_manifest=$(docker buildx imagetools inspect "$chart_ref" --raw 2>&1); then
             existing=$(mktemp -d)
             trap 'rm -rf -- "$existing"' EXIT
-            helm pull "$CHART_REGISTRY/signudoc" --version "$CHART_VERSION" --destination "$existing"
+            helm pull "$CHART_PUBLISH_REGISTRY/signudoc" --version "$CHART_VERSION" --destination "$existing"
             python3 deploy/reyemtech/compare-chart-archives.py "$CHART_ARCHIVE" "$existing/signudoc-$CHART_VERSION.tgz"
             echo "chart=true" >> "$GITHUB_OUTPUT"
           elif [[ $chart_manifest == "ERROR: $chart_ref: not found" ]]; then
@@ -243,12 +251,12 @@ jobs:
           done
       - name: Publish the OCI chart
         if: steps.existing.outputs.chart == 'false'
-        run: helm push "$CHART_ARCHIVE" "$CHART_REGISTRY"
+        run: helm push "$CHART_ARCHIVE" "$CHART_PUBLISH_REGISTRY"
       - name: Verify the published OCI chart
         run: |
           verified=$(mktemp -d)
           trap 'rm -rf -- "$verified"' EXIT
-          chart_ref="$CHART_REGISTRY/signudoc"
+          chart_ref="$CHART_PUBLISH_REGISTRY/signudoc"
           helm pull "$chart_ref" --version "$CHART_VERSION" --destination "$verified"
           pulled="$verified/signudoc-$CHART_VERSION.tgz"
           python3 deploy/reyemtech/compare-chart-archives.py "$CHART_ARCHIVE" "$pulled"
@@ -267,7 +275,7 @@ jobs:
           if [[ $RELEASE_PRERELEASE == true ]]; then prerelease+=(--prerelease); fi
           gh release create "$RELEASE_TAG" --target "$COMMIT" --generate-notes --title "$RELEASE_TAG" "${prerelease[@]}"
       - name: Move main latest aliases
-        if: env.CHART_LATEST_TAG != ''
+        if: env.CHART_LATEST_TAG != '' && env.CHART_PUBLISH_REGISTRY == env.CHART_REGISTRY
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
