@@ -34,6 +34,7 @@ import {
   ENVELOPE_TITLE_LIMIT_REACHED_MESSAGE,
   ENVELOPE_TITLE_MAX_LENGTH,
   getEnvelopeTitleLengthError,
+  getSelectionLimitError,
   suggestEnvelopeTitle,
   validateEnvelopeTitle,
 } from "@/lib/upload-validation";
@@ -381,6 +382,7 @@ export function UploadShell({
   const [autoFilledTitle, setAutoFilledTitle] = useState<string | null>(null);
   const [isDragActive, setIsDragActive] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const nextSelectionId = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   // The first page of the chosen file as a small picture: shown beside the
   // file name here, then saved as the envelope's dashboard thumbnail.
@@ -456,7 +458,13 @@ export function UploadShell({
   function handleFileSelection(files: FileList | null) {
     setIsDragActive(false);
     if (!files?.length) return;
-    const selected = multiple ? Array.from(files) : [files[0]];
+    const limitError = getSelectionLimitError(files.length, multiple);
+    if (limitError) {
+      resetSelection(true);
+      setErrorMessage(limitError);
+      return;
+    }
+    const selected = Array.from(files);
     const invalid = selected.find(
       (file) => !isClientVisiblePdf(file) || file.size > MAX_FILE_SIZE_BYTES,
     );
@@ -470,7 +478,7 @@ export function UploadShell({
       return;
     }
     const additions = selected.map((file) => ({
-      id: crypto.randomUUID(),
+      id: String(++nextSelectionId.current),
       file,
       fileName: file.name,
       sizeLabel: formatFileSize(file.size),
