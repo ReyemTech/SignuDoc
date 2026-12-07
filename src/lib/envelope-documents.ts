@@ -1,4 +1,4 @@
-import { queryMany, type DbExecutor } from "./db/connection.ts";
+import { queryOne, queryMany, type DbExecutor } from "./db/connection.ts";
 import {
   envelopeDocumentSchema,
   type EnvelopeDocumentRecord,
@@ -47,4 +47,25 @@ export function documentPreview(
         ? `/api/v1/envelopes/${envelope}/files/original?documentId=${id}`
         : `/api/envelopes/${envelope}/document?documentId=${id}`,
   };
+}
+
+export async function getApiSourcePreview(
+  database: DbExecutor,
+  userId: string,
+  envelopeId: string,
+  documentId: string,
+  apiKeyId?: string,
+) {
+  return queryOne<{
+    key: string;
+    fileName: string;
+    contentType: string;
+    sourcePdfSha256: string;
+  }>(
+    database,
+    `select d.source_pdf_key as key, d.source_pdf_filename as "fileName", 'application/pdf' as "contentType",
+     d.source_pdf_hash as "sourcePdfSha256" from envelope_documents d join envelopes e on e.id=d.envelope_id
+     where e.user_id=$1 and e.id=$2 and d.id=$3 and ($4::text is null or e.api_key_id=$4)`,
+    [userId, envelopeId, documentId, apiKeyId ?? null],
+  );
 }

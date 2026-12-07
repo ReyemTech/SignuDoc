@@ -11,6 +11,7 @@ import {
 
 type CreateDownloadResponseOptions = {
   storageService?: StorageService;
+  disposition?: "inline" | "attachment";
 };
 
 /**
@@ -19,12 +20,20 @@ type CreateDownloadResponseOptions = {
  * large files clear of serverless response-size limits.
  */
 export async function createDownloadResponse(
-  download: EnvelopeDownloadResult,
-  { storageService }: CreateDownloadResponseOptions = {},
+  download:
+    | EnvelopeDownloadResult
+    | { key: string; fileName: string; contentType: string },
+  {
+    storageService,
+    disposition = "attachment",
+  }: CreateDownloadResponseOptions = {},
 ): Promise<Response> {
   const headers = new Headers({
     "cache-control": "private, no-store",
-    "content-disposition": buildContentDisposition(download.fileName),
+    "content-disposition": buildContentDisposition(
+      download.fileName,
+      disposition,
+    ),
     "content-type": download.contentType,
     "x-content-type-options": "nosniff",
   });

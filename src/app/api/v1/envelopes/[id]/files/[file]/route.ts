@@ -1,5 +1,5 @@
-import { getDraftEnvelopeDocumentForUser } from "@/lib/envelopes";
-import { buildContentDisposition } from "@/lib/services/storage";
+import { getApiSourcePreview } from "@/lib/envelope-documents";
+import { getDb } from "@/lib/db/connection";
 import { apiError } from "@/lib/api/http";
 import { getApiEnvelope } from "@/lib/api/envelopes";
 import { handleApi } from "@/lib/api/route";
@@ -35,26 +35,21 @@ export async function GET(request: Request, context: Context) {
         );
       }
 
-      const envelope = await getApiEnvelope(
-        actor.userId,
-        id,
-        undefined,
-        actor.scope === "prepare" ? { apiKeyId: actor.apiKeyId } : undefined,
-      );
-
-      if (!envelope) {
-        return apiError(404, "not_found", "Envelope not found.");
-      }
-
       if (!type) {
         const documentId = new URL(request.url).searchParams.get("documentId");
         if (!documentId)
           return apiError(400, "invalid_request", "Specify a documentId.");
-        const document = await getDraftEnvelopeDocumentForUser(
+        const document = await getApiSourcePreview(
+          getDb(),
           actor.userId,
           id,
-          { documentId },
+          documentId,
+          actor.scope === "prepare" ? actor.apiKeyId : undefined,
         );
+        if (!document) return apiError(404, "not_found", "Document not found.");
+        const response = await createDownloadResponse(document, {
+          disposition: "inline",
+        });
         await recordRequestEvidence({
           actorType: "sender",
           envelopeId: id,
@@ -69,18 +64,19 @@ export async function GET(request: Request, context: Context) {
             viewerUserId: actor.userId,
           },
         });
-        return new Response(document.body.slice().buffer as ArrayBuffer, {
-          headers: {
-            "cache-control": "private, no-store",
-            "content-type": "application/pdf",
-            "x-content-type-options": "nosniff",
-            "content-disposition": buildContentDisposition(
-              document.fileName,
-              "inline",
-            ),
-          },
-        });
+        return response;
       }
+      const envelope = await getApiEnvelope(
+        actor.userId,
+        id,
+        undefined,
+        actor.scope === "prepare" ? { apiKeyId: actor.apiKeyId } : undefined,
+      );
+
+      if (!envelope) {
+        return apiError(404, "not_found", "Envelope not found.");
+      }
+
       const download = await getSenderEnvelopeDownload(actor.userId, id, type);
       const response = await createDownloadResponse(download);
 
