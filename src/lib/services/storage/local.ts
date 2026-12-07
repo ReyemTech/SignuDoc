@@ -13,7 +13,10 @@ import {
 import path from "node:path";
 import { Readable } from "node:stream";
 
-import { parseFinalizationAttemptKey } from "../storage-keys.ts";
+import {
+  isPendingUploadKey,
+  parseFinalizationAttemptKey,
+} from "../storage-keys.ts";
 import { type EnvSource, readEnv } from "../../utils/env.ts";
 import {
   normalizeStorageKey,
@@ -186,6 +189,39 @@ export function createLocalStorageService({
   }
 
   return {
+    async claimObject(key) {
+      const { objectPath } = resolveObjectPath(key);
+      await mkdir(path.dirname(objectPath), { recursive: true });
+      try {
+        await writeFile(objectPath, "1", { flag: "wx", signal });
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+        throw error;
+      }
+    },
+    async pruneExpiredUploads() {
+      const uploads = path.join(resolvedRootDir, "uploads");
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      const owners = await readdir(uploads, { withFileTypes: true }).catch(
+        (error) => {
+          if (isMissingFileError(error)) return [];
+          throw error;
+        },
+      );
+      for (const owner of owners) {
+        if (!owner.isDirectory()) continue;
+        const folder = path.join(uploads, owner.name);
+        for (const entry of await readdir(folder, { withFileTypes: true })) {
+          if (!entry.isFile()) continue;
+          const key = `uploads/${owner.name}/${entry.name.replace(/(?:\.consumed|\.meta\.json)$/, "")}`;
+          if (!isPendingUploadKey(key, owner.name)) continue;
+          const file = path.join(folder, entry.name);
+          const info = await statObject(file);
+          if (info && info.mtimeMs < cutoff) await rm(file, { force: true });
+        }
+      }
+    },
     async deleteObject(key) {
       const { normalizedKey, objectPath } = resolveObjectPath(key);
       if (parseFinalizationAttemptKey(normalizedKey))

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -10,7 +10,11 @@ import type pg from "pg";
 
 import { createApiKey, type ApiKeyScope } from "../api-keys.ts";
 import { openTestDatabase } from "../db/test-database.ts";
-import { EnvelopeMutationError } from "../envelopes.ts";
+import {
+  createDraftEnvelope,
+  getDraftEnvelopeDocumentForUser,
+  EnvelopeMutationError,
+} from "../envelopes.ts";
 import { recordAuditEvent } from "../services/audit.ts";
 import {
   apiCreateEnvelopeSchema,
@@ -18,6 +22,7 @@ import {
   getApiEnvelope,
   listApiEnvelopeEvents,
   listApiEnvelopes,
+  sendEnvelopeForApi,
   type ApiActor,
 } from "./envelopes.ts";
 import {
@@ -802,4 +807,127 @@ test("a corrected signer does not inherit the first view of the person before", 
   const corrected = await getApiEnvelope(actor.userId, envelope.id, database);
 
   assert.equal(corrected?.signers[0]?.viewedAt, null);
+});
+
+test("a packet keeps ordered files, document-local pages and field owners", async (t) => {
+  const previous = process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+  t.after(() => {
+    if (previous === undefined)
+      delete process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+    else process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = previous;
+  });
+  process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = "true";
+  const actor = await createActor();
+  const docs = [1, 2, 3].map(() => ({
+    uploadId: randomUUID(),
+    filename: "contract.pdf",
+  }));
+  const fields = request().fields.map((field, i) => ({
+    ...field,
+    documentId: docs[i].uploadId,
+  }));
+  const input = request({ documents: docs, fields });
+  const bodies = await Promise.all(
+    docs.map(async (doc, i) => {
+      const pdf = await PDFDocument.create();
+      for (let page = 0; page <= i; page++) pdf.addPage([300 + i, 500]);
+      return { ...source(), filename: doc.filename, body: await pdf.save() };
+    }),
+  );
+  const saved = await createEnvelopeForApi(actor, input, bodies, database);
+  assert.equal(saved.documents.length, 3);
+  assert.equal(new Set(saved.documents.map((doc) => doc.id)).size, 3);
+  assert.deepEqual(
+    saved.documents.map((doc) => doc.pageCount),
+    [1, 2, 3],
+  );
+  for (const [i, doc] of saved.documents.entries()) {
+    assert.equal(doc.filename, "contract.pdf");
+    assert.equal(doc.sizeBytes, bodies[i].body.length);
+    assert.ok(doc.sourcePreviewUrl.includes(doc.id));
+    const preview = await getDraftEnvelopeDocumentForUser(
+      actor.userId,
+      saved.id,
+      { database, documentId: doc.id },
+    );
+    assert.deepEqual(preview.body, bodies[i].body);
+    const result = await database.query(
+      "select f.type, f.page, p.page_number from fields f join envelope_pages p on p.document_id = f.document_id and p.page_number = f.page where f.document_id=$1 and f.envelope_id=$2",
+      [doc.id, saved.id],
+    );
+    assert.deepEqual(result.rows, [
+      { type: fields[i].type, page: 1, page_number: 1 },
+    ]);
+  }
+  process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = "false";
+  await assert.rejects(
+    createEnvelopeForApi(actor, input, bodies, database),
+    /multiple documents.*disabled/i,
+  );
+  await assert.rejects(
+    sendEnvelopeForApi(
+      actor,
+      saved.id,
+      { permittedUseConfirmed: true },
+      database,
+    ),
+    /multiple documents.*disabled/i,
+  );
+});
+
+test("an invalid later PDF or field leaves no draft rows or source objects", async (t) => {
+  const previous = process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+  t.after(() => {
+    if (previous === undefined)
+      delete process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+    else process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = previous;
+  });
+  process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = "true";
+  const actor = await createActor();
+  const documents = [source(), source(), source()];
+  await assert.rejects(
+    createDraftEnvelope(
+      actor.userId,
+      {
+        title: "Packet",
+        documents: [...documents, { ...source(), body: Uint8Array.of(1) }],
+      },
+      { database },
+    ),
+    /Only PDF files/,
+  );
+  const refs = documents.map((doc) => ({
+    uploadId: randomUUID(),
+    filename: doc.filename,
+  }));
+  const fields = request().fields.map((field, i) => ({
+    ...field,
+    documentId: refs[i].uploadId,
+    page: i === 1 ? 2 : 1,
+  }));
+  await assert.rejects(
+    createEnvelopeForApi(
+      actor,
+      request({ documents: refs, fields }),
+      documents,
+      database,
+    ),
+    /1 page/,
+  );
+  assert.equal(
+    (
+      await database.query("select id from envelopes where user_id=$1", [
+        actor.userId,
+      ])
+    ).rowCount,
+    0,
+  );
+  const entries = await readdir(
+    path.join(workDir, "storage", "users", actor.userId),
+    { recursive: true, withFileTypes: true },
+  );
+  assert.deepEqual(
+    entries.filter((entry) => entry.isFile()),
+    [],
+  );
 });

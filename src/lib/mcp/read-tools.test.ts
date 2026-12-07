@@ -26,6 +26,7 @@ const ENVELOPE_ID = "00000000-0000-4000-8000-000000000001";
 
 function envelope(id = ENVELOPE_ID): ApiEnvelope {
   return {
+    documents: [],
     completedAt: null,
     copyRecipients: [],
     createdAt: "2026-11-23T00:00:00.000Z",

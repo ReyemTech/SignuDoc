@@ -362,3 +362,22 @@ test("an empty STORAGE_LOCAL_DIR keeps files in the default folder", async (t) =
     await rm(workDir, { force: true, recursive: true });
   }
 });
+
+test("Blob reserves a pending PDF once with an expiring marker", async () => {
+  const { client, calls } = createFakeBlobClient();
+  const storage = createBlobStorageService({
+    client,
+    env: { BLOB_READ_WRITE_TOKEN: "test" },
+  });
+  assert.ok(storage.claimObject);
+  assert.equal(await storage.claimObject("uploads/u/doc.pdf.consumed"), true);
+  assert.equal(await storage.claimObject("uploads/u/doc.pdf.consumed"), false);
+  assert.equal(
+    (
+      calls.find(({ method }) => method === "put")!.args[2] as {
+        ttlDays?: number;
+      }
+    ).ttlDays,
+    1,
+  );
+});

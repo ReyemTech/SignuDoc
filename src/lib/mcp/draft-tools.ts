@@ -6,18 +6,17 @@ import {
   createEnvelopeForApi,
   describeZodError,
   getApiEnvelope,
-  type ApiCreateEnvelopeInput,
   type ApiEnvelope,
 } from "../api/envelopes.ts";
+import { EnvelopeMutationError, type DraftPdfSource } from "../envelopes.ts";
 import type { ApiContext } from "../api/route.ts";
 import { issueApiUpload, pendingUploadKeyFor } from "../api/uploads.ts";
 import { getDb } from "../db/connection.ts";
 import { DocumentImportError } from "../services/document-import.ts";
 import {
-  claimAndReadPendingUpload,
+  withPendingUploadSources,
   discardPendingUpload,
   PendingUploadError,
-  releasePendingUploadClaim,
   readPendingUpload,
 } from "../services/pending-uploads.ts";
 import {
@@ -34,7 +33,8 @@ const draftInputSchema = z
   .object({
     copyRecipients: apiCreateEnvelopeSchema.shape.copyRecipients,
     fields: apiCreateEnvelopeSchema.shape.fields,
-    filename: z.string().trim().min(1).max(255),
+    documents: apiCreateEnvelopeSchema.shape.documents,
+    filename: z.string().trim().min(1).max(255).optional(),
     idempotencyKey: z.string().trim().min(1).max(255),
     metadata: apiCreateEnvelopeSchema.shape.metadata,
     pdfBase64: z.string().max(MAX_INLINE_PDF_BASE64_LENGTH).optional(),
@@ -45,13 +45,19 @@ const draftInputSchema = z
   .strict()
   .superRefine((input, ctx) => {
     if (
-      Number(input.pdfBase64 !== undefined) +
-        Number(input.uploadId !== undefined) !==
-      1
+      input.documents
+        ? input.filename !== undefined ||
+          input.uploadId !== undefined ||
+          input.pdfBase64 !== undefined
+        : !input.filename ||
+          Number(input.pdfBase64 !== undefined) +
+            Number(input.uploadId !== undefined) !==
+            1
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Provide exactly one of pdfBase64 or uploadId.",
+        code: "custom",
+        message:
+          "Provide documents with upload IDs, or one filename with pdfBase64 or uploadId.",
       });
     }
   });
@@ -198,13 +204,8 @@ export function createDraftToolHandlers(
       const parsed = draftInputSchema.safeParse(input);
       if (!parsed.success) return toolError(describeZodError(parsed.error));
       const args = parsed.data;
-      const pendingKey = args.uploadId
-        ? pendingUploadKeyFor(context.actor.userId, args.uploadId)
-        : null;
-      if (args.uploadId && !pendingKey)
-        return toolError("Invalid upload reference.");
-
       const apiInputUnknown = {
+        documents: args.documents,
         copyRecipients: args.copyRecipients,
         fields: args.fields,
         metadata: args.metadata,
@@ -232,55 +233,54 @@ export function createDraftToolHandlers(
         pdfBase64: args.pdfBase64 ?? undefined,
       });
 
-      const storageService = pendingKey ? deps.createStorageService() : null;
-      let claimedPendingUpload = false;
-      let pendingUploadUsedByDraft = false;
       try {
         const response = await deps.runIdempotently(
           idempotentContext,
           "MCP create_envelope_draft",
           idempotentBody,
           async (remember) => {
-            let sourcePdf: {
-              body: Uint8Array;
-              contentType: string;
-              filename: string;
-            };
-            if (args.pdfBase64 !== undefined) {
-              sourcePdf = {
-                body: decodeInlinePdf(args.pdfBase64),
-                contentType: "application/pdf",
-                filename: args.filename,
-              };
-            } else {
-              if (!pendingKey || !storageService) {
-                throw new PendingUploadError("Invalid upload reference.");
-              }
-              const claimedUpload = await claimAndReadPendingUpload({
-                key: pendingKey,
-                read: deps.readPendingUpload,
-                storageService,
-                userId: context.actor.userId,
-              });
-              claimedPendingUpload = claimedUpload.claimed;
-              sourcePdf = {
-                body: claimedUpload.body,
-                contentType: "application/pdf",
-                filename: args.filename,
-              };
-            }
-            const envelope = await deps.createEnvelopeForApi(
-              context.actor,
-              validated.data as ApiCreateEnvelopeInput,
-              sourcePdf,
-              deps.getDatabase(),
-              {
-                onCreated: async (id) => {
-                  if (pendingKey) pendingUploadUsedByDraft = true;
-                  await remember(id);
+            const create = (
+              sources: DraftPdfSource | DraftPdfSource[],
+              committed?: () => void,
+            ) =>
+              deps.createEnvelopeForApi(
+                context.actor,
+                validated.data,
+                sources,
+                deps.getDatabase(),
+                {
+                  onCreated: async (id) => {
+                    committed?.();
+                    await remember(id);
+                  },
                 },
-              },
-            );
+              );
+            const uploads =
+              args.documents ??
+              (args.uploadId
+                ? [{ filename: args.filename!, uploadId: args.uploadId }]
+                : undefined);
+            const envelope = uploads
+              ? await withPendingUploadSources(
+                  context.actor.userId,
+                  uploads.map(({ filename, uploadId }) => ({
+                    filename,
+                    key:
+                      pendingUploadKeyFor(context.actor.userId, uploadId) ?? "",
+                  })),
+                  deps.createStorageService(),
+                  (sources, committed) =>
+                    create(args.documents ? sources : sources[0], committed),
+                  {
+                    read: deps.readPendingUpload,
+                    discard: deps.discardPendingUpload,
+                  },
+                )
+              : await create({
+                  body: decodeInlinePdf(args.pdfBase64!),
+                  contentType: "application/pdf",
+                  filename: args.filename!,
+                });
             return { body: envelope, status: 201 };
           },
           async (envelopeId) => {
@@ -307,18 +307,6 @@ export function createDraftToolHandlers(
         );
         const responseBody: unknown = await response.json();
         if (!response.ok) {
-          if (
-            claimedPendingUpload &&
-            !pendingUploadUsedByDraft &&
-            pendingKey &&
-            storageService
-          ) {
-            await releasePendingUploadClaim({
-              key: pendingKey,
-              storageService,
-            }).catch(() => undefined);
-            claimedPendingUpload = false;
-          }
           return toolError(apiMessage(responseBody));
         }
 
@@ -327,11 +315,9 @@ export function createDraftToolHandlers(
           `/envelopes/${encodeURIComponent(envelope.id)}`,
           appUrl,
         ).toString();
-        if (pendingKey && storageService) {
-          await deps.discardPendingUpload({ key: pendingKey, storageService });
-        }
         const result = {
           draft: {
+            documents: envelope.documents,
             id: envelope.id,
             status: envelope.status,
             title: envelope.title,
@@ -351,17 +337,7 @@ export function createDraftToolHandlers(
         );
       } catch (error) {
         if (
-          claimedPendingUpload &&
-          !pendingUploadUsedByDraft &&
-          pendingKey &&
-          storageService
-        ) {
-          await releasePendingUploadClaim({
-            key: pendingKey,
-            storageService,
-          }).catch(() => undefined);
-        }
-        if (
+          error instanceof EnvelopeMutationError ||
           error instanceof DocumentImportError ||
           error instanceof PendingUploadError
         ) {
@@ -394,7 +370,7 @@ export function registerDraftTools(
     "create_envelope_draft",
     {
       description:
-        "Create an unsent envelope draft for owner review. This tool cannot send envelopes.",
+        "Create an unsent envelope draft for owner review. For multiple PDFs, supply ordered documents with filename and uploadId from request_pdf_upload, and set each field.documentId to its uploadId. Inline PDF data is supported for one document only.",
       inputSchema: draftInputSchema,
     },
     (input) => handlers.createEnvelopeDraft(input),

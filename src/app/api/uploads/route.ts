@@ -1,3 +1,8 @@
+import { randomUUID } from "node:crypto";
+import { readBodyWithin } from "@/lib/api/body";
+import { pendingUploadKeyFor } from "@/lib/api/uploads";
+import { isMultiDocumentEnvelopesEnabled } from "@/lib/multi-document-config";
+import { MAX_UPLOAD_SIZE_BYTES } from "@/lib/types/domain";
 import { NextResponse } from "next/server";
 
 import { requireVerifiedSenderSession } from "@/lib/auth/route-session";
@@ -11,7 +16,10 @@ import {
   authorizeDirectUpload,
   DirectUploadRequestError,
 } from "@/lib/services/direct-upload";
-import { supportsDirectUploads } from "@/lib/services/storage";
+import {
+  createStorageService,
+  supportsDirectUploads,
+} from "@/lib/services/storage";
 
 // Hands the browser a short-lived signed URL for sending one PDF straight to
 // Vercel Blob. Called by the Blob SDK from the upload page, never by hand.
@@ -36,14 +44,37 @@ export async function POST(request: Request) {
     return rateLimitResponse;
   }
 
-  if (!supportsDirectUploads()) {
-    return NextResponse.json(
-      { error: "Direct uploads are not available on this install." },
-      { status: 404 },
-    );
-  }
-
   try {
+    if (!supportsDirectUploads()) {
+      if (
+        !isMultiDocumentEnvelopesEnabled() ||
+        request.headers.get("content-type") !== "application/pdf"
+      ) {
+        return NextResponse.json(
+          { error: "Direct uploads are not available on this install." },
+          { status: 404 },
+        );
+      }
+      const body = await readBodyWithin(request, MAX_UPLOAD_SIZE_BYTES);
+      if (!body)
+        return NextResponse.json(
+          { error: "This file exceeds the 20 MB limit." },
+          { status: 413 },
+        );
+      if (new TextDecoder().decode(body.subarray(0, 5)) !== "%PDF-")
+        return NextResponse.json(
+          { error: "A PDF file is required." },
+          { status: 400 },
+        );
+      const uploadKey = pendingUploadKeyFor(session.user.id, randomUUID());
+      if (!uploadKey) throw new Error("Unable to issue upload key.");
+      await createStorageService().putObject({
+        body,
+        contentType: "application/pdf",
+        key: uploadKey,
+      });
+      return NextResponse.json({ uploadKey }, { status: 201 });
+    }
     return NextResponse.json(
       await authorizeDirectUpload({
         body: await request.json().catch(() => null),

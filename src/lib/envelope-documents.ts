@@ -23,3 +23,28 @@ export async function listEnvelopeDocuments(
   );
   return rows.map((row) => envelopeDocumentSchema.parse(row));
 }
+
+export function documentPreview(
+  doc: Pick<
+    EnvelopeDocumentRecord,
+    | "id"
+    | "envelopeId"
+    | "sourcePdfFilename"
+    | "pageCount"
+    | "sourcePdfSizeBytes"
+  >,
+  audience: "browser" | "api",
+) {
+  const envelope = encodeURIComponent(doc.envelopeId);
+  const id = encodeURIComponent(doc.id);
+  return {
+    id: doc.id,
+    filename: doc.sourcePdfFilename,
+    pageCount: doc.pageCount,
+    sizeBytes: doc.sourcePdfSizeBytes,
+    sourcePreviewUrl:
+      audience === "api"
+        ? `/api/v1/envelopes/${envelope}/files/original?documentId=${id}`
+        : `/api/envelopes/${envelope}/document?documentId=${id}`,
+  };
+}

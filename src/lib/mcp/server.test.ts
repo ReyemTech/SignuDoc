@@ -9,6 +9,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 
 import packageJson from "../../../package.json" with { type: "json" };
 import { createSignuDocMcpServer, MCP_SERVER_VERSION } from "./server.ts";
+import type { DraftPdfSource } from "../envelopes.ts";
 import type { ApiContext } from "../api/route.ts";
 import type { ApiEnvelope } from "../api/envelopes.ts";
 import { handleMcpRequest } from "./http.ts";
@@ -129,12 +130,17 @@ test("authenticated HTTP clients can prepare, inspect, and download without cros
         }>;
         copyRecipients?: Array<{ email: string; name: string }>;
       },
-      source: { body: Uint8Array },
+      source: DraftPdfSource | DraftPdfSource[],
       _db: unknown,
       options?: { onCreated?: (id: string) => Promise<void> },
     ) => {
-      assert.deepEqual(source.body, pdf);
+      assert.ok(!Array.isArray(source));
+      assert.deepEqual(
+        typeof source.body === "function" ? await source.body() : source.body,
+        pdf,
+      );
       const created: ApiEnvelope = {
+        documents: [],
         completedAt: null,
         copyRecipients: (input.copyRecipients ?? []).map(
           (recipient, index) => ({ ...recipient, id: `copy-${index + 1}` }),

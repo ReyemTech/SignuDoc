@@ -33,6 +33,8 @@ export class StorageObjectNotFoundError extends Error {
 export interface StorageService {
   /** Atomically creates an object if absent, returning false when already set. */
   claimObject?(key: string): Promise<boolean>;
+  /** Local disk needs explicit expiry of abandoned browser uploads. */
+  pruneExpiredUploads?(): Promise<void>;
   deleteObject(key: string): Promise<void>;
   /** Reads the whole object into memory. Use for processing, not for downloads. */
   getObject(key: string): Promise<StorageObject>;

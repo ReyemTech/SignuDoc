@@ -237,6 +237,12 @@ function createFakeAuditDb() {
       return queryResult([], 1);
     }
 
+    if (
+      sql ===
+      "SELECT count(*)::int AS count FROM envelope_documents WHERE envelope_id = $1"
+    ) {
+      return queryResult([{ count: 1 }]);
+    }
     if (sql.includes("FROM envelope_pages WHERE envelope_id = $1")) {
       return queryResult(
         pages
@@ -505,9 +511,7 @@ function certificateEventEntries(
   const section = text.slice(text.indexOf("Audit events"));
 
   return [
-    ...section.matchAll(
-      /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} UTC)\s+(\w+)\b/g,
-    ),
+    ...section.matchAll(/(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} UTC)\s+(\w+)\b/g),
   ].map((match) => ({ event: match[2]!, timestamp: match[1]! }));
 }
 

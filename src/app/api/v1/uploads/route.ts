@@ -1,17 +1,16 @@
 import { apiError, apiJson } from "@/lib/api/http";
 import { applyAccountLimit, handleApi } from "@/lib/api/route";
 import { issueApiUpload } from "@/lib/api/uploads";
-import { supportsDirectUploads } from "@/lib/services/storage";
+import { supportsMcpDirectUploads as supportsApiDirectUploads } from "@/lib/services/storage";
 
-// A signed URL for uploading one large PDF straight to Vercel Blob, for
-// files over the 4.5 MB a request to the app can carry.
+// An owned upload target for one PDF. REST and MCP share Blob and S3 targets.
 export async function POST(request: Request) {
   return handleApi(
     request,
     "prepare",
     "api_upload_failure",
     async (context) => {
-      if (!supportsDirectUploads()) {
+      if (!supportsApiDirectUploads()) {
         return apiError(
           404,
           "not_found",

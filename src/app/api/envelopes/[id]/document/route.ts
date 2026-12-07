@@ -42,7 +42,11 @@ export async function GET(
     const document = await getDraftEnvelopeDocumentForUser(
       access?.ownerUserId ?? session.user.id,
       id,
-      { database: getDb() },
+      {
+        database: getDb(),
+        documentId:
+          new URL(request.url).searchParams.get("documentId") ?? undefined,
+      },
     );
 
     if (access && !access.viewerIsOwner) {

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { PDFDocument } from "pdf-lib";
+import { createDraftEnvelope } from "./envelopes.ts";
+import { createLocalStorageService } from "./services/storage/local.ts";
 
 import "../../db/envelope-documents-migration.test.mjs";
 import { listEnvelopeDocuments } from "./envelope-documents.ts";
@@ -109,5 +112,55 @@ test("the typed records preserve document-local coordinates and distinguish comp
   assert.equal(
     auditEventTypeSchema.parse("review_completed"),
     "review_completed",
+  );
+});
+
+test("a failed source write queues every object that storage cannot immediately remove", async (t) => {
+  const previous = process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+  t.after(() => {
+    if (previous === undefined)
+      delete process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+    else process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = previous;
+  });
+  process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = "true";
+  const pool = await openTestDatabase();
+  const keys: string[] = [];
+  t.after(async () => {
+    await pool.query(
+      "delete from pending_file_deletions where storage_key = any($1)",
+      [keys],
+    );
+    await pool.end();
+  });
+  const pdf = await PDFDocument.create();
+  pdf.addPage();
+  const source = { body: await pdf.save(), filename: "same.pdf" };
+  const storage = {
+    ...createLocalStorageService(),
+    putObject: async ({ key }: { key: string }) => {
+      keys.push(key);
+      if (keys.length === 2) throw new Error("injected write failure");
+      return { key, bucketName: "test" };
+    },
+    deleteObject: async () => {
+      throw new Error("injected deletion outage");
+    },
+  };
+  await assert.rejects(
+    createDraftEnvelope(
+      randomUUID(),
+      { documents: [source, source], title: "Packet" },
+      { database: pool, storageService: storage },
+    ),
+    /injected write failure/,
+  );
+  assert.equal(keys.length, 2);
+  const queued = await pool.query(
+    "select storage_key from pending_file_deletions where storage_key = any($1)",
+    [keys],
+  );
+  assert.deepEqual(
+    queued.rows.map((row) => row.storage_key).sort(),
+    [...keys].sort(),
   );
 });

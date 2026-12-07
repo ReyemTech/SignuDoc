@@ -164,6 +164,10 @@ delete markers under `uploads/` so cleanup remains bounded.
 
 If direct upload is unavailable, use inline PDF data up to 3 MiB.
 
+### Create a draft with multiple PDFs
+
+On an install with `MULTI_DOCUMENT_ENVELOPES_ENABLED=true` and direct upload targets, request a separate upload target for each PDF. Pass an ordered `documents` array to `create_envelope_draft`. Each item has a `filename` and its own `uploadId`. Set each field's `documentId` to the corresponding `uploadId` and number its pages from 1. Supply file names inside the collection and omit the top-level file arguments. The draft response lists stable document IDs and authenticated source preview URLs in the same order.
+
 ## Inspect envelopes and files
 
 `list_envelopes` supports `status` (`draft`, `sent`, `completed`, `declined`,

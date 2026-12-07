@@ -13,18 +13,13 @@ import {
 import {
   API_CREATE_LIMIT,
   API_SEND_LIMIT,
-  apiErrorFor,
   handleApi,
+  apiErrorFor,
   isKept,
   runIdempotently,
 } from "@/lib/api/route";
 import { pendingUploadKeyFor } from "@/lib/api/uploads";
-import {
-  claimAndReadPendingUpload,
-  discardPendingUpload,
-  PendingUploadAlreadyUsedError,
-  releasePendingUploadClaim,
-} from "@/lib/services/pending-uploads";
+import { withPendingUploadSources } from "@/lib/services/pending-uploads";
 import { createStorageService } from "@/lib/services/storage";
 import { MAX_UPLOAD_SIZE_BYTES } from "@/lib/types/domain";
 
@@ -72,8 +67,6 @@ export async function GET(request: Request) {
   );
 }
 
-type SourcePdf = { body: Uint8Array; contentType: string; filename: string };
-
 export async function POST(request: Request) {
   return handleApi(
     request,
@@ -98,15 +91,9 @@ export async function POST(request: Request) {
       }
 
       let data: unknown;
-      let readPdf: () => Promise<SourcePdf>;
-      let cleanUp = async () => {};
-      let pendingKey: string | null = null;
-      let pendingStorageService: ReturnType<
-        typeof createStorageService
-      > | null = null;
-      let claimedPendingUpload = false;
-      let pendingUploadClaimConflict = false;
-      let pendingUploadUsedByDraft = false;
+      let fileSource:
+        { body: Uint8Array; contentType: string; filename: string } | undefined;
+      let singularUpload: { uploadId: string; filename: string } | undefined;
       let fingerprint: Uint8Array | string = raw;
 
       if (isMultipart) {
@@ -120,7 +107,11 @@ export async function POST(request: Request) {
         const file = form?.get("file");
         const json = form?.get("data");
 
-        if (!(file instanceof File) || typeof json !== "string") {
+        if (
+          !(file instanceof File) ||
+          form?.getAll("file").length !== 1 ||
+          typeof json !== "string"
+        ) {
           return apiError(
             400,
             "invalid_request",
@@ -140,62 +131,34 @@ export async function POST(request: Request) {
           file.type,
           createHash("sha256").update(fileBytes).digest("hex"),
         ]);
-        readPdf = async () => ({
+        fileSource = {
           body: fileBytes,
           contentType: file.type || "application/pdf",
           filename: file.name || "document.pdf",
-        });
+        };
       } else if (contentType.toLowerCase().includes("application/json")) {
         const body = parseJson(new TextDecoder().decode(raw));
-        const uploadId =
-          typeof body === "object" && body !== null
-            ? (body as { uploadId?: unknown }).uploadId
-            : undefined;
-        pendingKey =
-          typeof uploadId === "string"
-            ? pendingUploadKeyFor(context.actor.userId, uploadId)
-            : null;
-
-        if (!pendingKey) {
-          return apiError(
-            400,
-            "invalid_request",
-            "Send multipart/form-data with the PDF, or JSON with the uploadId from POST /api/v1/uploads.",
-          );
-        }
-
-        const filename =
-          typeof (body as { filename?: unknown }).filename === "string"
-            ? String((body as { filename: string }).filename).slice(0, 255)
-            : "document.pdf";
-        pendingStorageService = createStorageService();
-
-        data = body;
-        readPdf = async () => {
-          try {
-            const claimedUpload = await claimAndReadPendingUpload({
-              key: pendingKey!,
-              storageService: pendingStorageService!,
-              userId: context.actor.userId,
-            });
-            claimedPendingUpload = claimedUpload.claimed;
-            return {
-              body: claimedUpload.body,
-              contentType: "application/pdf",
-              filename,
-            };
-          } catch (error) {
-            if (error instanceof PendingUploadAlreadyUsedError) {
-              pendingUploadClaimConflict = true;
-            }
-            throw error;
+        if (typeof body === "object" && body !== null && "uploadId" in body) {
+          if (
+            typeof body.uploadId !== "string" ||
+            !pendingUploadKeyFor(context.actor.userId, body.uploadId) ||
+            "documents" in body
+          ) {
+            return apiError(
+              400,
+              "invalid_request",
+              "Use a single uploadId or an ordered documents collection.",
+            );
           }
-        };
-        cleanUp = () =>
-          discardPendingUpload({
-            key: pendingKey!,
-            storageService: pendingStorageService!,
-          });
+          singularUpload = {
+            uploadId: body.uploadId,
+            filename:
+              "filename" in body && typeof body.filename === "string"
+                ? body.filename.slice(0, 255)
+                : "document.pdf",
+          };
+        }
+        data = body;
       } else {
         return apiError(
           400,
@@ -218,56 +181,59 @@ export async function POST(request: Request) {
         return apiError(400, "invalid_request", describeZodError(input.error));
       }
 
+      const uploads =
+        input.data.documents ?? (singularUpload ? [singularUpload] : undefined);
+      if (fileSource ? uploads !== undefined : !uploads) {
+        return apiError(
+          400,
+          "invalid_request",
+          "Use one multipart PDF or JSON with upload references.",
+        );
+      }
+
       return runIdempotently(
         context,
         "POST /api/v1/envelopes",
         fingerprint,
         async (remember) => {
-          let envelope;
-
-          try {
-            envelope = await createEnvelopeForApi(
-              context.actor,
-              input.data,
-              await readPdf(),
-              undefined,
-              {
-                onCreated: async (id) => {
-                  pendingUploadUsedByDraft = true;
-                  await remember(id);
+          const envelope = uploads
+            ? await withPendingUploadSources(
+                context.actor.userId,
+                uploads.map(({ uploadId, filename }) => ({
+                  key:
+                    pendingUploadKeyFor(context.actor.userId, uploadId) ?? "",
+                  filename,
+                })),
+                createStorageService(),
+                (sources, committed) =>
+                  createEnvelopeForApi(
+                    context.actor,
+                    input.data,
+                    sources,
+                    undefined,
+                    {
+                      onCreated: async (id) => {
+                        committed();
+                        await remember(id);
+                      },
+                    },
+                  ),
+                {
+                  discardAfterFailure: (error) => {
+                    const refusal = apiErrorFor(error);
+                    return (
+                      !!singularUpload && !!refusal && isKept(refusal.status)
+                    );
+                  },
                 },
-              },
-            );
-          } catch (error) {
-            // Only the request that did the work removes the upload, and
-            // only when a retry would get the same refusal: one that is
-            // kept for the key. After a failure of the install's own (a
-            // 5xx, such as email not being connected) or a 429, the key is
-            // let go and the retry needs the upload again.
-            const known = apiErrorFor(error);
-
-            if (
-              claimedPendingUpload &&
-              !pendingUploadUsedByDraft &&
-              !(known && isKept(known.status)) &&
-              pendingKey &&
-              pendingStorageService
-            ) {
-              await releasePendingUploadClaim({
-                key: pendingKey,
-                storageService: pendingStorageService,
-              }).catch(() => undefined);
-              claimedPendingUpload = false;
-            }
-
-            if (known && isKept(known.status) && !pendingUploadClaimConflict) {
-              await cleanUp();
-            }
-
-            throw error;
-          }
-
-          await cleanUp();
+              )
+            : await createEnvelopeForApi(
+                context.actor,
+                input.data,
+                fileSource!,
+                undefined,
+                { onCreated: remember },
+              );
           return { body: envelope, status: 201 };
         },
         async (envelopeId) => {

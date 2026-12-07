@@ -1,3 +1,4 @@
+import { documentPreview } from "../envelope-documents.ts";
 import { z } from "zod";
 
 import {
@@ -43,6 +44,7 @@ export type ApiSigner = {
 };
 
 export type ApiEnvelope = {
+  documents: ReturnType<typeof documentPreview>[];
   completedAt: string | null;
   copyRecipients: Array<{ email: string; id: string; name: string }>;
   createdAt: string;
@@ -71,6 +73,7 @@ export function isoTime(seconds: number | null | undefined): string | null {
 }
 
 type EnvelopeRow = {
+  documents: Parameters<typeof documentPreview>[0][];
   apiMetadata: Record<string, unknown> | null;
   delivery: "email" | "embedded";
   completedAt: number | null;
@@ -107,6 +110,10 @@ type SignerRow = {
 const ENVELOPE_COLUMNS = `
   e.id,
   e.title,
+  (SELECT COALESCE(json_agg(json_build_object(
+    'id', d.id, 'envelopeId', d.envelope_id, 'sourcePdfFilename', d.source_pdf_filename,
+    'pageCount', d.page_count, 'sourcePdfSizeBytes', d.source_pdf_size_bytes
+  ) ORDER BY d.display_order), '[]'::json) FROM envelope_documents d WHERE d.envelope_id=e.id) AS documents,
   e.status,
   e.page_count AS "pageCount",
   e.signed_pdf_key AS "signedPdfKey",
@@ -186,6 +193,7 @@ export function toApiEnvelope(
     row.status === "voided";
 
   return {
+    documents: row.documents.map((doc) => documentPreview(doc, "api")),
     completedAt: isoTime(row.completedAt),
     copyRecipients: signers
       .filter((signer) => signer.role === "cc")

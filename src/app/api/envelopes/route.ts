@@ -5,7 +5,11 @@ import { requireVerifiedSenderSession } from "@/lib/auth/route-session";
 import {
   buildCreateEnvelopeResponse,
   createDraftEnvelope,
+  EnvelopeMutationError,
+  type DraftPdfSource,
 } from "@/lib/envelopes";
+import { readBodyWithin, MAX_JSON_BODY_BYTES } from "@/lib/api/body";
+import { isMultiDocumentEnvelopesEnabled } from "@/lib/multi-document-config";
 import { getDb } from "@/lib/db/connection";
 import { envelopeTitleSchema } from "@/lib/schemas/common";
 import { logRouteError } from "@/lib/security/logging";
@@ -16,14 +20,12 @@ import {
 import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
 import { DocumentImportError } from "@/lib/services/document-import";
 import {
-  discardPendingUpload,
+  withPendingUploadSources,
   PendingUploadError,
-  readPendingUpload,
 } from "@/lib/services/pending-uploads";
 import {
   createStorageService,
   supportsDirectUploads,
-  type StorageService,
 } from "@/lib/services/storage";
 import { isPendingUploadKey } from "@/lib/services/storage-keys";
 import { MAX_REQUEST_BODY_BYTES } from "@/lib/types/domain";
@@ -61,21 +63,34 @@ export async function POST(request: Request) {
   }
 
   try {
-    const result = await createDraftEnvelope(
-      session.user.id,
-      {
-        sourcePdf: await draftRequest.readSourcePdf(),
-        title: draftRequest.title,
-      },
-      {
-        database: getDb(),
-      },
-    );
-
+    const create = (documents: DraftPdfSource[]) =>
+      createDraftEnvelope(
+        session.user.id,
+        {
+          documents,
+          title: draftRequest.title,
+        },
+        { database: getDb() },
+      );
+    const result =
+      "uploads" in draftRequest
+        ? await withPendingUploadSources(
+            session.user.id,
+            draftRequest.uploads,
+            createStorageService(),
+            create,
+            { discardAfterFailure: () => true },
+          )
+        : await create([draftRequest.source]);
     return NextResponse.json(buildCreateEnvelopeResponse(result), {
       status: 201,
     });
   } catch (error) {
+    if (error instanceof EnvelopeMutationError)
+      return NextResponse.json(
+        { error: error.message },
+        { status: error.statusCode },
+      );
     if (
       error instanceof DocumentImportError ||
       error instanceof PendingUploadError
@@ -95,22 +110,12 @@ export async function POST(request: Request) {
       { error: "Unable to create the draft envelope." },
       { status: 500 },
     );
-  } finally {
-    await draftRequest.cleanUp();
   }
 }
 
-type SourcePdf = {
-  body: Uint8Array;
-  contentType: string;
-  filename: string;
-};
-
-type DraftRequest = {
-  cleanUp: () => Promise<void>;
-  readSourcePdf: () => Promise<SourcePdf>;
-  title: string;
-};
+type DraftRequest = { title: string } & (
+  { source: DraftPdfSource } | { uploads: { key: string; filename: string }[] }
+);
 
 function invalidRequest(message = "Invalid envelope request.") {
   return NextResponse.json({ error: message }, { status: 400 });
@@ -147,80 +152,68 @@ async function readFormRequest(
     return invalidRequest(parsedTitle.error.issues[0]?.message);
   }
 
+  if (formData.getAll("file").length > 1)
+    return invalidRequest("Use one upload reference per PDF.");
   if (!(uploadedFile instanceof File)) {
     return invalidRequest("A PDF file is required.");
   }
 
   return {
-    cleanUp: async () => undefined,
-    readSourcePdf: async () => ({
-      body: new Uint8Array(await uploadedFile.arrayBuffer()),
+    source: {
+      body: async () => new Uint8Array(await uploadedFile.arrayBuffer()),
       contentType: uploadedFile.type,
       filename: uploadedFile.name,
-    }),
+    },
     title: parsedTitle.data,
   };
 }
 
-const directUploadRequestSchema = z.object({
-  filename: z.string().trim().min(1).max(255),
-  title: envelopeTitleSchema,
-  uploadKey: z.string().min(1).max(512),
-});
+const uploadedDocument = z
+  .object({
+    filename: z.string().trim().min(1).max(255),
+    uploadKey: z.string().min(1).max(512),
+  })
+  .strict();
+const directUploadRequestSchema = z.union([
+  uploadedDocument.extend({ title: envelopeTitleSchema }),
+  z
+    .object({
+      title: envelopeTitleSchema,
+      documents: z.array(uploadedDocument).min(1),
+    })
+    .strict(),
+]);
 
-// The browser has already sent the PDF straight to storage and names where
-// it put it. The file is read back and validated like any other upload, and
-// the pending copy is deleted whether or not a draft comes out of it.
 async function readDirectUploadRequest(
   request: Request,
   userId: string,
 ): Promise<DraftRequest | Response> {
-  if (!supportsDirectUploads()) {
+  if (!supportsDirectUploads() && !isMultiDocumentEnvelopesEnabled()) {
     return invalidRequest("Direct uploads are not available on this install.");
   }
-
-  const parsedRequest = directUploadRequestSchema.safeParse(
-    await request.json().catch(() => null),
-  );
-
-  if (!parsedRequest.success) {
-    const issue = parsedRequest.error.issues[0];
-
-    return invalidRequest(
-      issue?.path[0] === "title" ? issue.message : undefined,
+  const raw = await readBodyWithin(request, MAX_JSON_BODY_BYTES);
+  if (!raw)
+    return NextResponse.json(
+      { error: "The upload list is too large." },
+      { status: 413 },
     );
+  let data: unknown;
+  try {
+    data = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    return invalidRequest();
   }
-
-  const { filename, title, uploadKey } = parsedRequest.data;
-
-  // Checked here as well as on read, so that nothing outside the user's
-  // own pending folder can ever be handed to cleanUp.
-  if (!isPendingUploadKey(uploadKey, userId)) {
+  const parsed = directUploadRequestSchema.safeParse(data);
+  if (!parsed.success) return invalidRequest();
+  const documents =
+    "documents" in parsed.data ? parsed.data.documents : [parsed.data];
+  if (documents.some((doc) => !isPendingUploadKey(doc.uploadKey, userId)))
     return invalidRequest("Invalid upload reference.");
-  }
-
-  // Created on first use, inside the caller's error handling.
-  let storageService: StorageService | undefined;
-
   return {
-    cleanUp: async () => {
-      if (storageService) {
-        await discardPendingUpload({ key: uploadKey, storageService });
-      }
-    },
-    readSourcePdf: async () => {
-      storageService = createStorageService();
-
-      return {
-        body: await readPendingUpload({
-          key: uploadKey,
-          storageService,
-          userId,
-        }),
-        contentType: "application/pdf",
-        filename,
-      };
-    },
-    title,
+    title: parsed.data.title,
+    uploads: documents.map(({ filename, uploadKey }) => ({
+      filename,
+      key: uploadKey,
+    })),
   };
 }

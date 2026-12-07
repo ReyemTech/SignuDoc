@@ -44,6 +44,7 @@ const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024;
 type UploadErrorCode = "invalid-type" | "preview-unavailable" | "too-large";
 
 type UploadSummary = {
+  id: string;
   file: File;
   fileName: string;
   sizeLabel: string;
@@ -86,7 +87,9 @@ function UploadShellLayout({
   onTitleChange,
   onContinue,
   previewUrl,
-  summary,
+  summaries,
+  multiple,
+  onMove,
   title,
   titleError,
   titleHelper,
@@ -99,10 +102,12 @@ function UploadShellLayout({
   onContinue?: () => void;
   onDropzoneKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
   onOpenFilePicker: () => void;
-  onRemoveFile: () => void;
+  onRemoveFile: (index: number) => void;
+  onMove: (index: number, delta: number) => void;
+  multiple: boolean;
   onTitleChange: (event: ChangeEvent<HTMLInputElement>) => void;
   previewUrl: string | null;
-  summary: UploadSummary | null;
+  summaries: UploadSummary[];
   title: string;
   titleError: string | null;
   titleHelper: string | null;
@@ -193,7 +198,9 @@ function UploadShellLayout({
                   </span>
                   <div className="space-y-1.5">
                     <p className="text-lg font-bold tracking-[-0.02em] text-(--fg)">
-                      Drag and drop your PDF here
+                      {multiple
+                        ? "Drag and drop your PDFs here"
+                        : "Drag and drop your PDF here"}
                     </p>
                     <p className="text-sm text-(--secondary)">
                       or{" "}
@@ -203,7 +210,9 @@ function UploadShellLayout({
                     </p>
                   </div>
                   <p className="text-[0.8125rem] font-medium text-(--tertiary)">
-                    PDF only - 20 MB max
+                    {multiple
+                      ? "PDF only - 20 MB per file"
+                      : "PDF only - 20 MB max"}
                   </p>
                 </>
               )}
@@ -221,10 +230,13 @@ function UploadShellLayout({
             </div>
           ) : null}
 
-          {summary ? (
-            <section className="well flex items-center gap-4 p-3.5 pr-4">
+          {summaries.map((summary, index) => (
+            <section
+              key={summary.id}
+              className="well flex flex-wrap items-center gap-3 p-3.5 pr-4"
+            >
               <span className="flex h-[4.5rem] w-14 shrink-0 items-center justify-center">
-                {previewUrl ? (
+                {index === 0 && previewUrl ? (
                   // A blob: URL drawn in this browser from the chosen file.
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
@@ -238,7 +250,7 @@ function UploadShellLayout({
                   </span>
                 )}
               </span>
-              <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="min-w-24 flex-1 space-y-0.5">
                 <p className="truncate text-sm font-bold text-(--fg)">
                   {summary.fileName}
                 </p>
@@ -246,8 +258,33 @@ function UploadShellLayout({
                   {summary.sizeLabel}
                 </p>
               </div>
+              {summaries.length > 1 && (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={isBusy || index === 0}
+                    aria-label={`Move ${summary.fileName} up`}
+                    onClick={() => onMove(index, -1)}
+                  >
+                    Up
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={isBusy || index === summaries.length - 1}
+                    aria-label={`Move ${summary.fileName} down`}
+                    onClick={() => onMove(index, 1)}
+                  >
+                    Down
+                  </Button>
+                </>
+              )}
               <Button
-                onClick={onRemoveFile}
+                disabled={isBusy}
+                onClick={() => onRemoveFile(index)}
                 size="sm"
                 type="button"
                 variant="outline"
@@ -255,7 +292,7 @@ function UploadShellLayout({
                 Remove
               </Button>
             </section>
-          ) : null}
+          ))}
 
           <div className="flex justify-end">
             <ShellButton
@@ -272,28 +309,39 @@ function UploadShellLayout({
   );
 }
 
-// Sends the PDF straight to Vercel Blob with a signed URL from /api/uploads,
-// then tells the app where it is. The Blob SDK is loaded only when used.
-async function createDraftFromDirectUpload(input: {
-  file: File;
-  title: string;
-  uploadPrefix: string;
-}) {
-  const { uploadPresigned } = await import("@vercel/blob/client");
-  const uploadKey = `${input.uploadPrefix}${crypto.randomUUID()}.pdf`;
-
-  await uploadPresigned(uploadKey, input.file, {
-    access: "private",
-    contentType: "application/pdf",
-    handleUploadUrl: "/api/uploads",
-  });
-
+async function createDraftFromUploads(
+  files: File[],
+  title: string,
+  uploadPrefix: string | null,
+) {
+  const documents = [];
+  for (const file of files) {
+    let uploadKey: string;
+    if (uploadPrefix) {
+      const { uploadPresigned } = await import("@vercel/blob/client");
+      uploadKey = `${uploadPrefix}${crypto.randomUUID()}.pdf`;
+      await uploadPresigned(uploadKey, file, {
+        access: "private",
+        contentType: "application/pdf",
+        handleUploadUrl: "/api/uploads",
+      });
+    } else {
+      const response = await fetch("/api/uploads", {
+        method: "POST",
+        headers: { "content-type": "application/pdf" },
+        body: file,
+      });
+      if (!response.ok) return response;
+      ({ uploadKey } = await response.json());
+    }
+    documents.push({ filename: file.name, uploadKey });
+  }
   return fetch("/api/envelopes", {
-    body: JSON.stringify({
-      filename: input.file.name,
-      title: input.title,
-      uploadKey,
-    }),
+    body: JSON.stringify(
+      documents.length === 1
+        ? { ...documents[0], title }
+        : { documents, title },
+    ),
     headers: { "content-type": "application/json" },
     method: "POST",
   });
@@ -312,6 +360,7 @@ async function createDraftFromForm(input: { file: File; title: string }) {
 }
 
 type UploadShellProps = {
+  multiple?: boolean;
   /**
    * Where this user's browser may upload directly, ending in a slash, or
    * null when uploads go through the app.
@@ -319,10 +368,13 @@ type UploadShellProps = {
   directUploadPrefix?: string | null;
 };
 
-export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
+export function UploadShell({
+  directUploadPrefix = null,
+  multiple = false,
+}: UploadShellProps) {
   const router = useRouter();
   const [title, setTitle] = useState("");
-  const [summary, setSummary] = useState<UploadSummary | null>(null);
+  const [summaries, setSummaries] = useState<UploadSummary[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [serverTitleError, setServerTitleError] = useState<string | null>(null);
   const [isCreatingDraft, setIsCreatingDraft] = useState(false);
@@ -366,7 +418,7 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
 
   function resetSelection(clearTitle: boolean) {
     startThumbnail(null);
-    setSummary(null);
+    setSummaries([]);
     setErrorMessage(null);
     setIsCreatingDraft(false);
 
@@ -401,57 +453,57 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
     };
   }
 
-  function beginUpload(file: File) {
-    if (!isClientVisiblePdf(file)) {
-      setErrorMessage(errorMessageMap["invalid-type"]);
-      setSummary(null);
-      startThumbnail(null);
+  function handleFileSelection(files: FileList | null) {
+    setIsDragActive(false);
+    if (!files?.length) return;
+    const selected = multiple ? Array.from(files) : [files[0]];
+    const invalid = selected.find(
+      (file) => !isClientVisiblePdf(file) || file.size > MAX_FILE_SIZE_BYTES,
+    );
+    if (invalid) {
+      if (!multiple) resetSelection(false);
+      setErrorMessage(
+        errorMessageMap[
+          isClientVisiblePdf(invalid) ? "too-large" : "invalid-type"
+        ],
+      );
       return;
     }
-
-    if (file.size > MAX_FILE_SIZE_BYTES) {
-      setErrorMessage(errorMessageMap["too-large"]);
-      setSummary(null);
-      startThumbnail(null);
-      return;
-    }
-
-    startThumbnail(file);
-
-    const titleSuggestion = suggestEnvelopeTitle(file.name);
-
-    setSummary({
+    const additions = selected.map((file) => ({
+      id: crypto.randomUUID(),
       file,
       fileName: file.name,
       sizeLabel: formatFileSize(file.size),
-    });
+    }));
+    const next = multiple ? [...summaries, ...additions] : additions;
+    setSummaries(next);
     setErrorMessage(null);
-
-    if (title.trim().length === 0) {
-      setTitle(titleSuggestion);
-      setAutoFilledTitle(titleSuggestion);
+    if (next[0] !== summaries[0]) startThumbnail(next[0].file);
+    if (!title.trim()) {
+      const suggestion = suggestEnvelopeTitle(next[0].fileName);
+      setTitle(suggestion);
+      setAutoFilledTitle(suggestion);
       setServerTitleError(null);
     }
   }
 
-  function handleFileSelection(file: File | null) {
-    setIsDragActive(false);
-
-    if (!file) {
-      return;
-    }
-
-    beginUpload(file);
-  }
-
   function handleInputChange(event: ChangeEvent<HTMLInputElement>) {
-    const selectedFile = event.target.files?.[0] ?? null;
-    handleFileSelection(selectedFile);
+    handleFileSelection(event.target.files);
     event.target.value = "";
   }
 
-  function handleRemoveFile() {
-    resetSelection(true);
+  function handleRemoveFile(index: number) {
+    const next = summaries.filter((_, i) => i !== index);
+    if (!next.length) return resetSelection(true);
+    setSummaries(next);
+    if (!index) startThumbnail(next[0].file);
+  }
+
+  function handleMove(index: number, delta: number) {
+    const next = [...summaries];
+    [next[index], next[index + delta]] = [next[index + delta], next[index]];
+    setSummaries(next);
+    if (next[0] !== summaries[0]) startThumbnail(next[0].file);
   }
 
   function handleTitleChange(event: ChangeEvent<HTMLInputElement>) {
@@ -480,7 +532,7 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
   }
 
   async function handleContinue() {
-    if (isCreatingDraft || !summary) {
+    if (isCreatingDraft || !summaries.length) {
       return;
     }
 
@@ -502,7 +554,8 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
 
     try {
       try {
-        await assertPdfPreviewRenderable(summary.file);
+        for (const { file } of summaries)
+          await assertPdfPreviewRenderable(file);
       } catch (error) {
         console.error(
           "Failed to validate the PDF preview before draft creation.",
@@ -513,13 +566,15 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
         return;
       }
 
-      const draftInput = { file: summary.file, title: title.trim() };
-      const response = directUploadPrefix
-        ? await createDraftFromDirectUpload({
-            ...draftInput,
-            uploadPrefix: directUploadPrefix,
-          })
-        : await createDraftFromForm(draftInput);
+      const files = summaries.map(({ file }) => file);
+      const response =
+        directUploadPrefix || files.length > 1
+          ? await createDraftFromUploads(
+              files,
+              title.trim(),
+              directUploadPrefix,
+            )
+          : await createDraftFromForm({ file: files[0], title: title.trim() });
       const payload = await parseResponse<CreateEnvelopeResponse>(response);
 
       if (!payload.data || payload.error) {
@@ -535,7 +590,7 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
         }
 
         if (failure.clearSelectedFile) {
-          setSummary(null);
+          setSummaries([]);
           startThumbnail(null);
         }
 
@@ -544,7 +599,7 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
       }
 
       try {
-        await cacheDraftPdfBlob(payload.data.envelopeId, summary.file);
+        await cacheDraftPdfBlob(payload.data.envelopeId, files[0]);
       } catch (error) {
         console.error(
           "Failed to cache the uploaded PDF for local preview.",
@@ -579,7 +634,7 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
       : null;
   const canContinue =
     !isCreatingDraft &&
-    summary != null &&
+    summaries.length > 0 &&
     validateEnvelopeTitle(title) === null;
 
   return (
@@ -598,13 +653,14 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
           return;
         }
 
-        handleFileSelection(event.dataTransfer.files?.[0] ?? null);
+        handleFileSelection(event.dataTransfer.files);
       }}
     >
       <input
         accept=".pdf,application/pdf"
         aria-label="Upload PDF"
         className="sr-only"
+        multiple={multiple}
         onChange={handleInputChange}
         ref={fileInputRef}
         type="file"
@@ -621,7 +677,9 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
         onRemoveFile={handleRemoveFile}
         onTitleChange={handleTitleChange}
         previewUrl={previewUrl}
-        summary={summary}
+        summaries={summaries}
+        multiple={multiple}
+        onMove={handleMove}
         title={title}
         titleError={titleError}
         titleHelper={titleHelper}

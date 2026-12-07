@@ -91,6 +91,23 @@ export function createBlobStorageService({
   }
 
   return {
+    async claimObject(key) {
+      const pathname = normalizeStorageKey(key);
+      try {
+        await client.put(pathname, "1", {
+          access: BLOB_ACCESS,
+          addRandomSuffix: false,
+          allowOverwrite: false,
+          contentType: "application/octet-stream",
+          ttlDays: 1,
+          abortSignal: signal,
+        });
+        return true;
+      } catch (error) {
+        if ((await headObject(pathname)).exists) return false;
+        throw error;
+      }
+    },
     async deleteObject(key) {
       await client.del(
         normalizeStorageKey(key),

@@ -1,3 +1,5 @@
+import { getDraftEnvelopeDocumentForUser } from "@/lib/envelopes";
+import { buildContentDisposition } from "@/lib/services/storage";
 import { apiError } from "@/lib/api/http";
 import { getApiEnvelope } from "@/lib/api/envelopes";
 import { handleApi } from "@/lib/api/route";
@@ -25,7 +27,7 @@ export async function GET(request: Request, context: Context) {
         ? FILE_TYPES[file as keyof typeof FILE_TYPES]
         : undefined;
 
-      if (!type) {
+      if (!type && file !== "original") {
         return apiError(
           404,
           "not_found",
@@ -44,6 +46,41 @@ export async function GET(request: Request, context: Context) {
         return apiError(404, "not_found", "Envelope not found.");
       }
 
+      if (!type) {
+        const documentId = new URL(request.url).searchParams.get("documentId");
+        if (!documentId)
+          return apiError(400, "invalid_request", "Specify a documentId.");
+        const document = await getDraftEnvelopeDocumentForUser(
+          actor.userId,
+          id,
+          { documentId },
+        );
+        await recordRequestEvidence({
+          actorType: "sender",
+          envelopeId: id,
+          event: "document_requested",
+          headers: request.headers,
+          ipAddress: getClientIpAddress(request.headers),
+          userAgent: request.headers.get("user-agent"),
+          metadata: {
+            documentId,
+            fileType: "original",
+            sourceDocumentSha256: document.sourcePdfSha256,
+            viewerUserId: actor.userId,
+          },
+        });
+        return new Response(document.body.slice().buffer as ArrayBuffer, {
+          headers: {
+            "cache-control": "private, no-store",
+            "content-type": "application/pdf",
+            "x-content-type-options": "nosniff",
+            "content-disposition": buildContentDisposition(
+              document.fileName,
+              "inline",
+            ),
+          },
+        });
+      }
       const download = await getSenderEnvelopeDownload(actor.userId, id, type);
       const response = await createDownloadResponse(download);
 

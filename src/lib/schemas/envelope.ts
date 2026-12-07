@@ -27,6 +27,15 @@ export const auditEventTypeSchema = z.enum(auditEventTypes);
 export const auditActorTypeSchema = z.enum(auditActorTypes);
 
 export const envelopeCreateResponseSchema = z.object({
+  documents: z.array(
+    z.object({
+      id: idSchema,
+      filename: z.string(),
+      pageCount: z.number().int().positive(),
+      sizeBytes: z.number().int().positive(),
+      sourcePreviewUrl: z.string(),
+    }),
+  ),
   envelopeId: idSchema,
   pageCount: z.number().int().positive(),
   redirectPath: z.string().trim().min(1),

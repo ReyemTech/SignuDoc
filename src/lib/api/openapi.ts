@@ -116,6 +116,21 @@ export function buildOpenApiDocument(
               maxItems: 10,
               type: "array",
             },
+            documents: {
+              description:
+                "Ordered PDF uploads for a draft. More than one requires multi-document envelopes to be enabled.",
+              type: "array",
+              minItems: 1,
+              items: {
+                type: "object",
+                properties: {
+                  uploadId: { type: "string", format: "uuid" },
+                  filename: { type: "string", minLength: 1, maxLength: 255 },
+                },
+                required: ["uploadId", "filename"],
+                additionalProperties: false,
+              },
+            },
             fields: {
               items: { $ref: "#/components/schemas/Field" },
               maxItems: 500,
@@ -175,6 +190,26 @@ export function buildOpenApiDocument(
         },
         Envelope: {
           properties: {
+            documents: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  filename: { type: "string" },
+                  pageCount: { type: "integer" },
+                  sizeBytes: { type: "integer" },
+                  sourcePreviewUrl: { type: "string" },
+                },
+                required: [
+                  "id",
+                  "filename",
+                  "pageCount",
+                  "sizeBytes",
+                  "sourcePreviewUrl",
+                ],
+              },
+            },
             completedAt: isoTime,
             copyRecipients: {
               items: {
@@ -278,6 +313,11 @@ export function buildOpenApiDocument(
               description: "Dropdowns only.",
               items: { type: "string" },
               type: "array",
+            },
+            documentId: {
+              type: "string",
+              description:
+                "For a document collection, use the uploadId containing this field.",
             },
             page: { minimum: 1, type: "integer" },
             required: {
@@ -397,14 +437,25 @@ export function buildOpenApiDocument(
               type: "object",
             },
             maxBytes: { type: "integer" },
-            method: { const: "PUT", type: "string" },
+            fields: {
+              type: "object",
+              additionalProperties: { type: "string" },
+              description:
+                "Include all fields before the file part in the S3 multipart POST.",
+            },
+            method: { enum: ["PUT", "POST"], type: "string" },
             uploadId: {
-              description: "Pass it to POST /envelopes once the PUT is done.",
+              description:
+                "Pass it to POST /envelopes once the upload completes.",
               type: "string",
             },
             url: { format: "uri", type: "string" },
           },
-          required: ["uploadId", "url", "method", "headers", "expiresAt"],
+          oneOf: [
+            { properties: { method: { const: "PUT" } }, required: ["headers"] },
+            { properties: { method: { const: "POST" } }, required: ["fields"] },
+          ],
+          required: ["uploadId", "url", "method", "maxBytes", "expiresAt"],
           type: "object",
         },
         WebhookDelivery: {
@@ -522,7 +573,12 @@ export function buildOpenApiDocument(
                 schema: {
                   allOf: [
                     { $ref: "#/components/schemas/CreateEnvelope" },
-                    { required: ["uploadId"] },
+                    {
+                      oneOf: [
+                        { required: ["uploadId"] },
+                        { required: ["documents"] },
+                      ],
+                    },
                   ],
                 },
               },
@@ -620,10 +676,19 @@ export function buildOpenApiDocument(
           parameters: [
             idParameter,
             {
+              in: "query",
+              name: "documentId",
+              description: "Required for an original source preview.",
+              schema: { type: "string" },
+            },
+            {
               in: "path",
               name: "file",
               required: true,
-              schema: { enum: ["signed", "certificate"], type: "string" },
+              schema: {
+                enum: ["signed", "certificate", "original"],
+                type: "string",
+              },
             },
           ],
           responses: {
@@ -633,7 +698,8 @@ export function buildOpenApiDocument(
             },
             ...errors,
           },
-          summary: "Download the signed PDF or the certificate of completion",
+          summary:
+            "Preview a source document or download the signed PDF or certificate",
         },
       },
       "/envelopes/{id}/remind": {
@@ -939,7 +1005,7 @@ export function buildOpenApiDocument(
                 },
               },
               description:
-                "Where to PUT the PDF (url, method, headers) and the uploadId to create the envelope with. Only on installs that store files in Vercel Blob.",
+                "An uploadId and target for one PDF. Send a PUT with the returned headers on Vercel Blob or a multipart POST with all returned form fields and the file on S3.",
             },
             ...errors,
           },

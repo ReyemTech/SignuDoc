@@ -197,3 +197,70 @@ export async function discardPendingUpload({
     console.warn("Could not delete a pending upload.", error);
   }
 }
+
+// Read one PDF at a time during import. Only this attempt may release its
+// reservations. Once a draft is committed its claims survive a failed reply.
+export async function withPendingUploadSources<T>(
+  userId: string,
+  uploads: { key: string; filename: string }[],
+  storageService: StorageService,
+  run: (
+    sources: {
+      body: () => Promise<Uint8Array>;
+      contentType: string;
+      filename: string;
+    }[],
+    committed: () => void,
+  ) => Promise<T>,
+  {
+    read = readPendingUpload,
+    discard = discardPendingUpload,
+    discardAfterFailure,
+  }: {
+    read?: typeof readPendingUpload;
+    discard?: typeof discardPendingUpload;
+    discardAfterFailure?: (error: unknown) => boolean;
+  } = {},
+): Promise<T> {
+  if (
+    uploads.some(({ key }) => !isPendingUploadKey(key, userId)) ||
+    new Set(uploads.map(({ key }) => key)).size !== uploads.length
+  ) {
+    throw new PendingUploadError("Invalid or duplicate upload reference.");
+  }
+  const reservations: { key: string; claimed: boolean }[] = [];
+  let committed = false;
+  let discardFailed = false;
+  const sources = uploads.map(({ key, filename }) => ({
+    filename,
+    contentType: "application/pdf",
+    body: async () => {
+      const { body, claimed } = await claimAndReadPendingUpload({
+        key,
+        storageService,
+        userId,
+        read,
+      });
+      reservations.push({ key, claimed });
+      return body;
+    },
+  }));
+  try {
+    const result = await run(sources, () => {
+      committed = true;
+    });
+    committed = true;
+    return result;
+  } catch (error) {
+    discardFailed = discardAfterFailure?.(error) ?? false;
+    throw error;
+  } finally {
+    for (const { key, claimed } of reservations) {
+      if (committed || discardFailed) await discard({ key, storageService });
+      if (!committed && claimed)
+        await releasePendingUploadClaim({ key, storageService }).catch(
+          (error) => console.error("Failed to release a pending upload", error),
+        );
+    }
+  }
+}
