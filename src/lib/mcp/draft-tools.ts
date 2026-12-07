@@ -1,3 +1,4 @@
+import { releaseUnownedUpload } from "../draft-storage-recovery.ts";
 import { isMultiDocumentEnvelopesEnabled } from "../multi-document-config.ts";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
@@ -81,6 +82,7 @@ type Dependencies = {
   getApiEnvelope: typeof getApiEnvelope;
   issueApiUpload: typeof issueApiUpload;
   readPendingUpload: typeof readPendingUpload;
+  releaseUnownedUpload: typeof releaseUnownedUpload;
   resolveAppUrl: typeof resolveAppUrl;
   runIdempotently: (
     context: ApiContext,
@@ -109,6 +111,7 @@ const productionDependencies: Dependencies = {
   getApiEnvelope,
   issueApiUpload,
   readPendingUpload,
+  releaseUnownedUpload,
   resolveAppUrl,
   runIdempotently: async (...args) =>
     (await loadApiRoute()).runIdempotently(...args),
@@ -281,6 +284,7 @@ export function createDraftToolHandlers(
                     create(args.documents ? sources : sources[0], committed),
                   {
                     read: deps.readPendingUpload,
+                    release: deps.releaseUnownedUpload,
                     discard: deps.discardPendingUpload,
                   },
                 )

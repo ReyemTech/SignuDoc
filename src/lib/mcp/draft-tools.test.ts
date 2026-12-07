@@ -11,7 +11,7 @@ import {
   importPdfDocument,
   DocumentImportError,
 } from "../services/document-import.ts";
-import { claimAndReadPendingUpload } from "../services/pending-uploads.ts";
+import { claimPendingUpload } from "../services/pending-uploads.ts";
 import {
   createDraftToolHandlers,
   decodeInlinePdf,
@@ -107,6 +107,15 @@ function fakeDependencies(overrides: Record<string, unknown> = {}) {
 
   return {
     applyUploadLimit: async () => null,
+    releaseUnownedUpload: async ({
+      generation,
+      marker,
+    }: {
+      generation: string;
+      marker: string;
+    }) => {
+      if (claimed.get(marker) === generation) claimed.delete(marker);
+    },
     completed,
     createEnvelopeForApi: async (
       _actor: unknown,
@@ -397,28 +406,22 @@ test("an MCP-consumed upload is rejected by the REST uploadId claim", async () =
     }),
   );
   const createdBeforeRest = dependencies.created.length;
-  let restDraftCreations = 0;
-  await assert.rejects(async () => {
-    await claimAndReadPendingUpload({
-      key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
-      storageService: dependencies.createStorageService(),
-      userId: context.actor.userId,
-    });
-    restDraftCreations += 1;
-  }, /already been used/i);
-
+  const competing = await claimPendingUpload({
+    key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
+    storageService: dependencies.createStorageService(),
+    userId: context.actor.userId,
+  });
+  assert.equal(competing.allowed, false);
   assert.equal(result.isError, undefined);
   assert.equal(dependencies.created.length, createdBeforeRest);
-  assert.equal(restDraftCreations, 0);
 });
 
 test("a REST-consumed upload is rejected by MCP draft creation", async () => {
   const dependencies = fakeDependencies();
   const uploadId = "00000000-0000-4000-8000-000000000004";
   dependencies.pending.set(uploadId, Buffer.from("%PDF-1.4\nfixture"));
-  const restClaimed = await claimAndReadPendingUpload({
+  const restClaimed = await claimPendingUpload({
     key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
-    read: async () => Buffer.from("%PDF-1.4\nfixture"),
     storageService: dependencies.createStorageService(),
     userId: context.actor.userId,
   });
@@ -433,7 +436,7 @@ test("a REST-consumed upload is rejected by MCP draft creation", async () => {
   );
 
   assert.deepEqual(restClaimed, {
-    body: Buffer.from("%PDF-1.4\nfixture"),
+    allowed: true,
     claimed: true,
   });
   assert.equal(result.isError, true);

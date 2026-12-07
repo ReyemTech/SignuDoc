@@ -368,10 +368,11 @@ export async function createEnvelopeForApi(
     onCreated?: (envelopeId: string) => Promise<void>;
   } = {},
 ): Promise<ApiEnvelope> {
+  const documents = Array.isArray(sourcePdf) ? sourcePdf : [sourcePdf];
   const draft = await createDraftEnvelope(
     actor.userId,
     {
-      documents: Array.isArray(sourcePdf) ? sourcePdf : [sourcePdf],
+      documents,
       title: input.title,
     },
     { database },
@@ -453,14 +454,17 @@ export async function createEnvelopeForApi(
       await sendEnvelopeForApi(actor, envelopeId, input.send, database);
     }
   } catch (error) {
-    await deleteDraftEnvelope(actor.userId, envelopeId, { database }).catch(
-      (cleanupError: unknown) => {
-        console.error(
-          `Deleting the API draft ${envelopeId} after a failed create failed:`,
-          cleanupError,
-        );
-      },
-    );
+    await deleteDraftEnvelope(actor.userId, envelopeId, {
+      database,
+      releaseReservations: documents.flatMap((doc) =>
+        doc.reservation ? [doc.reservation] : [],
+      ),
+    }).catch((cleanupError: unknown) => {
+      console.error(
+        `Deleting the API draft ${envelopeId} after a failed create failed:`,
+        cleanupError,
+      );
+    });
     throw error;
   }
 

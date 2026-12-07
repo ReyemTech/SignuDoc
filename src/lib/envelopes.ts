@@ -6,6 +6,8 @@ import {
   clearDraftStorageIntent,
   lockDraftSources,
   registerDraftSources,
+  queueClaimRelease,
+  type UploadReservation,
 } from "./draft-storage-recovery.ts";
 import { deletePendingFile, queueFileDeletions } from "./retention.ts";
 import { isMultiDocumentEnvelopesEnabled } from "./multi-document-config.ts";
@@ -180,6 +182,8 @@ type CreateDraftEnvelopeOptions = {
 };
 
 export type DraftPdfSource = {
+  /** The writer locks this intent before invoking a pending upload's lazy body. */
+  reservation?: UploadReservation;
   body: Uint8Array | (() => Promise<Uint8Array>);
   contentType?: string | null;
   filename: string;
@@ -753,14 +757,18 @@ export async function createDraftEnvelope(
       }),
     };
   });
+  const reservations = sources.flatMap((source) =>
+    source.reservation ? [source.reservation] : [],
+  );
   await registerDraftSources(
     database,
     envelopeId,
     identities.map((doc) => doc.key),
+    reservations,
   );
   try {
     return await withTransaction(async (tx) => {
-      await lockDraftSources(tx, envelopeId);
+      await lockDraftSources(tx, envelopeId, reservations);
       for (const [i, source] of sources.entries()) {
         const body =
           typeof source.body === "function" ? await source.body() : source.body;
@@ -912,7 +920,7 @@ export async function createDraftEnvelope(
         },
         tx,
       );
-      await clearDraftStorageIntent(tx, envelopeId);
+      await clearDraftStorageIntent(tx, envelopeId, reservations);
       return { envelope, documents, pages };
     }, database);
   } catch (error) {
@@ -5345,9 +5353,11 @@ export async function deleteDraftEnvelope(
   userId: string,
   envelopeId: string,
   {
+    releaseReservations = [],
     database = getDb(),
     storageService = createStorageService(),
   }: {
+    releaseReservations?: UploadReservation[];
     database?: DbPool;
     storageService?: StorageService;
   } = {},
@@ -5397,6 +5407,8 @@ export async function deleteDraftEnvelope(
       Math.floor(Date.now() / 1000),
       tx,
     );
+    for (const { marker, generation } of releaseReservations)
+      await queueClaimRelease(tx, generation, marker);
     return { envelope, keys };
   }, database);
   for (const key of keys)

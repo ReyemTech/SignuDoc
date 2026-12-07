@@ -318,7 +318,7 @@ Once a day the app deletes drafts nobody has touched for 30 days, finishes accou
 - **On Vercel** this is already scheduled: `vercel.json` has a cron job that calls it once a day. There is nothing to set up.
 - **Anywhere else**, have your own scheduler send it a `GET` or `POST` once a day.
 
-Draft creation registers its source keys before writing any files. If the process exits, the next cleanup run can reclaim abandoned writes older than one hour. The same job retries failed file deletions and upload reservation releases. A retry checks the reservation generation before releasing it. These cleanup records hold storage keys and retry metadata. The PDF bytes stay in the configured storage service.
+Draft creation registers its source keys and upload reservation generations before claiming or writing any files. If the process exits, the next cleanup run can reclaim abandoned writes older than one hour. The same job retries failed file deletions and upload reservation releases. A retry checks the reservation generation before releasing it. These cleanup records hold storage keys and retry metadata. The PDF bytes stay in the configured storage service.
 
 A new install has no secret for this route, so the route looks after itself: it runs at most once an hour, never twice at the same time, and answers with an empty response either way. Someone who finds the URL can only make the day's cleanup happen earlier.
 

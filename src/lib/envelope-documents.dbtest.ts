@@ -1,3 +1,5 @@
+import { fork } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -257,12 +259,17 @@ test("a failed pending marker release is retried without releasing a later gener
       throw new Error("offline");
     },
   };
-  const pending = await import("./services/pending-uploads.ts");
+
   const recovery = await import("./draft-storage-recovery.ts");
   for (const replace of [false, true]) {
     const generation = randomUUID();
-    await storage.claimObject!(key + ".consumed", generation);
-    await pending.releaseOrQueuePendingClaim(key, generation, outage, pool);
+    const marker = key + ".consumed";
+    await recovery.queueClaimRelease(pool, generation, marker);
+    await storage.claimObject!(marker, generation);
+    await recovery.releaseUnownedUpload({ generation, marker }, outage, pool);
+    await pool.query("update draft_storage_cleanup set due_at=0 where id=$1", [
+      generation,
+    ]);
     assert.equal(
       (
         await pool.query("select 1 from draft_storage_cleanup where id=$1", [
@@ -332,4 +339,117 @@ test("draft removal commits all source deletion intents before touching storage"
   });
   assert.equal(remaining, 0);
   assert.ok(queued.includes(first) && queued.includes(second));
+});
+
+test("SIGKILL immediately after pending upload acquisition allows a later draft to consume it", async (t) => {
+  const pool = await openTestDatabase();
+  const userId = randomUUID();
+  const rootDir = await mkdtemp(path.join(tmpdir(), "interrupted-upload-"));
+  const key = "uploads/" + userId + "/" + randomUUID() + ".pdf";
+  const pdf = await PDFDocument.create();
+  pdf.addPage();
+  const storage = createLocalStorageService({ rootDir });
+  await storage.putObject({
+    key,
+    body: await pdf.save(),
+    contentType: "application/pdf",
+  });
+  await pool.query('insert into "user" (id,name,email) values ($1,$1,$2)', [
+    userId,
+    userId + "@example.test",
+  ]);
+  t.after(async () => {
+    await pool.query(
+      "delete from pending_file_deletions where storage_key like $1",
+      ["users/" + userId + "/%"],
+    );
+    await pool.query('delete from "user" where id=$1', [userId]);
+    await pool.end();
+    await rm(rootDir, { recursive: true, force: true });
+  });
+  const child = fork(
+    new URL(
+      "./services/storage/fixtures/draft-upload-crash.ts",
+      import.meta.url,
+    ),
+    [],
+    {
+      execArgv: ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON"],
+      env: { ...process.env, DATABASE_URL: pool.options.connectionString },
+      stdio: ["ignore", "ignore", "inherit", "ipc"],
+    },
+  );
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill("SIGKILL");
+  });
+  const paused = once(child, "message", { signal: AbortSignal.timeout(15000) });
+  const exited = once(child, "exit");
+  child.send({ userId, key, rootDir });
+  const [generation] = await Promise.race([paused, exited]);
+  assert.equal(typeof generation, "string");
+  child.kill("SIGKILL");
+  assert.deepEqual(await exited, [null, "SIGKILL"]);
+  assert.equal(
+    await storage.claimObject!(key + ".consumed", randomUUID()),
+    false,
+  );
+  const found = await pool.query(
+    "update draft_storage_cleanup set due_at=0 where id=$1 or storage_keys[1] like $2 returning id",
+    [generation, "users/" + userId + "/%"],
+  );
+  assert.ok(
+    found.rows.some((row) => row.id === generation),
+    "release intent must survive the killed writer",
+  );
+  const { recoverDraftStorage } = await import("./draft-storage-recovery.ts");
+  await recoverDraftStorage(pool, storage);
+  const { withPendingUploadSources } =
+    await import("./services/pending-uploads.ts");
+  const { result, ownedReservation } = await withPendingUploadSources(
+    userId,
+    [{ key, filename: "source.pdf" }],
+    storage,
+    async (sources) => {
+      const ownedReservation = sources[0].reservation;
+      assert.ok(ownedReservation);
+      const result = await createDraftEnvelope(
+        userId,
+        { documents: sources, title: "Retried" },
+        { database: pool, storageService: storage },
+      );
+      return { result, ownedReservation };
+    },
+  );
+  assert.equal(result.documents.length, 1);
+  assert.equal(
+    (
+      await pool.query(
+        "select id from draft_storage_cleanup where kind='upload_release' and storage_keys[1]=$1",
+        [key + ".consumed"],
+      )
+    ).rowCount,
+    0,
+    "the commit must retire its release intent",
+  );
+  const { releaseUnownedUpload } = await import("./draft-storage-recovery.ts");
+  await releaseUnownedUpload(ownedReservation, storage, pool);
+  await recoverDraftStorage(pool, storage);
+  assert.equal(
+    await storage.claimObject!(key + ".consumed", randomUUID()),
+    false,
+    "committed uploads stay consumed",
+  );
+  // API validation can reject a draft after its source commit. Simulate loss
+  // of the request immediately after its compensating delete commits.
+  await deleteDraftEnvelope(userId, result.envelope.id, {
+    database: pool,
+    storageService: storage,
+    releaseReservations: [ownedReservation],
+  });
+  await recoverDraftStorage(pool, storage);
+  assert.equal(
+    await storage.claimObject!(ownedReservation.marker, randomUUID()),
+    true,
+  );
 });

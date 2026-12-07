@@ -3,11 +3,10 @@ import { test } from "node:test";
 
 import { DocumentImportError } from "./document-import.ts";
 import {
-  claimAndReadPendingUpload,
+  withPendingUploadSources,
   claimPendingUpload,
   discardPendingUpload,
   PendingUploadError,
-  releasePendingUploadClaim,
   readPendingUpload,
 } from "./pending-uploads.ts";
 import {
@@ -125,7 +124,7 @@ test("pending uploads share an atomic one-draft claim across readers", async () 
     await claimPendingUpload({ key: KEY, storageService, userId: USER_ID }),
     { allowed: false, claimed: false },
   );
-  await releasePendingUploadClaim({ key: KEY, storageService });
+  await storageService.releaseClaim!(KEY + ".consumed", "1");
   assert.deepEqual(
     await claimPendingUpload({ key: KEY, storageService, userId: USER_ID }),
     { allowed: true, claimed: true },
@@ -146,14 +145,19 @@ test("a failed pending upload read releases its claim for a retry", async () => 
   });
 
   await assert.rejects(
-    claimAndReadPendingUpload({
-      key: KEY,
-      read: async () => {
-        throw new DocumentImportError("too_large");
-      },
+    withPendingUploadSources(
+      USER_ID,
+      [{ key: KEY, filename: "document.pdf" }],
       storageService,
-      userId: USER_ID,
-    }),
+      async (sources) => sources[0].body(),
+      {
+        read: async () => {
+          throw new DocumentImportError("too_large");
+        },
+        release: async ({ marker, generation }) =>
+          storageService.releaseClaim!(marker, generation),
+      },
+    ),
     DocumentImportError,
   );
   assert.deepEqual(
