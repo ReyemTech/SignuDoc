@@ -52,6 +52,10 @@ create function public.signudoc_mirror_legacy_document() returns trigger
 language plpgsql as $$
 begin
   if tg_op = 'INSERT' then
+    -- A restored packet can start at any positive display order.
+    if exists (select 1 from public.envelope_documents where envelope_id = new.id) then
+      return new;
+    end if;
     insert into public.envelope_documents (
       id, envelope_id, display_order, source_pdf_key, source_pdf_filename,
       source_pdf_size_bytes, page_count, source_pdf_hash, signed_pdf_key,
@@ -60,7 +64,7 @@ begin
       new.id, new.id, 1, new.source_pdf_key, new.source_pdf_filename,
       new.source_pdf_size_bytes, new.page_count, new.source_pdf_hash, new.signed_pdf_key,
       new.signed_pdf_sha256, new.revision_key, new.revision_sha256
-    ) on conflict (envelope_id, display_order) do nothing;
+    );
   elsif not exists (select 1 from public.envelope_documents where envelope_id = new.id and display_order <> 1) then
     update public.envelope_documents set
       source_pdf_key = new.source_pdf_key, source_pdf_filename = new.source_pdf_filename,
@@ -74,7 +78,7 @@ begin
 end;
 $$;
 -- A full backup restores its own ordered rows. Deferring this insert until
--- commit lets its first document take precedence, retaining the backed-up ID.
+-- commit preserves the backed-up collection as long as it has any documents.
 create constraint trigger mirror_legacy_document_insert after insert on public.envelopes
   deferrable initially immediate
   for each row execute function public.signudoc_mirror_legacy_document();
