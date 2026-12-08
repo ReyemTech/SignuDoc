@@ -12,6 +12,7 @@ import {
 import { openTestDatabase } from "./db/test-database.ts";
 import { ELECTRONIC_RECORDS_DISCLOSURE_VERSION } from "./electronic-records-disclosure.ts";
 import * as signing from "./signing.ts";
+import { createStorageService } from "./services/storage.ts";
 
 let database: pg.Pool;
 let dir: string;
@@ -262,4 +263,96 @@ test("a simple signer must answer each document's radio question when group IDs 
       { document_id: packet.documentIds[1], label: "No" },
     ],
   );
+});
+
+test("finalizes each source PDF independently with its matching fields when durable jobs are disabled", async () => {
+  const p = await createSignerPacket(database, userId);
+  await signing.recordSignerConsent(
+    p.token,
+    { disclosureVersion: ELECTRONIC_RECORDS_DISCLOSURE_VERSION },
+    { database },
+  );
+  const placement = (
+    await database.query<{ id: string; document_id: string }>(
+      "SELECT id,document_id FROM fields WHERE signer_id=$1",
+      [p.signerId],
+    )
+  ).rows;
+  const fields = placement.map(({ id: fieldId, document_id }) => ({
+    fieldId,
+    type: "signature",
+    inputMethod: "typed",
+    value:
+      document_id === p.documentIds[0]
+        ? "First Document Signature"
+        : "Second Document Signature",
+  }));
+  await signing.submitSigningForToken(
+    p.token,
+    { clientTimezoneOffsetMinutes: 0, fields },
+    { database },
+  );
+  const reviewer = await fixtureLink(database, p.reviewerId);
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  const storage = createStorageService();
+  try {
+    await assert.rejects(
+      signing.completeReadOnlyReviewForToken(reviewer, ack, {
+        database,
+        storageService: {
+          ...storage,
+          async putObject(input) {
+            const key = input.key;
+            const corrupt =
+              key.includes("/" + p.documentIds[1] + "/") &&
+              key.endsWith("/final.pdf");
+            return storage.putObject({
+              ...input,
+              body: corrupt ? Uint8Array.of(1) : input.body,
+            });
+          },
+        },
+      }),
+      /stored.*match/i,
+    );
+    assert.equal(
+      (
+        await database.query(
+          "SELECT count(*) FROM envelope_documents WHERE envelope_id=$1 AND signed_pdf_key IS NOT NULL",
+          [p.envelopeId],
+        )
+      ).rows[0].count,
+      0,
+    );
+    await signing.completeReadOnlyReviewForToken(reviewer, ack, { database });
+  } finally {
+    process.env.DURABLE_JOBS_ENABLED = "true";
+  }
+  const docs = (
+    await database.query(
+      "SELECT signed_pdf_key,signed_pdf_sha256 FROM envelope_documents WHERE envelope_id=$1 ORDER BY display_order",
+      [p.envelopeId],
+    )
+  ).rows;
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  for (const [i, doc] of docs.entries()) {
+    assert.ok(doc.signed_pdf_key);
+    const { body } = await storage.getObject(doc.signed_pdf_key);
+    assert.equal(
+      createHash("sha256").update(body).digest("hex"),
+      doc.signed_pdf_sha256,
+    );
+    const pdf = await getDocument({
+      data: body.slice(),
+      useSystemFonts: false,
+      verbosity: 0,
+    }).promise;
+    const text = (await (await pdf.getPage(1)).getTextContent()).items
+      .map((item: { str?: string }) => item.str)
+      .join(" ");
+    assert.equal(text.includes("First Document Signature"), i === 0);
+    assert.equal(text.includes("Second Document Signature"), i === 1);
+    assert.ok(pdf.numPages >= 2);
+    await pdf.destroy();
+  }
 });

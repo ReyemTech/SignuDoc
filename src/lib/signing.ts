@@ -1,4 +1,7 @@
-import { listEnvelopeDocuments } from "./envelope-documents.ts";
+import {
+  listEnvelopeDocuments,
+  publishDocumentOutput,
+} from "./envelope-documents.ts";
 import type { EnvelopeDocumentRecord } from "./schemas/envelope-document.ts";
 import { emailSubject } from "./services/email-subject.ts";
 import { PDFDocument } from "pdf-lib";
@@ -8,7 +11,10 @@ import { randomUUID } from "node:crypto";
 import { isDurableJobsEnabled } from "./recovery/config.ts";
 import { enqueueRecoveryJob } from "./recovery/jobs.ts";
 import { finalizationPayload } from "./recovery/finalization-payload.ts";
-import { createPublicVerificationToken } from "./public-verification.ts";
+import {
+  buildPublicVerificationUrl,
+  createPublicVerificationToken,
+} from "./public-verification.ts";
 import { sha256Hex } from "./services/pdf-seal.ts";
 import { enqueueEmail } from "./recovery/email.ts";
 import { tryDeliverWorkflowEmails } from "./recovery/workflow-email.ts";
@@ -93,7 +99,9 @@ import {
 import { withUserEmailLegalFooter } from "./services/email-legal-footer.ts";
 import { hashOpaqueToken } from "./services/opaque-tokens.ts";
 import {
-  finalizeEnvelope,
+  finalizeEnvelopeDocument,
+  readVerifiedDocumentOutput,
+  type FinalizedEnvelopeArtifacts,
   findTypedValueTooLongForField,
   loadInstallSealer,
   storeEnvelopeCertificatePdf,
@@ -3719,13 +3727,21 @@ async function submitSigningOnce(
       const uploads = new Map(
         drawnSignatureUploads.map(({ imageKey, body }) => [imageKey, body]),
       );
-      const images: { key: string; sha256: string }[] = [];
+      const images: {
+        key: string;
+        sha256: string;
+        documentId?: string | null;
+        fieldId?: string;
+      }[] = [];
       const imageValidation = completedFields.some((field) => field.imageKey)
         ? await PDFDocument.create()
         : null;
-      for (const key of new Set(
-        completedFields.flatMap((f) => (f.imageKey ? [f.imageKey] : [])),
-      )) {
+      const imageFields = new Map(
+        completedFields.flatMap((field) =>
+          field.imageKey ? [[field.imageKey, field] as const] : [],
+        ),
+      );
+      for (const [key, field] of imageFields) {
         const bytes =
           uploads.get(key) ?? (await storageService.getObject(key)).body;
         try {
@@ -3736,7 +3752,12 @@ async function submitSigningOnce(
             400,
           );
         }
-        images.push({ key, sha256: sha256Hex(bytes) });
+        images.push({
+          key,
+          sha256: sha256Hex(bytes),
+          documentId: field.documentId,
+          fieldId: field.id,
+        });
       }
       await withTransaction(async (tx) => {
         await lockSentEnvelope(context.envelope.id, tx);
@@ -3772,8 +3793,38 @@ async function submitSigningOnce(
         if (!envelope) throw new SigningAccessError("expired");
         const sender = await getSenderRow(envelope.userId, tx);
         if (!sender) throw new SigningAccessError("expired");
+        const documents = await listEnvelopeDocuments(tx, envelope.id);
+        const single = documents[0];
+        const brandLogo =
+          documents.length > 1 && !durableBranding!.hosted
+            ? await readBrandLogo(tx)
+            : null;
         const payload = finalizationPayload.parse({
-          version: 1,
+          ...(documents.length === 1
+            ? {
+                version: 1,
+                revision: single.providerRevisionKey
+                  ? {
+                      key: single.providerRevisionKey,
+                      sha256: single.providerRevisionSha256,
+                    }
+                  : null,
+              }
+            : {
+                version: 2,
+                documents,
+                verificationOrigin: new URL(
+                  buildPublicVerificationUrl(publicVerification.token),
+                ).origin,
+                branding: durableBranding,
+                brandLogo: brandLogo
+                  ? {
+                      contentType: brandLogo.contentType,
+                      version: brandLogo.version,
+                      base64: Buffer.from(brandLogo.bytes).toString("base64"),
+                    }
+                  : null,
+              }),
           publicVerificationToken: publicVerification.token,
           generatedAt: accepted.generatedAt,
           envelope: mapEnvelopeRow(envelope),
@@ -3784,12 +3835,6 @@ async function submitSigningOnce(
           copyRecipients: await listCopyRecipientRows(envelope.id, tx),
           sender,
           images,
-          revision: providerSignature
-            ? {
-                key: providerSignature.revision.key,
-                sha256: providerSignature.revision.sha256,
-              }
-            : null,
         });
         await enqueueRecoveryJob(
           {
@@ -3816,17 +3861,6 @@ async function submitSigningOnce(
       submittedAt,
       review,
     );
-    const sourcePdfHead = await storageService.headObject(
-      context.envelope.sourcePdfKey,
-    );
-
-    if (!sourcePdfHead.exists) {
-      throw new SigningMutationError(
-        "The source document for this envelope could not be found.",
-        500,
-      );
-    }
-
     const copyRecipients = await listCopyRecipientRows(
       context.envelope.id,
       database,
@@ -3835,18 +3869,7 @@ async function submitSigningOnce(
       envelopeId: context.envelope.id,
       userId: context.envelope.userId,
     };
-    const storedArtifactKeys = [
-      buildEnvelopeSignedPdfKey(storageIdentity),
-      buildEnvelopeCertificateKey({
-        ...storageIdentity,
-        audience: "internal",
-      }),
-      buildEnvelopeCertificateKey({
-        ...storageIdentity,
-        audience: "recipient",
-      }),
-    ];
-
+    const storedArtifactKeys: string[] = [];
     // The seal's key and the install's name, read before the transaction:
     // sealing inside it then needs no second connection from the pool.
     const seal = await loadInstallSealer();
@@ -3855,8 +3878,7 @@ async function submitSigningOnce(
       ? null
       : await readBrandLogo(database);
     // Set once this submission may have stored the final files.
-    let finalArtifactsStored = false;
-    let finalArtifacts: Awaited<ReturnType<typeof finalizeEnvelope>>;
+    let finalArtifacts: FinalizedEnvelopeArtifacts;
 
     try {
       finalArtifacts = await withTransaction(async (tx) => {
@@ -3902,31 +3924,6 @@ async function submitSigningOnce(
 
         // Made while the envelope is locked: the files have fixed keys, and
         // a second submission at the same time waits, then stops above.
-        finalArtifactsStored = true;
-
-        const artifacts = await finalizeEnvelope(
-          {
-            auditEvents,
-            copyRecipients,
-            envelope: context.envelope,
-            fields: completedFields,
-            pages: context.pages,
-            publicVerificationToken: publicVerification.token,
-            signers: completedSigners,
-            sourcePdf: {
-              bucketName: sourcePdfHead.bucketName,
-              key: context.envelope.sourcePdfKey,
-            },
-          },
-          {
-            seal,
-            branding: finalizationBranding,
-            brandLogo: finalizationBrandLogo,
-            signedRevision: providerSignature?.revision.bytes,
-            storageService,
-          },
-        );
-
         if (providerSignature) {
           replacedRevisionKey = await commitProviderRevision(
             tx,
@@ -3935,6 +3932,50 @@ async function submitSigningOnce(
             routedAt,
           );
         }
+
+        const documents = await listEnvelopeDocuments(tx, context.envelope.id);
+        const legacy = documents.length === 1;
+        const generatedAt = Math.floor(Date.now() / 1000);
+        let artifacts: FinalizedEnvelopeArtifacts | undefined;
+        for (const doc of documents) {
+          const identity = {
+            ...storageIdentity,
+            documentId: legacy ? undefined : doc.id,
+          };
+          storedArtifactKeys.push(
+            buildEnvelopeSignedPdfKey(identity),
+            buildEnvelopeCertificateKey({ ...identity, audience: "internal" }),
+            buildEnvelopeCertificateKey({ ...identity, audience: "recipient" }),
+          );
+          const result = await finalizeEnvelopeDocument(
+            doc,
+            {
+              auditEvents,
+              copyRecipients,
+              envelope: context.envelope,
+              fields: completedFields,
+              pages: context.pages,
+              publicVerificationToken: publicVerification.token,
+              signers: completedSigners,
+            },
+            {
+              generatedAt,
+              seal,
+              branding: finalizationBranding,
+              brandLogo: finalizationBrandLogo,
+              storageService,
+            },
+            legacy,
+          );
+          if (!legacy) await readVerifiedDocumentOutput(storageService, result);
+          await publishDocumentOutput(tx, context.envelope.id, doc.id, result);
+          artifacts ??= result;
+        }
+        if (!artifacts)
+          throw new SigningMutationError(
+            "The envelope has no documents to finalize.",
+            500,
+          );
 
         await persistSignerFieldsAndAcceptance(tx);
 
@@ -4006,12 +4047,23 @@ async function submitSigningOnce(
       signingStatePersisted = true;
       await deleteReplacedRevision(replacedRevisionKey, storageService);
     } catch (error) {
-      if (finalArtifactsStored) {
-        await Promise.all(
-          storedArtifactKeys.map((key) =>
-            storageService.deleteObject(key).catch(() => undefined),
-          ),
-        );
+      if (storedArtifactKeys.length) {
+        // A lost COMMIT response or another submission may already have
+        // published these fixed names. Check under the same envelope lock.
+        await withTransaction(async (tx) => {
+          const row = await queryOne<{ status: string }>(
+            tx,
+            "SELECT status FROM envelopes WHERE id=$1 FOR NO KEY UPDATE",
+            [context.envelope.id],
+          );
+          if (row?.status !== "completed") {
+            await Promise.all(
+              storedArtifactKeys.map((key) =>
+                storageService.deleteObject(key).catch(() => undefined),
+              ),
+            );
+          }
+        }, database);
       }
 
       throw error;

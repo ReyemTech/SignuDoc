@@ -30,6 +30,8 @@ import {
 import { getRecipientCertificateKey } from "../services/storage-keys.ts";
 import { issueSigningLink } from "../services/signing-links.ts";
 import { submitSigningForToken } from "../signing.ts";
+import { finalizationPayload } from "./finalization-payload.ts";
+import { processFinalizationJob } from "./finalization.ts";
 import { claimRecoveryJob } from "./jobs.ts";
 import { runRecoveryJobs } from "./worker.ts";
 
@@ -397,6 +399,211 @@ test("SIGKILL after acceptance, partial and full uploads, and publication preser
     ).rowCount,
     2,
   );
+});
+
+test("an interruption after the first document leaves the envelope pending and retry stores exactly one output per document", async (t) => {
+  const f = await fixture();
+  const rider = await PDFDocument.create();
+  rider.addPage([792, 612]).drawText("Unsigned attachment");
+  const body = await rider.save();
+  const key = f.sourceKey.replace("original.pdf", "rider.pdf");
+  const second = randomUUID();
+  keys.add(key);
+  await storage.putObject({ key, body, contentType: "application/pdf" });
+  await database.query(
+    `INSERT INTO envelope_documents (id,envelope_id,display_order,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash)
+    VALUES ($1,$2,2,$3,'rider.pdf',$4,1,$5)`,
+    [second, f.envelopeId, key, body.length, sha256Hex(body)],
+  );
+  await submitSigningForToken(f.token, f.submission, {
+    database,
+    verifiedMethods: ["account"],
+    verifyPassword: async () => true,
+  });
+  const { id: jobId } = (
+    await database.query(
+      "SELECT id FROM recovery_jobs WHERE envelope_id=$1 AND kind='finalize_envelope'",
+      [f.envelopeId],
+    )
+  ).rows[0];
+  const claim = await claimRecoveryJob({ database, jobId });
+  assert.ok(claim);
+  assert.equal((claim.payload as { version: number }).version, 2);
+  const snapshot = finalizationPayload.parse(claim.payload);
+  assert.equal(snapshot.version, 2);
+  if (snapshot.version !== 2) throw new Error("Expected a packet snapshot");
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      documents: [snapshot.documents[0], snapshot.documents[0]],
+    }).success,
+    false,
+  );
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      fields: snapshot.fields.map((f) => ({ ...f, documentId: randomUUID() })),
+    }).success,
+    false,
+  );
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      images: snapshot.images.map((i) => ({ ...i, documentId: second })),
+    }).success,
+    false,
+  );
+  await expire(jobId);
+  const child = await pausedProcess(t, {
+    phase: "put4",
+    envelopeId: f.envelopeId,
+    jobId,
+  });
+  const attempt = (
+    await database.query(
+      "SELECT storage_keys FROM finalization_attempts WHERE job_id=$1",
+      [jobId],
+    )
+  ).rows[0].storage_keys as string[];
+  attempt.forEach((k) => keys.add(k));
+  const firstBytes = (await storage.getObject(attempt[0])).body;
+  assert.equal(
+    (
+      await database.query(
+        "SELECT status,finalization_pending FROM envelopes WHERE id=$1",
+        [f.envelopeId],
+      )
+    ).rows[0].finalization_pending,
+    true,
+  );
+  assert.equal(
+    (
+      await database.query(
+        "SELECT id FROM envelope_documents WHERE envelope_id=$1 AND signed_pdf_key IS NOT NULL",
+        [f.envelopeId],
+      )
+    ).rowCount,
+    0,
+  );
+  await child.kill();
+  await expire(jobId);
+  const settings = (
+    await database.query("SELECT organization_name FROM app_settings WHERE id")
+  ).rows[0];
+  await database.query(`INSERT INTO app_settings (id,organization_name,created_at,updated_at) VALUES(true,'Replacement organization',1,1)
+    ON CONFLICT(id) DO UPDATE SET organization_name=excluded.organization_name`);
+  t.after(async () => {
+    if (settings)
+      await database.query(
+        "UPDATE app_settings SET organization_name=$1 WHERE id",
+        [settings.organization_name],
+      );
+    else
+      await database.query(
+        "DELETE FROM app_settings WHERE organization_name='Replacement organization'",
+      );
+  });
+  const retried = await runRecoveryJobs({
+    database,
+    jobId,
+    env: { ...process.env, APP_URL: "https://replacement.example.test" },
+  });
+  assert.equal(retried.failed, 0);
+  const documents = (
+    await database.query(
+      "SELECT * FROM envelope_documents WHERE envelope_id=$1 ORDER BY display_order",
+      [f.envelopeId],
+    )
+  ).rows;
+  assert.equal(documents.length, 2);
+  assert.equal(documents[0].signed_pdf_key, attempt[0]);
+  assert.equal(documents[0].signed_pdf_sha256, sha256Hex(firstBytes));
+  for (const [index, doc] of documents.entries()) {
+    for (const k of [
+      doc.signed_pdf_key,
+      doc.evidence_key,
+      getRecipientCertificateKey(doc.evidence_key),
+    ])
+      keys.add(k);
+    const bytes = (await storage.getObject(doc.signed_pdf_key)).body;
+    assert.equal(doc.signed_pdf_sha256, sha256Hex(bytes));
+    assert.equal(
+      (await PDFDocument.load(bytes)).getPage(0).getWidth(),
+      index ? 792 : 595.28,
+    );
+    const text = await auditText(bytes);
+    assert.ok(text.includes("Unsigned attachment") === Boolean(index));
+    assert.ok(text.includes("https://sign.example.test"));
+    assert.ok(!text.includes("replacement.example.test"));
+    assert.ok(!text.includes("Replacement organization"));
+    assert.ok(!text.includes(doc.signed_pdf_sha256));
+    const cert = (await storage.getObject(doc.evidence_key)).body;
+    assert.equal(sha256Hex(cert), doc.evidence_sha256);
+    assert.ok((await auditText(cert)).includes(doc.signed_pdf_sha256));
+  }
+  const abandoned = await database.query(
+    "SELECT storage_key FROM pending_file_deletions WHERE envelope_id=$1",
+    [f.envelopeId],
+  );
+  assert.deepEqual(
+    abandoned.rows.map((row) => row.storage_key).sort(),
+    attempt.slice(3).sort(),
+  );
+  for (const row of abandoned.rows) {
+    await deletePendingFile(row.storage_key, database, storage);
+    assert.equal((await storage.headObject(row.storage_key)).exists, false);
+  }
+  for (const image of snapshot.images) keys.add(image.key);
+  assert.equal(
+    (
+      await database.query("SELECT status FROM envelopes WHERE id=$1", [
+        f.envelopeId,
+      ])
+    ).rows[0].status,
+    "completed",
+  );
+});
+
+test("version-1 finalization payload remains accepted as a single-document job", async () => {
+  const f = await fixture();
+  await submitSigningForToken(f.token, f.submission, {
+    database,
+    verifiedMethods: ["account"],
+    verifyPassword: async () => true,
+  });
+  const jobId = (
+    await database.query(
+      "SELECT id FROM recovery_jobs WHERE envelope_id=$1 AND kind='finalize_envelope'",
+      [f.envelopeId],
+    )
+  ).rows[0].id;
+  const job = await claimRecoveryJob({ database, jobId });
+  assert.ok(job);
+  const single = job.payload as {
+    version: number;
+    fields: { documentId?: string }[];
+    pages: { documentId?: string }[];
+  };
+  assert.equal(single.version, 1);
+  for (const item of [...single.fields, ...single.pages])
+    delete item.documentId;
+  await processFinalizationJob(job, {
+    database,
+    env: process.env,
+    signal: new AbortController().signal,
+  });
+  const doc = (
+    await database.query(
+      "SELECT signed_pdf_key,signed_pdf_sha256 FROM envelope_documents WHERE envelope_id=$1",
+      [f.envelopeId],
+    )
+  ).rows[0];
+  assert.equal(
+    sha256Hex((await storage.getObject(doc.signed_pdf_key)).body),
+    doc.signed_pdf_sha256,
+  );
+  for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+    keys.add(key);
 });
 
 test("invalid drawn data leaves the signer's link and acceptance transaction available", async () => {

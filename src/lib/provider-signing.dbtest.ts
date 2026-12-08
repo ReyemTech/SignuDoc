@@ -32,6 +32,7 @@ import {
 } from "./provider-signing.ts";
 import { enqueueEmail } from "./recovery/email.ts";
 import { runRecoveryJobs } from "./recovery/worker.ts";
+import { completeReadOnlyReviewForToken } from "./signing.ts";
 import { getSenderEnvelopeDownload } from "./downloads.ts";
 import { runEnvelopeSchedule } from "./envelope-schedule.ts";
 import { AccountPurgeDeferredError, runRetentionSweep } from "./retention.ts";
@@ -1680,9 +1681,7 @@ test("revisiting a completed provider return reflects a voided envelope and reje
   );
 });
 
-test("a provider signer completes each assigned document before advancing the envelope step", async () => {
-  const d = await createDraft();
-  await send(d, "qualified");
+async function addRider(d: Awaited<ReturnType<typeof createDraft>>) {
   const other = randomUUID();
   const rider = await PDFDocument.create();
   rider.addPage([792, 612]).drawText("Delivery schedule");
@@ -1712,6 +1711,13 @@ test("a provider signer completes each assigned document before advancing the en
     "update fields set document_id=$1 where signer_id=$2 and type='text'",
     [other, d.riley.id],
   );
+  return other;
+}
+
+test("a provider signer completes each assigned document before advancing the envelope step", async () => {
+  const d = await createDraft();
+  await send(d, "qualified");
+  const other = await addRider(d);
   const token = await linkFor(d.riley.id);
   const forDoc = (type: string) => ({
     ...d.riley,
@@ -1805,3 +1811,98 @@ test("legacy single-document provider sessions still complete", async () => {
   );
   assert.deepEqual(result.rows, [{ status: "signed", mirrored: true }]);
 });
+
+for (const reviewer of [true, false]) {
+  test(`each provider-signed document is finalized with that document's provider revision when the last participant is a ${reviewer ? "reviewer" : "partial signer"}`, async () => {
+    const d = await createDraft();
+    setEnv({
+      DURABLE_JOBS_ENABLED: "true",
+      BETTER_AUTH_SECRET: "fixture-secret-for-durable-workflow",
+      CRON_SECRET: "test-cron",
+    });
+    try {
+      await send(d, "qualified");
+      const other = await addRider(d);
+      if (reviewer)
+        await database.query("DELETE FROM fields WHERE signer_id=$1", [
+          d.casey.id,
+        ]);
+      const token = await linkFor(d.riley.id);
+      for (const [type, documentId] of [
+        ["signature", d.envelopeId],
+        ["text", other],
+      ]) {
+        await (
+          await signAtProvider(
+            token,
+            {
+              ...d.riley,
+              fields: d.riley.fields.filter((f) => f.type === type),
+            },
+            { documentId },
+          )
+        ).finish();
+      }
+      const last = await linkFor(d.casey.id);
+      if (reviewer)
+        await completeReadOnlyReviewForToken(
+          last,
+          { acknowledged: true, clientTimezoneOffsetMinutes: 0 },
+          { database },
+        );
+      else
+        await (
+          await signAtProvider(last, d.casey, { documentId: d.envelopeId })
+        ).finish();
+      const job = (
+        await database.query(
+          "SELECT id FROM recovery_jobs WHERE envelope_id=$1 AND kind='finalize_envelope'",
+          [d.envelopeId],
+        )
+      ).rows[0];
+      assert.equal(
+        (await runRecoveryJobs({ database, jobId: job.id })).failed,
+        0,
+      );
+      const docs = (
+        await database.query(
+          "SELECT * FROM envelope_documents WHERE envelope_id=$1 ORDER BY display_order",
+          [d.envelopeId],
+        )
+      ).rows;
+      for (const [i, doc] of docs.entries()) {
+        const source = (
+          await storageService.getObject(doc.provider_revision_key)
+        ).body;
+        const pdf = (await storageService.getObject(doc.signed_pdf_key)).body;
+        assert.deepEqual(
+          Buffer.from(pdf.subarray(0, source.length)),
+          Buffer.from(source),
+        );
+        assert.equal((await PDFDocument.load(pdf)).getPageCount() >= 2, true);
+        const signatures = findSignatures(pdf).filter(
+          (sig) => sig.subFilter === "ETSI.CAdES.detached",
+        );
+        assert.equal(signatures.length, i === 0 && !reviewer ? 2 : 1);
+        for (const sig of signatures) {
+          const [, a, b, n] = sig.byteRange;
+          const digest = createHash("sha256")
+            .update(pdf.subarray(0, a))
+            .update(pdf.subarray(b, b + n))
+            .digest();
+          assert.equal(
+            checkSignerSignature(sig.contents, digest, { level: "qualified" })
+              .qualified,
+            true,
+          );
+        }
+      }
+    } finally {
+      setEnv({
+        DURABLE_JOBS_ENABLED: undefined,
+        BETTER_AUTH_SECRET: undefined,
+        CRON_SECRET: undefined,
+      });
+    }
+  });
+}

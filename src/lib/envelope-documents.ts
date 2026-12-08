@@ -69,3 +69,34 @@ export async function getOwnedSourcePreview(
     [userId, envelopeId, documentId, apiKeyId ?? null],
   );
 }
+
+type StoredHash = { key: string; sha256: string };
+export type DocumentOutput = {
+  signedPdf: StoredHash;
+  certificate: StoredHash;
+  recipientCertificate: StoredHash;
+};
+
+/** Called under the envelope lock, in the transaction that publishes completion. */
+export async function publishDocumentOutput(
+  tx: DbExecutor,
+  envelopeId: string,
+  documentId: string,
+  output: DocumentOutput,
+) {
+  const saved = await tx.query(
+    `UPDATE envelope_documents SET signed_pdf_key=$3,signed_pdf_sha256=$4,
+    evidence_key=$5,evidence_sha256=$6,recipient_evidence_sha256=$7 WHERE envelope_id=$1 AND id=$2`,
+    [
+      envelopeId,
+      documentId,
+      output.signedPdf.key,
+      output.signedPdf.sha256,
+      output.certificate.key,
+      output.certificate.sha256,
+      output.recipientCertificate.sha256,
+    ],
+  );
+  if (saved.rowCount !== 1)
+    throw new Error("Finalization document no longer exists.");
+}

@@ -8,6 +8,7 @@ import type { FieldRecord } from "../schemas/field.ts";
 import type { SignerRecord } from "../schemas/signer.ts";
 import type { Branding } from "../branding.ts";
 import {
+  finalizeEnvelope,
   computeAuditFingerprint,
   describeAuditActor,
   findTypedValueTooLongForField,
@@ -505,6 +506,47 @@ test("the signed PDF adds verification to its audit page without a QR-only page"
   assert.ok(link, "the signed PDF carries the clickable verification link");
   assert.equal(link.pageNumber, 2);
   assert.ok((await extractText(pdfBytes)).includes(verificationUrl));
+});
+
+test("appends the shared branded audit page with a document-specific verification URL but no self-hash", async () => {
+  const f = await makeFixture();
+  const token = "a".repeat(43);
+  const artifacts = await finalizeEnvelope(
+    {
+      ...f,
+      pages: [],
+      sourcePdf: { key: f.envelope.sourcePdfKey, bucketName: "test" },
+      documentId: "rider",
+      publicVerificationToken: token,
+    },
+    {
+      branding: REYEM_BRANDING,
+      seal: saveUnsealed,
+      env: { APP_URL: "https://sign.test" },
+      storageService: {
+        ...f.storageService,
+        putObject: async ({ key }) => ({ key, bucketName: "test" }),
+      },
+    },
+  );
+  const audit = await extractPageText(artifacts.signedPdf.body, 2);
+  const links = await getPdfAnnotations(artifacts.signedPdf.body);
+  assert.ok(
+    links[1].items.some((link) => {
+      if (!link.url) return false;
+      const url = new URL(link.url);
+      return (
+        url.pathname === "/verify/envelope/" + token &&
+        url.searchParams.get("envelopeId") === f.envelope.id &&
+        url.searchParams.get("documentId") === "rider"
+      );
+    }),
+  );
+  assert.match(audit, /Reyem Tech/);
+  const hash = sha256Hex(artifacts.signedPdf.body);
+  assert.equal(artifacts.signedPdf.sha256, hash);
+  assert.ok(!audit.includes(hash));
+  assert.ok((await extractText(artifacts.certificate.body)).includes(hash));
 });
 
 test("the certificate names the people who were sent a copy", async () => {
