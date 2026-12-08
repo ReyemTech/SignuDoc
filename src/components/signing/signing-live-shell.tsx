@@ -701,8 +701,7 @@ export function SigningLiveShell({
   const isFieldBlockingFinish = (field: SigningCurrentField) =>
     !isFieldComplete(field, record.currentSignerFields, enteredValues) ||
     (isTypedAnswerField(field) && tooLongAnswers[field.id] !== undefined) ||
-    hasInvalidNumber(field, textValues) ||
-    isOverfilledCheckbox(field, record.currentSignerFields, checkboxValues);
+    hasInvalidNumber(field, textValues);
   const nextFieldTargets = orderedActionFields.filter(isFieldBlockingFinish);
   const remainingFields = countAnswerableFields(
     record.currentSignerFields,
