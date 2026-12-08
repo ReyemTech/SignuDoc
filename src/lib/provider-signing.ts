@@ -66,6 +66,7 @@ type SessionSecret = {
 type EnvelopeStatus = "completed" | "declined" | "draft" | "sent" | "voided";
 
 type SessionRow = {
+  documentId: string;
   baseSha256: string | null;
   contentDigest: string;
   envelopeId: string;
@@ -79,6 +80,7 @@ type SessionRow = {
   secretData: string;
   /** The name the document was sent to this signer under. */
   signerName: string;
+  signerStillActive: boolean;
   state: "completed" | "failed" | "pending" | "signing";
   submittedAt: number;
 };
@@ -160,7 +162,7 @@ export async function startProviderSigning(
     database,
     verifiedMethods,
   });
-  const { context, submittedAt } = prepared;
+  const { context, document, submittedAt } = prepared;
   const level = context.envelope.signatureLevel as SignatureLevel;
   const provider = signingProviderById(
     context.envelope.signatureProvider ?? "",
@@ -177,21 +179,19 @@ export async function startProviderSigning(
   const returnUrl = returnUrlFor(env);
   let base: Uint8Array;
 
-  if (context.envelope.revisionKey) {
-    base = (await storageService.getObject(context.envelope.revisionKey)).body;
+  if (document.providerRevisionKey) {
+    base = (await storageService.getObject(document.providerRevisionKey)).body;
 
-    if (sha256Hex(base) !== context.envelope.revisionSha256) {
+    if (sha256Hex(base) !== document.providerRevisionSha256) {
       throw new SigningMutationError(
         "The signed document stored for this envelope has changed. Ask the sender for help.",
         500,
       );
     }
   } else {
-    const source = (
-      await storageService.getObject(context.envelope.sourcePdfKey)
-    ).body;
+    const source = (await storageService.getObject(document.sourcePdfKey)).body;
 
-    if (sha256Hex(source) !== context.envelope.sourcePdfHash) {
+    if (sha256Hex(source) !== document.sourcePdfHash) {
       throw new SigningMutationError(
         "The stored document no longer matches the one that was sent for signing.",
         500,
@@ -205,7 +205,7 @@ export async function startProviderSigning(
   const revision = await prepareSignerRevision(base, {
     fields: prepared.signerFields,
     images: prepared.images,
-    pages: context.pages,
+    pages: context.pages.filter((page) => page.documentId === document.id),
     signature: {
       fieldName: signatureFieldName(signer.name, prepared.signerIndex),
       name: signer.name,
@@ -220,7 +220,7 @@ export async function startProviderSigning(
   const revisionKey = buildSignerRevisionKey({
     envelopeId: context.envelope.id,
     sessionId,
-    sourcePdfKey: context.envelope.sourcePdfKey,
+    sourcePdfKey: document.sourcePdfKey,
     userId: context.envelope.userId,
   });
 
@@ -235,7 +235,10 @@ export async function startProviderSigning(
   try {
     step = await provider.start({
       contentDigest: revision.digest,
-      documentName: context.envelope.title,
+      documentName:
+        context.documents.length === 1
+          ? context.envelope.title
+          : document.sourcePdfFilename,
       language,
       level,
       returnUrl,
@@ -267,9 +270,9 @@ export async function startProviderSigning(
       INSERT INTO provider_signing_sessions (
         id, envelope_id, signer_id, provider, level, state, base_sha256,
         revision_key, content_digest, secret_data, submitted_at, created_at,
-        expires_at
+        expires_at, document_id
       )
-      VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10, $11, $12)
+      VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10, $11, $12, $13)
     `,
     [
       sessionId,
@@ -277,13 +280,14 @@ export async function startProviderSigning(
       signer.id,
       provider.id,
       level,
-      context.envelope.revisionSha256 ?? null,
+      document.providerRevisionSha256 ?? null,
       revisionKey,
       revision.digest.toString("hex"),
       sealSecret({ providerData: step.data, submission: input, token }, env),
       submittedAt,
       now,
       now + SESSION_SECONDS,
+      document.id,
     ],
   );
 
@@ -319,6 +323,7 @@ function alreadyClaimed(token: string): ProviderSigningError {
  * current state if it was later voided or declined.
  */
 export function completedProviderReturnRedirectPath(session: {
+  signerStillActive?: boolean;
   envelopeStatus: EnvelopeStatus;
   envelopeTitle: string;
 }): string {
@@ -329,6 +334,8 @@ export function completedProviderReturnRedirectPath(session: {
     session.envelopeStatus === "declined"
   ) {
     searchParams.set("status", session.envelopeStatus);
+  } else if (session.envelopeStatus === "sent" && session.signerStillActive) {
+    searchParams.set("status", "document-signed");
   } else {
     searchParams.set("title", session.envelopeTitle);
   }
@@ -402,6 +409,7 @@ export async function resumeProviderSigning(
       SELECT
         sessions.id,
         sessions.envelope_id AS "envelopeId",
+        sessions.document_id AS "documentId",
         envelopes.status AS "envelopeStatus",
         envelopes.title AS "envelopeTitle",
         sessions.provider,
@@ -413,6 +421,7 @@ export async function resumeProviderSigning(
         sessions.secret_data AS "secretData",
         sessions.submitted_at AS "submittedAt",
         sessions.expires_at AS "expiresAt",
+        signers.status='notified' AS "signerStillActive",
         signers.name AS "signerName"
       FROM provider_signing_sessions AS sessions
       JOIN signers ON signers.id = sessions.signer_id
@@ -484,14 +493,17 @@ export async function resumeProviderSigning(
       envelopeStatus: EnvelopeStatus;
       envelopeTitle: string;
       state: SessionRow["state"];
+      signerStillActive: boolean;
     }>(
       database,
       `
         SELECT
           sessions.state,
+          signers.status='notified' AS "signerStillActive",
           envelopes.status AS "envelopeStatus",
           envelopes.title AS "envelopeTitle"
         FROM provider_signing_sessions AS sessions
+        JOIN signers ON signers.id = sessions.signer_id
         JOIN envelopes ON envelopes.id = sessions.envelope_id
         WHERE sessions.id = $1
       `,
@@ -608,6 +620,7 @@ export async function resumeProviderSigning(
         database,
         providerSignature: {
           baseSha256: session.baseSha256,
+          documentId: session.documentId,
           evidence: {
             certificateIssuer: checked.issuer,
             certificateSerialNumber: checked.serialNumber,

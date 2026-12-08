@@ -605,7 +605,8 @@ function PrepareLiveShellContent({
           "a signer",
       )
     : null;
-  const canContinue = missingSignatureSigner == null && choiceProblem == null;
+  const canContinue =
+    (isPacket || missingSignatureSigner == null) && choiceProblem == null;
   const selectedGroupSize = selectedField
     ? fields.filter((field) => isSameChoice(selectedField, field)).length
     : 0;

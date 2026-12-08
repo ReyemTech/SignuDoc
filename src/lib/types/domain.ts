@@ -89,6 +89,7 @@ export const auditEventTypes = [
   "consented",
   "verified",
   "verification_failed",
+  "provider_document_signed",
   "review_completed",
   "signed",
   "declined",

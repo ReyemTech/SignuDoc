@@ -3,6 +3,7 @@ import { SigningStateScreen } from "@/components/signing/signing-state-screen";
 
 type SignDonePageProps = {
   searchParams?: Promise<{
+    reviewed?: string | string[];
     approved?: string | string[];
     status?: string | string[];
     title?: string | string[];
@@ -16,6 +17,14 @@ export default async function SignDonePage({
   const status = Array.isArray(resolvedSearchParams?.status)
     ? resolvedSearchParams.status[0]
     : resolvedSearchParams?.status;
+
+  if (status === "document-signed")
+    return (
+      <SigningStateScreen
+        title="Document signed"
+        description="Open your signing invitation to continue with the remaining documents."
+      />
+    );
 
   if (status === "voided") {
     return (
@@ -41,6 +50,7 @@ export default async function SignDonePage({
 
   return (
     <SigningDoneShell
+      reviewed={resolvedSearchParams?.reviewed === "1"}
       approved={resolvedSearchParams?.approved === "1"}
       envelopeTitle={envelopeTitle}
     />

@@ -13,7 +13,13 @@ import {
 } from "./signing-live-shell";
 
 type SigningUnavailableState =
-  "already-signed" | "completed" | "declined" | "error" | "expired" | "voided";
+  | "already-reviewed"
+  | "already-signed"
+  | "completed"
+  | "declined"
+  | "error"
+  | "expired"
+  | "voided";
 
 type SigningShellProps = {
   /**
@@ -41,6 +47,10 @@ const tokenStateCopy: Record<
   expired: {
     title: "This link has expired",
     description: "Request a new signing link from the sender.",
+  },
+  "already-reviewed": {
+    title: "Review complete",
+    description: "Your review has been recorded.",
   },
   "already-signed": {
     title: "You've already finished",

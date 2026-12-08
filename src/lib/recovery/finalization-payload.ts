@@ -36,7 +36,7 @@ export const finalizationPayload = z
           })
           .extend({
             id: idSchema,
-            status: z.literal("signed"),
+            status: z.enum(["signed", "reviewed"]),
           }),
       )
       .min(1),

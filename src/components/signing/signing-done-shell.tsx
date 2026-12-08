@@ -6,6 +6,7 @@ const fallbackEnvelopeTitle = "this document";
 type SigningDoneShellProps = {
   /** An approver approved, rather than a signer signing. */
   approved?: boolean;
+  reviewed?: boolean;
   /** Shown inside another app's page, which carries on from here. */
   embedded?: boolean;
   envelopeTitle?: string | null;
@@ -13,6 +14,7 @@ type SigningDoneShellProps = {
 
 export function SigningDoneShell({
   approved = false,
+  reviewed = false,
   embedded = false,
   envelopeTitle,
 }: SigningDoneShellProps) {
@@ -58,15 +60,15 @@ export function SigningDoneShell({
             You&apos;re all done.
           </h1>
           <p className="mx-auto mt-4 max-w-[480px] text-base leading-7 text-(--secondary)">
-            Your {approved ? "approval" : "signature"} has been recorded for{" "}
+            Your {reviewed ? "review" : approved ? "approval" : "signature"} has
+            been recorded for{" "}
             <span className="font-bold text-(--fg)">
               &quot;{resolvedEnvelopeTitle}&quot;
             </span>
             .
           </p>
           <p className="mx-auto mt-3 max-w-[480px] text-base leading-7 text-(--secondary)">
-            You&apos;ll receive an email with the signed document once all
-            parties have signed.
+            You&apos;ll receive an email once everyone has finished.
           </p>
           {embedded ? null : (
             <p className="mt-8 inline-flex rounded-full bg-(--surface) px-4 py-2 text-sm font-semibold text-(--secondary)">

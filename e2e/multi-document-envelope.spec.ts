@@ -8,6 +8,7 @@ import { hashPassword } from "better-auth/crypto";
 import { PDFDocument } from "pdf-lib";
 import pg from "pg";
 
+import { extractLink, waitForEmail } from "./support/outbox";
 import { writeSamplePdf } from "./support/sample-pdf";
 import { e2eAppUrl, e2eDataDir, e2eDatabaseUrl } from "../playwright.config";
 
@@ -279,4 +280,71 @@ test("a single PDF keeps its fields when an older pod answers autosave", async (
       )
     ).rows,
   ).toEqual([{ sole: true }]);
+});
+
+test("signer reviews all PDFs but only completes assigned fields", async ({
+  page,
+  sender,
+}) => {
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+      "e2e/support/signer-packet-fixture.ts",
+      sender.userId,
+    ],
+    {
+      env: {
+        ...process.env,
+        DATABASE_URL: e2eDatabaseUrl,
+        E2E_DATABASE_URL: e2eDatabaseUrl,
+        APP_URL: e2eAppUrl,
+        STORAGE_DRIVER: "local",
+        STORAGE_LOCAL_DIR: path.join(e2eDataDir, "storage"),
+        EMAIL_DRIVER: "capture",
+        EMAIL_CAPTURE_DIR: path.join(e2eDataDir, "outbox"),
+        MULTI_DOCUMENT_ENVELOPES_ENABLED: "true",
+        AUDIT_LOG: "off",
+      },
+    },
+  );
+  const packet = JSON.parse(stdout.trim().split("\n").at(-1)!);
+  await page.goto("/sign/" + packet.token);
+  await page.getByRole("checkbox").first().check();
+  await page.getByRole("button", { name: "Agree and continue" }).click();
+  const selector = page.getByRole("combobox", { name: "Active document" });
+  await expect(selector.locator("option")).toHaveCount(3);
+  await selector.selectOption(packet.documentIds[2]);
+  await expect(
+    page.getByRole("link", { name: "Download PDF" }),
+  ).toHaveAttribute("href", new RegExp(packet.documentIds[2]));
+  await expect(page.locator("[data-signing-field-id]")).toHaveCount(0);
+  for (const [index, documentId] of packet.documentIds.slice(0, 2).entries()) {
+    await selector.selectOption(documentId);
+    await page.locator("[data-signing-field-id]").first().click();
+    const apply = page.getByRole("button", { name: "Apply signature" });
+    if (index === 0) await apply.click();
+  }
+  await page.getByRole("button", { name: "Finish", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Finish signing", exact: true })
+    .click();
+  await expect(page).toHaveURL(/\/done\?/);
+  const invitation = await waitForEmail({
+    to: `reviewer-${sender.userId}@example.test`,
+    template: "signing_invitation",
+  });
+  await page.goto(extractLink(invitation.text, "/sign/"));
+  await selector.selectOption(packet.documentIds[1]);
+  await expect(
+    page.getByRole("button", { name: "Finish", exact: true }),
+  ).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Complete review", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Complete review", exact: true })
+    .click();
+  await expect(page.getByText(/Your review has been recorded/)).toBeVisible();
 });

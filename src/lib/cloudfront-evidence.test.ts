@@ -408,7 +408,7 @@ test("the sender-authorized envelope timeline exposes expandable request evidenc
   );
   assert.match(
     signer,
-    /event: "document_requested"[\s\S]*?sourceDocumentSha256: context\.envelope\.sourcePdfHash/,
+    /event: "document_requested"[\s\S]*?sourceDocumentSha256: selected\.sourcePdfHash/,
   );
 });
 
@@ -457,6 +457,7 @@ test("attaches server evidence to existing signing events and successful file ro
     "app/api/signing/[token]/verify/email-code/route.ts",
     "app/api/signing/[token]/submit/route.ts",
     "app/api/signing/[token]/approve/route.ts",
+    "app/api/signing/[token]/review/route.ts",
     "app/api/signing/[token]/decline/route.ts",
   ];
 

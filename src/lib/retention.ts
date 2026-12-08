@@ -368,6 +368,7 @@ async function deleteUnusedProviderRevisions(
           OR (
             sessions.state = 'completed'
             AND envelopes.revision_key IS DISTINCT FROM sessions.revision_key
+            AND NOT EXISTS (SELECT 1 FROM envelope_documents d WHERE d.envelope_id=sessions.envelope_id AND d.provider_revision_key=sessions.revision_key)
           )
         )
       ORDER BY sessions.created_at

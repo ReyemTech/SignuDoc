@@ -21,6 +21,13 @@ export type SteppedSignerWithStatus = SteppedSigner & {
   status: SignerStatus;
 };
 
+/** The participant finished the action assigned to their signing step. */
+export function hasCompletedSigningStep(
+  signer: Pick<SteppedSignerWithStatus, "status">,
+): boolean {
+  return signer.status === "signed" || signer.status === "reviewed";
+}
+
 export class SigningStepError extends Error {
   constructor(message: string) {
     super(message);

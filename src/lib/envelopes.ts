@@ -724,6 +724,7 @@ const TIMELINE_TONE_MAP: Record<
   sent: "neutral",
   signing_link_opened: "neutral",
   signed: "success",
+  provider_document_signed: "success",
   review_completed: "success",
   verification_failed: "danger",
   verified: "neutral",
@@ -1862,6 +1863,7 @@ function signersWithSteps(
 function describeSigningOrderProblem(
   signers: readonly PersistedSignerRecord[],
   fieldsBySigner: ReadonlyMap<string, readonly FieldRecord[]>,
+  packet: boolean,
 ): string | null {
   if (!signers.some((signer) => signer.role !== "approver")) {
     return "Add at least one signer. Approvers approve or reject, so someone else has to sign.";
@@ -1876,6 +1878,8 @@ function describeSigningOrderProblem(
   if (approverWithFields) {
     return `${approverWithFields.name} is an approver, and approvers have no fields. Remove their fields, or make them a signer.`;
   }
+
+  if (packet) return null;
 
   const missingSignatureSigner = getMissingSignatureSigner(
     signers,
@@ -2054,6 +2058,8 @@ export function buildTimelineDescription(event: AuditEventRecord): string {
       return declineReason
         ? `Declined by ${targetLabel} — ${declineReason}`
         : `Declined by ${targetLabel}`;
+    case "provider_document_signed":
+      return `Document signed by ${targetLabel}`;
     case "review_completed":
       return `Review completed by ${targetLabel}`;
     case "approved":
@@ -2860,9 +2866,14 @@ export async function getReviewEnvelopeDataForUser(
   const fieldsBySigner = buildFieldsBySigner(fields);
   const signingOrderProblem =
     signers.length > 0
-      ? describeSigningOrderProblem(signers, fieldsBySigner)
+      ? describeSigningOrderProblem(
+          signers,
+          fieldsBySigner,
+          documents.length > 1,
+        )
       : null;
-  const isEmpty = signers.length === 0 || fields.length === 0;
+  const isEmpty =
+    signers.length === 0 || (documents.length === 1 && fields.length === 0);
   const choiceProblem = describeChoiceProblem(signers, fields);
   const provider = configuredSigningProvider();
   const part11Mode = (await readStoredSettings(database))?.part11Mode ?? false;
@@ -3057,7 +3068,10 @@ export async function sendDraftEnvelope(
     throw new EnvelopeMutationError(draftRecipientsChangedMessage, 409);
   }
 
-  if (signers.length === 0 || fields.length === 0) {
+  if (
+    signers.length === 0 ||
+    (documentCount?.count === 1 && fields.length === 0)
+  ) {
     throw new EnvelopeMutationError(
       "Add signers and place fields before sending this envelope.",
       400,
@@ -3076,6 +3090,7 @@ export async function sendDraftEnvelope(
   const signingOrderProblem = describeSigningOrderProblem(
     signers,
     buildFieldsBySigner(fields),
+    (documentCount?.count ?? 0) > 1,
   );
 
   if (signingOrderProblem) {
@@ -4014,6 +4029,7 @@ export async function correctSentEnvelopeSigner(
     }
 
     const signer = await queryOne<{
+      hasSignedDocument: boolean;
       consentedAt: number | null;
       email: string;
       emailCodeAttempts: number;
@@ -4033,6 +4049,7 @@ export async function correctSentEnvelopeSigner(
       tx,
       `
         SELECT
+          exists(select 1 from provider_signing_sessions sessions where sessions.signer_id=signers.id and sessions.envelope_id=signers.envelope_id and sessions.state='completed') AS "hasSignedDocument",
           consented_at AS "consentedAt",
           email,
           email_code_attempts AS "emailCodeAttempts",
@@ -4059,7 +4076,12 @@ export async function correctSentEnvelopeSigner(
       throw new EnvelopeMutationError("Envelope not found.", 404);
     }
 
-    if (signer.status === "signed") {
+    if (signer.status === "reviewed")
+      throw new EnvelopeMutationError(
+        "This person has completed their review and cannot be corrected.",
+        409,
+      );
+    if (signer.status === "signed" || signer.hasSignedDocument) {
       throw new EnvelopeMutationError(
         "This person has already signed and cannot be corrected.",
         409,

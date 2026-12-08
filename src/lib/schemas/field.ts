@@ -288,6 +288,7 @@ export const signingFieldSubmissionSchema = z.union([
 ]);
 
 export const signingSubmissionSchema = z.object({
+  documentId: idSchema.optional(),
   clientTimezoneOffsetMinutes: z.number().int().min(-840).max(840),
   fields: z.array(signingFieldSubmissionSchema),
   // Part 11 envelopes: both parts of the signer's electronic signature,

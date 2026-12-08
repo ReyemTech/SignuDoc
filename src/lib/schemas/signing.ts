@@ -18,12 +18,14 @@ import { dateFormats } from "../signing-date.ts";
 export const signingUnavailableStateSchema = z.enum([
   "expired",
   "already-signed",
+  "already-reviewed",
   "completed",
   "voided",
   "declined",
 ]);
 
 const signingFieldBaseSchema = z.object({
+  documentId: idSchema.optional(),
   /** What a date field stamps. Left out, the day. */
   dateFormat: z.enum(dateFormats).optional(),
   /** The group a radio button belongs to. */
@@ -82,6 +84,18 @@ export const signingPayloadSchema = z.object({
   /** Checks, as the signer types, that an answer fits its box. */
   fieldFitUrl: z.string().trim().min(1),
   documentUrl: z.string().trim().min(1),
+  documents: z
+    .array(
+      z.object({
+        id: idSchema,
+        filename: z.string(),
+        pageCount: z.number().int().positive(),
+        pages: z.array(envelopePageSchema),
+        documentUrl: z.string().min(1),
+      }),
+    )
+    .optional(),
+  reviewUrl: z.string().min(1).optional(),
   envelopeId: idSchema,
   envelopeTitle: envelopeTitleSchema,
   pageCount: z.number().int().positive(),
@@ -105,6 +119,7 @@ export const signingPayloadSchema = z.object({
   providerSignature: z
     .object({
       level: z.enum(["advanced", "qualified"]),
+      documentId: idSchema.optional(),
       providerName: z.string().trim().min(1),
       startUrl: z.string().trim().min(1),
     })
@@ -180,6 +195,10 @@ export const signerConsentRequestSchema = z.object({
 /** An approver's approval. There is nothing else to send. */
 export const approvalSubmissionSchema = z.object({
   clientTimezoneOffsetMinutes: z.number().int().min(-840).max(840),
+});
+
+export const reviewSubmissionSchema = approvalSubmissionSchema.extend({
+  acknowledged: z.literal(true),
 });
 
 export type SigningVerificationState = {

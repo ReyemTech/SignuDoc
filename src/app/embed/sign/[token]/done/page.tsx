@@ -5,6 +5,7 @@ import { SigningDoneShell } from "@/components/signing/signing-done-shell";
 
 type EmbedSignDonePageProps = {
   searchParams?: Promise<{
+    reviewed?: string | string[];
     approved?: string | string[];
     title?: string | string[];
   }>;
@@ -20,6 +21,7 @@ export default async function EmbedSignDonePage({
 
   return (
     <SigningDoneShell
+      reviewed={resolved?.reviewed === "1"}
       approved={resolved?.approved === "1"}
       embedded
       envelopeTitle={envelopeTitle}

@@ -14,6 +14,7 @@ import { replaceDbPoolForTests } from "./db/connection.ts";
 import { afterStatement, openTestDatabase } from "./db/test-database.ts";
 import { ELECTRONIC_RECORDS_DISCLOSURE_VERSION } from "./electronic-records-disclosure.ts";
 import {
+  correctSentEnvelopeSigner,
   changeEnvelopeDeadline,
   changeEnvelopeReminders,
   EnvelopeMutationError,
@@ -56,6 +57,7 @@ import {
 } from "./services/storage.ts";
 import {
   declineSigningForToken,
+  getSigningPayloadForToken,
   recordSignerConsent,
   SigningMutationError,
   submitSigningForToken,
@@ -344,14 +346,18 @@ function certificateFor(name: string) {
 async function signAtProvider(
   token: string,
   signer: { fields: { id: string; type: string }[]; name: string },
-  { as = signer.name }: { as?: string } = {},
+  { as = signer.name, documentId }: { as?: string; documentId?: string } = {},
 ) {
   standIns.setSigner(certificateFor(as));
 
-  const started = await startProviderSigning(token, submissionFor(signer), {
-    database,
-    storageService,
-  });
+  const started = await startProviderSigning(
+    token,
+    { ...submissionFor(signer), documentId },
+    {
+      database,
+      storageService,
+    },
+  );
   const query = await followSigner(started.redirectUrl);
 
   return {
@@ -1672,4 +1678,130 @@ test("revisiting a completed provider return reflects a voided envelope and reje
       error.problem === "expired" &&
       error.token === null,
   );
+});
+
+test("a provider signer completes each assigned document before advancing the envelope step", async () => {
+  const d = await createDraft();
+  await send(d, "qualified");
+  const other = randomUUID();
+  const rider = await PDFDocument.create();
+  rider.addPage([792, 612]).drawText("Delivery schedule");
+  const riderBytes = await rider.save();
+  const riderKey = `test/${d.envelopeId}/schedule.pdf`;
+  await storageService.putObject({
+    key: riderKey,
+    body: riderBytes,
+    contentType: "application/pdf",
+  });
+  await database.query(
+    `insert into envelope_documents(id,envelope_id,display_order,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash)
+     values($1,$2,2,$3,'rider.pdf',$4,1,$5)`,
+    [
+      other,
+      d.envelopeId,
+      riderKey,
+      riderBytes.length,
+      createHash("sha256").update(riderBytes).digest("hex"),
+    ],
+  );
+  await database.query(
+    "insert into envelope_pages(id,envelope_id,document_id,page_number,width_pt,height_pt) values ($1,$2,$3,1,792,612)",
+    [randomUUID(), d.envelopeId, other],
+  );
+  await database.query(
+    "update fields set document_id=$1 where signer_id=$2 and type='text'",
+    [other, d.riley.id],
+  );
+  const token = await linkFor(d.riley.id);
+  const forDoc = (type: string) => ({
+    ...d.riley,
+    fields: d.riley.fields.filter((f) => f.type === type),
+  });
+  const first = await signAtProvider(token, forDoc("signature"), {
+    documentId: d.envelopeId,
+  });
+  assert.equal(
+    ((await first.finish()) as { redirectPath: string }).redirectPath,
+    "/sign/" + token,
+  );
+  assert.deepEqual(
+    (
+      await database.query(
+        "select status from signers where envelope_id=$1 order by sign_order",
+        [d.envelopeId],
+      )
+    ).rows,
+    [{ status: "notified" }, { status: "pending" }],
+  );
+  assert.deepEqual(await first.finish(), {
+    redirectPath: "/sign/completed/done?status=document-signed",
+  });
+  await assert.rejects(
+    correctSentEnvelopeSigner(
+      d.userId,
+      d.envelopeId,
+      d.riley.id,
+      { name: "Replacement" },
+      { senderName: "Sam Sender", senderEmail: "sam@example.test" },
+      { database },
+    ),
+    /already signed/i,
+  );
+  await runRetentionSweep({ database, storageService });
+  const packetPayload = await getSigningPayloadForToken(token, { database });
+  assert.equal(packetPayload.providerSignature?.documentId, other);
+  assert.equal(packetPayload.currentSignerFields.length, 1);
+  assert.equal(packetPayload.visibleFields.length, 1);
+  await assert.rejects(
+    startProviderSigning(
+      token,
+      { ...submissionFor(forDoc("signature")), documentId: d.envelopeId },
+      { database, storageService },
+    ),
+    /already/i,
+  );
+  await (
+    await signAtProvider(token, forDoc("text"), { documentId: other })
+  ).finish();
+  const docs = await database.query(
+    "select provider_revision_key as key,provider_revision_sha256 as sha from envelope_documents where envelope_id=$1 order by display_order",
+    [d.envelopeId],
+  );
+  for (const [index, row] of docs.rows.entries()) {
+    const bytes = (await storageService.getObject(row.key)).body;
+    assert.equal(
+      (await PDFDocument.load(bytes)).getPage(0).getWidth(),
+      index === 0 ? 612 : 792,
+    );
+    assert.equal(createHash("sha256").update(bytes).digest("hex"), row.sha);
+    assert.equal(findSignatures(bytes).length, 1);
+  }
+  assert.deepEqual(
+    (
+      await database.query(
+        "select status from signers where envelope_id=$1 order by sign_order",
+        [d.envelopeId],
+      )
+    ).rows,
+    [{ status: "signed" }, { status: "notified" }],
+  );
+});
+
+test("legacy single-document provider sessions still complete", async () => {
+  const draft = await createDraft();
+  await send(draft, "qualified");
+  const token = await linkFor(draft.riley.id);
+  const trip = await signAtProvider(token, draft.riley);
+  // An old pod omitted document_id. The rollout trigger attaches its session
+  // to the only document before a new pod handles the callback.
+  await database.query(
+    "update provider_signing_sessions set document_id=null where id=$1",
+    [trip.query.get("state")],
+  );
+  await trip.finish();
+  const result = await database.query(
+    "select s.status,d.provider_revision_key=e.revision_key as mirrored from signers s join envelopes e on s.envelope_id=e.id join envelope_documents d on d.envelope_id=e.id where s.id=$1",
+    [draft.riley.id],
+  );
+  assert.deepEqual(result.rows, [{ status: "signed", mirrored: true }]);
 });
