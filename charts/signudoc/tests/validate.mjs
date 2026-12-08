@@ -113,6 +113,16 @@ for (const [setting, value] of [
   );
 }
 
+const highCPUThreshold = render(
+  "--set",
+  "storage.driver=s3,autoscaling.enabled=true,autoscaling.targetCPUUtilizationPercentage=150",
+);
+assert.equal(
+  workload(highCPUThreshold, "HorizontalPodAutoscaler").spec.metrics[0]
+    .resource.target.averageUtilization,
+  150,
+);
+
 function workload(objects, kind) {
   const object = objects.find((resource) => resource.kind === kind);
   assert.ok(object, `Expected a rendered ${kind}`);
