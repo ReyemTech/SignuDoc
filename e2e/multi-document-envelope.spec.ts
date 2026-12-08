@@ -425,22 +425,40 @@ test("sender, signers, and watchers receive and download all three signed output
     }),
   );
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  const file = await pdfjs.getDocument({
-    data: new Uint8Array(signedCopies[1]),
-    verbosity: 0,
-  }).promise;
-  const annotations = await (
-    await file.getPage(file.numPages)
-  ).getAnnotations();
-  const verificationUrl = annotations.find((item: { url?: string }) =>
-    item.url?.includes("/verify/envelope/"),
-  )?.url;
-  await file.destroy();
-  expect(verificationUrl).toBeTruthy();
-  const wrongDocument = new URL(verificationUrl);
+  const verificationUrls: string[] = [];
+  for (const [index, signedCopy] of signedCopies.entries()) {
+    const file = await pdfjs.getDocument({
+      data: new Uint8Array(signedCopy),
+      verbosity: 0,
+    }).promise;
+    const annotations = await (
+      await file.getPage(file.numPages)
+    ).getAnnotations();
+    const verificationUrl = annotations.find((item: { url?: string }) =>
+      item.url?.includes("/verify/envelope/"),
+    )?.url;
+    expect(verificationUrl).toBeTruthy();
+    verificationUrls.push(verificationUrl!);
+    const url = new URL(verificationUrl!);
+    expect(url.searchParams.get("envelopeId")).toBe(packet.envelopeId);
+    expect(url.searchParams.get("documentId")).toBe(packet.documentIds[index]);
+    const verificationApi = new URL(url);
+    verificationApi.pathname = "/api" + verificationApi.pathname;
+    const verification = await page.request.get(verificationApi.toString());
+    expect(verification.status()).toBe(200);
+    expect((await verification.json()).signedPdfSha256).toBe(hashes[index]);
+    const lastPage = await file.getPage(file.numPages);
+    const text = await lastPage.getTextContent();
+    expect(
+      text.items.map((item: { str?: string }) => item.str ?? "").join(" "),
+    ).not.toContain(hashes[index]);
+    await file.destroy();
+  }
+  const wrongDocument = new URL(verificationUrls[1]);
   wrongDocument.pathname = "/api" + wrongDocument.pathname;
   wrongDocument.searchParams.set("documentId", packet.documentIds[0]);
   expect((await page.request.get(wrongDocument.toString())).status()).toBe(404);
+  const verificationUrl = verificationUrls[1];
   await page.goto(verificationUrl);
   await expect(page.getByText(hashes[1], { exact: true })).toBeVisible();
   for (const index of [0, 1]) {

@@ -65,7 +65,7 @@ test("a decline reason that is too long says so in plain words", () => {
   );
 });
 
-const documents = [1, 2].map((n) => ({
+const documents = [1, 2, 3].map((n) => ({
   filename: `part-${n}.pdf`,
   uploadId: `00000000-0000-4000-8000-00000000000${n}`,
 }));
@@ -105,6 +105,7 @@ test("rejects a page outside its document", () => {
         [
           { id: "stable-1", pageCount: 1 },
           { id: "stable-2", pageCount: 3 },
+          { id: "stable-3", pageCount: 2 },
         ],
         documents,
       ),

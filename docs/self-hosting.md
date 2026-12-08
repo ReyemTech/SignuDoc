@@ -399,6 +399,7 @@ Away from Vercel, a few things Vercel does for you are yours to set:
 - `EMAIL_CAPTURE_DIR`, only when `EMAIL_DRIVER=capture`, changes where captured email JSON files are written. The capture driver is disabled on public production deployments.
 - `CLIENT_IP_HEADER`, and `TRUSTED_PROXIES` with X-Forwarded-For, to match your reverse proxy. See [The visitor's address away from Vercel](#the-visitors-address-away-from-vercel).
 - `TRUSTED_PROXY_HOPS`, for compatibility when `CLIENT_IP_HEADER` is unset and a known proxy chain appends addresses to `X-Forwarded-For`.
+- `MULTI_DOCUMENT_ENVELOPES_ENABLED`, which must remain unset or `false` while upgrading an existing install. See [Staged rollout for multi-document envelopes](#staged-rollout-for-multi-document-envelopes).
 
 Self-hosted operators are responsible for:
 
@@ -406,6 +407,12 @@ Self-hosted operators are responsible for:
 - keeping the support address pointed at a mailbox someone reads, and verifying a sending domain for email;
 - configuring retention, consent, and compliance requirements for their own deployment; and
 - scheduling the [daily cleanup](#daily-cleanup) if they are not on Vercel, where it is scheduled for them.
+
+### Staged rollout for multi-document envelopes
+
+Multi-document envelopes are disabled by default. Keep `MULTI_DOCUMENT_ENVELOPES_ENABLED` unset or set it to `false` for the first deployment. Apply the release's database migrations and deploy the updated application to every replica while the gate is off. Wait until every pod and background worker running older code has terminated; older versions do not understand multi-document records. Then set `MULTI_DOCUMENT_ENVELOPES_ENABLED=true` and deploy again. Verify that the multi-file creation and signing flow works before sending production envelopes. Set the value back to `false` before rolling back to a version without multi-document support.
+
+For Helm, the chart sets `config.MULTI_DOCUMENT_ENVELOPES_ENABLED` to `"false"` unless you override it. To enable the feature, set that value to `"true"` only in the second deployment, after the first deployment has completed and old pods and workers have drained. The flag accepts only the exact strings `true` or `false`; invalid values fail startup/configuration checks.
 
 ### Use an S3-compatible bucket
 
