@@ -617,6 +617,9 @@ test("a new install is set up, a sender sends a PDF and a recipient signs it", a
     // The signature, the dropdown and the radio group. The number is
     // optional, and the two radio buttons are one question.
     await expect(recipientPage.getByText("3 required remaining")).toBeVisible();
+    await expect(
+      recipientPage.getByRole("button", { name: /Go to next required field/ }),
+    ).toHaveAccessibleName("Go to next required field. 3 remaining.");
     await recipientPage
       .getByRole("button", { exact: true, name: "Signature" })
       .click();
