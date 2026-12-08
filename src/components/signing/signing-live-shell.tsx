@@ -699,7 +699,8 @@ export function SigningLiveShell({
       left.page - right.page || left.y - right.y || left.x - right.x,
   );
   const isFieldBlockingFinish = (field: SigningCurrentField) =>
-    !isFieldComplete(field, record.currentSignerFields, enteredValues) ||
+    (field.required &&
+      !isFieldComplete(field, record.currentSignerFields, enteredValues)) ||
     (isTypedAnswerField(field) && tooLongAnswers[field.id] !== undefined) ||
     hasInvalidNumber(field, textValues);
   const nextFieldTargets = orderedActionFields.filter(isFieldBlockingFinish);

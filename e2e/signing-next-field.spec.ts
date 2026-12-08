@@ -60,6 +60,23 @@ test("assigned fields navigate across pages and set the position for Next field"
       .filter({ visible: true })
       .click();
 
+    await page.getByRole("button", { exact: true, name: "Text" }).click();
+    const optionalTextTarget = page.getByLabel("Place Text on page 2");
+    const optionalTextBox = await optionalTextTarget.boundingBox();
+
+    expect(optionalTextBox).not.toBeNull();
+    await optionalTextTarget.click({
+      position: {
+        x: optionalTextBox!.width * 0.7,
+        y: optionalTextBox!.height * 0.65,
+      },
+    });
+    await expect(page.getByRole("status")).toHaveText("Saved");
+    await page
+      .getByRole("button", { exact: true, name: "Optional" })
+      .filter({ visible: true })
+      .click();
+
     await page.getByRole("button", { name: "Next →" }).click();
     await expect(page).toHaveURL(/\/review$/);
     await page.getByRole("button", { name: "Send envelope" }).click();
@@ -159,6 +176,7 @@ test("assigned fields navigate across pages and set the position for Next field"
   await expect(signerPage.getByText("Page 2 of 2")).toBeVisible();
   await expect(signatureField).toBeFocused();
   await signatureField.press("Enter");
+  await expect(nextField).toBeDisabled();
   await optionalNumber.fill("not a number");
   await expect(nextField).toHaveAccessibleName(/1 remaining/);
   await expect(optionalNumberRow).toHaveAccessibleName(/Fix this/);
