@@ -1,3 +1,4 @@
+import { addDocumentArtifacts } from "./db/test-document-artifacts.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
@@ -790,4 +791,63 @@ test("a template saved while its account is being deleted leaves no document beh
       .rowCount,
     0,
   );
+});
+
+test("saving a multi-document envelope is refused before storing a template", async () => {
+  const userId = await createUser();
+  const { envelopeId } = await createPreparedDraft(userId);
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    userId,
+  );
+  const storage = {
+    ...storageService,
+    putObject: async () => {
+      assert.fail("A template object was written");
+    },
+  };
+  await assert.rejects(
+    saveEnvelopeAsTemplate(
+      userId,
+      envelopeId,
+      { name: "Packet" },
+      { database, storageService: storage },
+    ),
+    (error: unknown) =>
+      error instanceof TemplateError &&
+      /single.document|one document/i.test(error.message),
+  );
+  assert.equal(
+    (
+      await database.query("select id from templates where user_id=$1", [
+        userId,
+      ])
+    ).rowCount,
+    0,
+  );
+  assert.equal(await fileExists(extra.source), true);
+});
+
+test("deleting a template preserves a source still used by another envelope", async () => {
+  const userId = await createUser();
+  const { envelopeId } = await createPreparedDraft(userId);
+  const template = await saveEnvelopeAsTemplate(
+    userId,
+    envelopeId,
+    { name: "Lease" },
+    { database, storageService },
+  );
+  const { rows } = await database.query(
+    "select source_pdf_key from envelopes where id=$1",
+    [envelopeId],
+  );
+  const shared = String(rows[0].source_pdf_key);
+  await database.query("update templates set source_pdf_key=$2 where id=$1", [
+    template.id,
+    shared,
+  ]);
+  await deleteTemplate(userId, template.id, { database, storageService });
+  assert.equal(await fileExists(shared), true);
 });

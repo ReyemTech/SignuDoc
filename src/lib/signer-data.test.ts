@@ -431,6 +431,23 @@ function createFakePool(state: FakeDbState): pg.Pool {
     }
 
     if (
+      normalized ===
+      "SELECT id FROM envelopes WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE"
+    ) {
+      const ids = new Set(values[0] as string[]);
+      const rows = state.envelopes.filter((row) => ids.has(row.id));
+      return { rowCount: rows.length, rows };
+    }
+    if (
+      normalized.startsWith(
+        "SELECT pg_advisory_xact_lock(hashtextextended(key, 37))",
+      ) ||
+      normalized.startsWith("INSERT INTO pending_file_deletions") ||
+      normalized.startsWith("DELETE FROM pending_file_deletions")
+    )
+      return { rowCount: 0, rows: [] };
+
+    if (
       normalized.includes('source_pdf_key AS "sourcePdfKey"') &&
       normalized.includes("FROM envelopes WHERE id = ANY($1::text[])")
     ) {
@@ -456,7 +473,8 @@ function createFakePool(state: FakeDbState): pg.Pool {
         .filter((field) => ids.has(field.envelopeId) && field.imageKey !== null)
         .map((field) => ({
           envelopeId: field.envelopeId,
-          imageKey: field.imageKey,
+          storageKey: field.imageKey,
+          kind: "object",
         }));
 
       return { rowCount: rows.length, rows };

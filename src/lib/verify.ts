@@ -190,13 +190,17 @@ export async function verifyDocumentHash(
         metadata->>'title' AS "title",
         metadata->>'status' AS "status",
         metadata->'finishedAt' AS "finishedAt",
-        COALESCE(metadata->>'signedPdfSha256' = $1, false) AS "isSignedDocument"
+        COALESCE(metadata->'documentFingerprints'->>$1 = 'signed-document',
+          metadata->>'signedPdfSha256' = $1, false) AS "isSignedDocument"
       FROM system_audit_events
       WHERE event = 'envelope_deleted'
         AND (
-          metadata->>'signedPdfSha256' = $1
-          OR metadata->>'evidenceSha256' = $1
-          OR metadata->>'recipientEvidenceSha256' = $1
+          (metadata->'documentFingerprints') ? $1
+          OR (NOT metadata ? 'documentFingerprints' AND (
+            metadata->>'signedPdfSha256' = $1
+            OR metadata->>'evidenceSha256' = $1
+            OR metadata->>'recipientEvidenceSha256' = $1
+          ))
         )
       ORDER BY sequence DESC
       LIMIT 1

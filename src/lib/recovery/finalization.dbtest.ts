@@ -1252,9 +1252,16 @@ test("hosted account purge queues an interrupted attempt before discarding its m
   try {
     const result = await runRetentionSweep({
       database,
-      storageService: storage,
+      storageService: {
+        ...storage,
+        async deleteObject(key) {
+          if (attempt.includes(key))
+            throw new Error("fixture attempt cleanup unavailable");
+          await storage.deleteObject(key);
+        },
+      },
     });
-    assert.ok(!result.accountPurgeFailures.includes(f.userId));
+    assert.ok(result.accountPurgeFailures.includes(f.userId));
   } finally {
     if (previous === undefined) delete process.env.HOSTED_MODE;
     else process.env.HOSTED_MODE = previous;

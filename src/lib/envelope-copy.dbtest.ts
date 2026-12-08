@@ -1,3 +1,4 @@
+import { addDocumentArtifacts } from "./db/test-document-artifacts.ts";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -885,4 +886,97 @@ test("a purge waits for the copy, so the new draft still has the source's fields
   assert.equal(original.fields > 0, true);
   assert.equal(original.signers > 0, true);
   assert.equal(original.pages > 0, true);
+});
+
+test("copying a multi-document envelope preserves document order and local fields", async () => {
+  const userId = await createUser();
+  const { envelopeId, riley } = await createPreparedDraft(userId);
+  const addendumPdf = await PDFDocument.create();
+  addendumPdf.addPage([450, 650]);
+  const addendum = Uint8Array.from(await addendumPdf.save());
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    userId,
+    addendum,
+  );
+  await database.query(
+    "update fields set document_id=$2 where envelope_id=$1 and type='text'",
+    [envelopeId, extra.id],
+  );
+  await markNotDraft(envelopeId, "completed");
+  const copied = await copyEnvelopeToDraft(userId, envelopeId, {
+    database,
+    storageService,
+  });
+  const { rows } = await database.query(
+    "select * from envelope_documents where envelope_id=$1 order by display_order",
+    [copied.id],
+  );
+  assert.deepEqual(
+    rows.map((row) => row.source_pdf_filename),
+    ["lease.pdf", "addendum.pdf"],
+  );
+  assert.notEqual(rows[1].id, extra.id);
+  assert.notEqual(rows[1].source_pdf_key, extra.source);
+  assert.equal(
+    sha256((await storageService.getObject(rows[1].source_pdf_key)).body),
+    sha256(addendum),
+  );
+  assert.ok(
+    rows.every(
+      (row) =>
+        !row.evidence_key && !row.signed_pdf_key && !row.provider_revision_key,
+    ),
+  );
+  const prepared = await getPrepareEnvelopeDataForUser(userId, copied.id, {
+    database,
+  });
+  const text = prepared?.fields.find((field) => field.type === "text");
+  assert.equal(text?.documentId, rows[1].id);
+  assert.equal(text?.page, 1);
+  assert.equal(text?.value ?? null, null);
+  assert.equal(text?.signerId, prepared?.signers[0]?.id);
+  assert.notEqual(text?.signerId, riley);
+  assert.deepEqual(
+    (await listAuditEventsForEnvelope(copied.id, database)).map(
+      (event) => event.event,
+    ),
+    ["copied"],
+  );
+});
+
+test("a failed packet copy removes every staged source and leaves the original intact", async () => {
+  const userId = await createUser();
+  const { envelopeId } = await createPreparedDraft(userId);
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    userId,
+  );
+  await markNotDraft(envelopeId, "completed");
+  const staged: string[] = [];
+  const failingStorage: StorageService = {
+    ...storageService,
+    async putObject(input) {
+      staged.push(input.key);
+      const result = await storageService.putObject(input);
+      if (staged.length === 2)
+        throw new Error("Second write acknowledgement lost.");
+      return result;
+    },
+  };
+  await assert.rejects(
+    copyEnvelopeToDraft(userId, envelopeId, {
+      database,
+      storageService: failingStorage,
+    }),
+    /acknowledgement lost/,
+  );
+  assert.equal(await countEnvelopes(userId), 1);
+  assert.equal(staged.length, 2);
+  for (const key of staged) assert.equal(await fileExists(key), false);
+  for (const key of extra.keys) assert.equal(await fileExists(key), true);
 });

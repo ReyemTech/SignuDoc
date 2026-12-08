@@ -1,3 +1,4 @@
+import { unreferencedRetiredKeys } from "./retention.ts";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -462,6 +463,13 @@ export async function saveEnvelopeAsTemplate(
     throw new TemplateError("Envelope not found.", 404);
   }
 
+  if (envelope.documents.length > 1) {
+    throw new TemplateError(
+      "Templates support only one document. Choose a single-document envelope to save as a template.",
+      400,
+    );
+  }
+
   const signers = [...envelope.signers].sort(
     (left, right) => left.order - right.order,
   );
@@ -738,41 +746,27 @@ export async function deleteTemplate(
     storageService = createStorageService(),
   }: TemplateOptions = {},
 ): Promise<void> {
-  const template = await queryOne<{ sourcePdfKey: string }>(
-    database,
-    `
-      SELECT source_pdf_key AS "sourcePdfKey"
-      FROM templates
-      WHERE id = $1 AND user_id = $2
-    `,
-    [templateId, userId],
-  );
-
-  if (!template) {
-    throw new TemplateError("Template not found.", 404);
-  }
-
-  // The document goes first and the template only once it is gone. If
-  // storage fails, the template is still listed, and deleting it again
-  // tries again. The other way round, a failure would leave a document that
-  // nothing points to, which nothing would ever remove. Envelopes made from
-  // the template have their own copies of the document.
-  try {
-    await storageService.deleteObject(template.sourcePdfKey);
-  } catch (error) {
-    console.error(
-      `Failed to delete the document of template ${templateId}:`,
-      error,
+  await withTransaction(async (tx) => {
+    const template = await queryOne<{ sourcePdfKey: string }>(
+      tx,
+      'DELETE FROM templates WHERE id=$1 AND user_id=$2 RETURNING source_pdf_key AS "sourcePdfKey"',
+      [templateId, userId],
     );
-
-    throw new TemplateError(
-      "The template's document could not be deleted, so the template was kept. Try again in a moment.",
-      503,
-    );
-  }
-
-  await database.query(`DELETE FROM templates WHERE id = $1 AND user_id = $2`, [
-    templateId,
-    userId,
-  ]);
+    if (!template) throw new TemplateError("Template not found.", 404);
+    const keys = await unreferencedRetiredKeys(tx, [template.sourcePdfKey]);
+    if (!keys.length) return;
+    // A storage outage rolls the row deletion back so the sender can retry.
+    try {
+      await storageService.deleteObject(template.sourcePdfKey);
+    } catch (error) {
+      console.error(
+        `Failed to delete the document of template ${templateId}:`,
+        error,
+      );
+      throw new TemplateError(
+        "The template's document could not be deleted, so the template was kept. Try again in a moment.",
+        503,
+      );
+    }
+  }, database);
 }

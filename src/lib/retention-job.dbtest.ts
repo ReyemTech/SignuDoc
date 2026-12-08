@@ -1,3 +1,4 @@
+import { addDocumentArtifacts } from "./db/test-document-artifacts.ts";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -452,4 +453,74 @@ test("a stale-draft purge whose files cannot be deleted stays queued and retries
     false,
   );
   assert.deepEqual(await pendingRowsForKeys(keys), []);
+});
+
+test("retention purges every document artifact and preserves a shared template source", async () => {
+  const userId = await createUser();
+  const draft = await createDraftWithPdf(userId, 1);
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    draft.id,
+    userId,
+  );
+  const template = await createTemplateWithPdf(userId);
+  await database.query("update templates set source_pdf_key=$2 where id=$1", [
+    template.id,
+    extra.source,
+  ]);
+  const result = await run("authorized");
+  assert.equal(result.status, "ran");
+  for (const key of extra.keys)
+    assert.equal(
+      (await storageService.headObject(key)).exists,
+      key === extra.source,
+      key,
+    );
+});
+
+test("ending a provider session preserves a revision used by another document", async () => {
+  const userId = await createUser();
+  const now = Math.floor(Date.now() / 1000);
+  const draft = await createDraftWithPdf(userId, now);
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    draft.id,
+    userId,
+  );
+  const signerId = randomUUID();
+  await database.query(
+    "insert into signers(id,envelope_id,name,email,sign_order,status) values($1,$2,'Review','r@example.test',1,'pending')",
+    [signerId, draft.id],
+  );
+  await database.query(
+    `insert into provider_signing_sessions(id,envelope_id,document_id,signer_id,provider,level,state,revision_key,content_digest,secret_data,submitted_at,created_at,expires_at)
+    values($1,$2,$2,$3,'fixture','advanced','failed',$4,'digest','',1,1,1)`,
+    [randomUUID(), draft.id, signerId, extra.revision],
+  );
+  assert.equal((await run("authorized")).status, "ran");
+  assert.equal((await storageService.headObject(extra.revision)).exists, true);
+});
+
+test("a retried deletion preserves a source claimed since the original purge", async () => {
+  const userId = await createUser();
+  const { id, sourcePdfKey } = await createDraftWithPdf(userId, 1);
+  const failure = await quietly(() =>
+    run("authorized", createFailingStorage(storageService)),
+  );
+  assert.equal(failure.status, "ran");
+  assert.equal(
+    (await database.query("select id from envelopes where id=$1", [id]))
+      .rowCount,
+    0,
+  );
+  const template = await createTemplateWithPdf(userId);
+  await database.query("update templates set source_pdf_key=$2 where id=$1", [
+    template.id,
+    sourcePdfKey,
+  ]);
+  await run("authorized");
+  assert.equal((await storageService.headObject(sourcePdfKey)).exists, true);
+  assert.deepEqual(await pendingRowsForKeys([sourcePdfKey]), []);
 });

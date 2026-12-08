@@ -89,8 +89,13 @@ export function buildEnvelopeThumbnailKey(
   const sourceFolder = path.posix.dirname(
     input.sourcePdfKey.trim().replaceAll("\\", "/"),
   );
+  const documentParent = path.posix.dirname(sourceFolder);
+  const documentFolder =
+    path.posix.basename(documentParent) === "documents" &&
+    path.posix.basename(path.posix.dirname(documentParent)) ===
+      input.envelopeId;
   const folder =
-    path.posix.basename(sourceFolder) === input.envelopeId
+    documentFolder || path.posix.basename(sourceFolder) === input.envelopeId
       ? sourceFolder
       : buildEnvelopePrefix(input);
 

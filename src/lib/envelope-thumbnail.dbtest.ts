@@ -1,3 +1,4 @@
+import { addDocumentArtifacts } from "./db/test-document-artifacts.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -369,8 +370,7 @@ test("a picture stored while a finished envelope is being deleted does not stay 
     [draft.envelopeId],
   );
 
-  // Finished envelopes lose their files first and their row after. The
-  // upload lands between the two: it finds the row and keeps its picture.
+  // The row is already gone when the last picture upload is attempted.
   let stored = false;
   const storageWithLateUpload: StorageService = {
     ...storageService,
@@ -379,11 +379,14 @@ test("a picture stored while a finished envelope is being deleted does not stay 
 
       if (!stored && key === thumbnailKey(draft)) {
         stored = true;
-        await saveEnvelopeThumbnailForUser(
-          draft.userId,
-          draft.envelopeId,
-          THUMBNAIL,
-          { database, storageService },
+        await assert.rejects(
+          saveEnvelopeThumbnailForUser(
+            draft.userId,
+            draft.envelopeId,
+            THUMBNAIL,
+            { database, storageService },
+          ),
+          assertNotFound,
         );
       }
     },
@@ -404,4 +407,24 @@ test("a picture stored while a finished envelope is being deleted does not stay 
 
   assert.equal(stored, true);
   assert.equal(await thumbnailExists(draft), false);
+});
+
+test("deleting a draft removes each document's thumbnail", async () => {
+  const { envelopeId, userId } = await insertDraft();
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    userId,
+  );
+  await saveEnvelopeThumbnailForUser(userId, envelopeId, THUMBNAIL, {
+    database,
+    storageService,
+  });
+  await deleteDraftEnvelope(userId, envelopeId, { database, storageService });
+  assert.equal(
+    (await storageService.headObject(extra.thumbnail)).exists,
+    false,
+  );
+  assert.equal(await thumbnailExists({ envelopeId, userId }), false);
 });
