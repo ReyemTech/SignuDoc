@@ -7,8 +7,13 @@ import { after, before, test } from "node:test";
 
 import type pg from "pg";
 
-import { getSenderEnvelopeDownload } from "./downloads.ts";
+import { replaceDbPoolForTests } from "./db/connection.ts";
 import { openTestDatabase } from "./db/test-database.ts";
+import {
+  createRecipientDownloadLink,
+  getPublicEnvelopeDownloadForToken,
+  getSenderEnvelopeDownload,
+} from "./downloads.ts";
 import {
   deleteScheduledEnvelope,
   ENVELOPE_DELETION_WAIT_DAYS,
@@ -41,6 +46,8 @@ const createdUsers: string[] = [];
 
 before(async () => {
   database = await openTestDatabase();
+  // Rebuilding a certificate reads the installation seal from the shared pool.
+  replaceDbPoolForTests(database);
   storageDir = await mkdtemp(path.join(tmpdir(), "signudoc-verify-"));
   Object.assign(process.env, {
     STORAGE_DRIVER: "local",
@@ -403,6 +410,61 @@ test("a document-specific single download preserves its filename and evidence ID
         : "Lease Agreement - certificate.pdf",
     );
     assert.equal(legacy.key, named.key);
+  }
+});
+
+test("a single document with only a signed fingerprint serves and rebuilds its legacy certificates", async () => {
+  const { userId } = await createUser("user");
+  const { envelopeId, keys, signedPdfSha256 } = await createFinishedEnvelope(
+    userId,
+    {
+      status: "completed",
+    },
+  );
+  await database.query(
+    "update envelopes set evidence_sha256=null, recipient_evidence_sha256=null where id=$1",
+    [envelopeId],
+  );
+  const {
+    rows: [signer],
+  } = await database.query("select id from signers where envelope_id=$1", [
+    envelopeId,
+  ]);
+  const link = await createRecipientDownloadLink(
+    { envelopeId, fileType: "evidence", signerId: signer.id },
+    { database, env: { APP_URL: "https://sign.example.test" } },
+  );
+  const options = { database, documentId: envelopeId };
+  const downloads = [
+    {
+      key: keys.evidence,
+      get: () =>
+        getSenderEnvelopeDownload(userId, envelopeId, "evidence", options),
+    },
+    {
+      key: getRecipientCertificateKey(keys.evidence),
+      get: () => getPublicEnvelopeDownloadForToken(link.token, options),
+    },
+  ];
+  for (const { key, get } of downloads) {
+    const stored = await get();
+    assert.equal(stored.key, key);
+    assert.equal(stored.fileName, "lease - certificate.pdf");
+    assert.equal(stored.documentId, envelopeId);
+    assert.equal(stored.fileSha256, null);
+    assert.equal(stored.signedDocumentSha256, signedPdfSha256);
+
+    await storageService.deleteObject(key);
+    const rebuilt = await get();
+    assert.equal(rebuilt.key, key);
+    assert.equal(rebuilt.fileName, stored.fileName);
+    assert.equal(rebuilt.documentId, envelopeId);
+    const { body } = await storageService.getObject(key);
+    assert.equal(Buffer.from(body).subarray(0, 5).toString(), "%PDF-");
+    assert.equal(
+      rebuilt.fileSha256,
+      createHash("sha256").update(body).digest("hex"),
+    );
   }
 });
 

@@ -845,10 +845,7 @@ async function resolveOutput(
       "Document downloads are available after completion.",
       409,
     );
-  if (
-    envelope.status === "completed" &&
-    (documents.length > 1 || doc?.signedPdfSha256)
-  ) {
+  if (envelope.status === "completed" && (documents.length > 1 || doc)) {
     if (!doc) throw new DocumentSelectionRequired(documents, type);
     let key = doc.signedPdfKey;
     let sha256 = doc.signedPdfSha256;
@@ -867,22 +864,24 @@ async function resolveOutput(
       sha256 =
         (recipient ? evidence?.recipientSha256 : evidence?.sha256) ?? null;
     }
-    if (!key || !sha256)
+    if (key && sha256) {
+      return {
+        contentType: "application/pdf",
+        documentId: doc.id,
+        envelopeId: envelope.id,
+        fileSha256: sha256,
+        fileName: type === "signed" ? doc.filename : doc.certificateFilename,
+        fileType: type,
+        key,
+        signedDocumentSha256: doc.signedPdfSha256,
+        sourceDocumentSha256: doc.sourcePdfHash,
+      };
+    }
+    if (documents.length > 1 || sha256)
       throw new DownloadAccessError("This file is no longer available.", 404);
-    return {
-      contentType: "application/pdf",
-      documentId: doc.id,
-      envelopeId: envelope.id,
-      fileSha256: sha256,
-      fileName: type === "signed" ? doc.filename : doc.certificateFilename,
-      fileType: type,
-      key,
-      signedDocumentSha256: doc.signedPdfSha256,
-      sourceDocumentSha256: doc.sourcePdfHash,
-    };
   }
-  // Legacy files can predate stored fingerprints, and a terminal envelope
-  // certificate can exist without a signed PDF. Keep their rebuild rules.
+  // Single-envelope rebuild rules apply per file. A signed PDF can have a
+  // recorded fingerprint while its internal or recipient certificate has none.
   const legacy =
     type === "signed"
       ? await buildSignedPdfDownload(envelope, database, storage)
