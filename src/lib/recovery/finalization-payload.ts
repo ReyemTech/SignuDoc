@@ -145,6 +145,9 @@ export const finalizationPayload = z
     }
     return (
       docs.size === payload.documents.length &&
+      new Set(
+        pages.map((page) => JSON.stringify([page.documentId, page.pageNumber])),
+      ).size === pages.length &&
       fields.every(
         (f) =>
           f.documentId && f.page <= (docs.get(f.documentId)?.pageCount ?? 0),

@@ -453,6 +453,27 @@ test("an interruption after the first document leaves the envelope pending and r
     }).success,
     false,
   );
+  const page = {
+    envelopeId: f.envelopeId,
+    documentId: second,
+    pageNumber: 1,
+    widthPt: 792,
+    heightPt: 612,
+  };
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      pages: [page, { ...page, documentId: f.envelopeId }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      pages: [page, { ...page, widthPt: 400 }],
+    }).success,
+    false,
+  );
   await expire(jobId);
   const child = await pausedProcess(t, {
     phase: "put4",

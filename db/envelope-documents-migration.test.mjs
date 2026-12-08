@@ -138,3 +138,78 @@ test(
     }
   },
 );
+
+test(
+  "a post-migration legacy writer mirrors certificate references for its sole document",
+  {
+    skip:
+      process.env.npm_lifecycle_event === "test" &&
+      !process.env.E2E_DATABASE_URL,
+  },
+  async () => {
+    const pool = await openTestDatabase();
+    const tx = await pool.connect();
+    const id = randomUUID();
+    const user = randomUUID();
+    try {
+      await tx.query("begin");
+      await tx.query('insert into "user"(id,name,email) values($1,$1,$2)', [
+        user,
+        user + "@test.example",
+      ]);
+      await tx.query(
+        `insert into envelopes(id,user_id,title,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash)
+      values($1,$2,'Legacy writer','source.pdf','source.pdf',100,1,repeat('a',64))`,
+        [id, user],
+      );
+      const columns = "evidence_key,evidence_sha256,recipient_evidence_sha256";
+      const read = async () =>
+        (
+          await tx.query(
+            "select " +
+              columns +
+              " from envelope_documents where envelope_id=$1 order by display_order",
+            [id],
+          )
+        ).rows;
+      await tx.query(
+        `update envelopes set status='completed',signed_pdf_key='old/final.pdf',signed_pdf_sha256=repeat('b',64),
+      evidence_key='old/certificates/internal.pdf',evidence_sha256=repeat('c',64),recipient_evidence_sha256=repeat('d',64) where id=$1`,
+        [id],
+      );
+      const expected = {
+        evidence_key: "old/certificates/internal.pdf",
+        evidence_sha256: "c".repeat(64),
+        recipient_evidence_sha256: "d".repeat(64),
+      };
+      assert.deepEqual(await read(), [expected]);
+      await tx.query(
+        "update envelopes set evidence_key='old/evidence/internal.json' where id=$1",
+        [id],
+      );
+      expected.evidence_key = "old/evidence/internal.json";
+      assert.deepEqual(await read(), [expected]);
+      await tx.query(
+        `insert into envelope_documents(id,envelope_id,display_order,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash)
+      values($1,$2,2,'other.pdf','other.pdf',10,1,repeat('e',64))`,
+        [randomUUID(), id],
+      );
+      await tx.query(
+        "update envelopes set evidence_key='ignore/packet/internal.pdf' where id=$1",
+        [id],
+      );
+      assert.deepEqual(await read(), [
+        expected,
+        {
+          evidence_key: null,
+          evidence_sha256: null,
+          recipient_evidence_sha256: null,
+        },
+      ]);
+    } finally {
+      await tx.query("rollback");
+      tx.release();
+      await pool.end();
+    }
+  },
+);
