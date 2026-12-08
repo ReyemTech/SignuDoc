@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,6 +7,7 @@ import { after, before, test } from "node:test";
 
 import type pg from "pg";
 
+import { getSenderEnvelopeDownload } from "./downloads.ts";
 import { openTestDatabase } from "./db/test-database.ts";
 import {
   deleteScheduledEnvelope,
@@ -108,19 +109,24 @@ async function createFinishedEnvelope(
     ...(status === "completed" ? [keys.signed] : []),
   ];
 
+  const hashes = new Map<string, string>();
   for (const key of stored) {
+    const body = Buffer.from("%PDF-" + key);
+    hashes.set(key, createHash("sha256").update(body).digest("hex"));
     await storageService.putObject({
-      body: new Uint8Array([37, 80, 68, 70]),
+      body,
       contentType: "application/pdf",
       key,
     });
   }
 
   const finishedAt = Math.floor(Date.now() / 1000) - 60;
-  const sourcePdfHash = randomSha256();
-  const signedPdfSha256 = status === "completed" ? randomSha256() : null;
-  const evidenceSha256 = randomSha256();
-  const recipientEvidenceSha256 = randomSha256();
+  const sourcePdfHash = hashes.get(keys.source)!;
+  const signedPdfSha256 = hashes.get(keys.signed) ?? null;
+  const evidenceSha256 = hashes.get(keys.evidence)!;
+  const recipientEvidenceSha256 = hashes.get(
+    getRecipientCertificateKey(keys.evidence),
+  )!;
 
   await database.query(
     `
@@ -162,6 +168,7 @@ async function createFinishedEnvelope(
 
   return {
     envelopeId,
+    keys,
     evidenceSha256,
     finishedAt,
     recipientEvidenceSha256,
@@ -186,6 +193,9 @@ for (const status of ["completed", "declined", "voided"] as const) {
           approverCount: 0,
           envelopeDeleted: false,
           envelopeId: envelope.envelopeId,
+          documentId: envelope.envelopeId,
+          filename: "lease.pdf",
+          sha256: envelope.signedPdfSha256,
           fileKind: "signed-document",
           finishedAt: envelope.finishedAt,
           match: true,
@@ -202,6 +212,9 @@ for (const status of ["completed", "declined", "voided"] as const) {
         approverCount: 0,
         envelopeDeleted: false,
         envelopeId: envelope.envelopeId,
+        documentId: envelope.envelopeId,
+        filename: "lease.pdf",
+        sha256: envelope.evidenceSha256,
         fileKind: "certificate",
         finishedAt: envelope.finishedAt,
         match: true,
@@ -216,6 +229,9 @@ for (const status of ["completed", "declined", "voided"] as const) {
         approverCount: 0,
         envelopeDeleted: false,
         envelopeId: envelope.envelopeId,
+        documentId: envelope.envelopeId,
+        filename: "lease.pdf",
+        sha256: envelope.recipientEvidenceSha256,
         fileKind: "certificate",
         finishedAt: envelope.finishedAt,
         match: true,
@@ -317,6 +333,78 @@ for (const status of ["completed", "declined", "voided"] as const) {
     });
   });
 }
+
+test("the general verifier rejects corrupt or missing bytes of a single signed output", async () => {
+  const owner = await createUser("user");
+  const envelope = await createFinishedEnvelope(owner.userId, {
+    status: "completed",
+  });
+  const hash = envelope.signedPdfSha256!;
+  assert.equal((await verifyDocumentHash(hash, database)).match, true);
+  await storageService.putObject({
+    key: envelope.keys.signed,
+    contentType: "application/pdf",
+    body: Buffer.from("changed"),
+  });
+  assert.deepEqual(await verifyDocumentHash(hash, database), { match: false });
+  await storageService.deleteObject(envelope.keys.signed);
+  assert.deepEqual(await verifyDocumentHash(hash, database), { match: false });
+  assert.deepEqual(
+    await verifyDocumentHash(envelope.evidenceSha256, database),
+    { match: false },
+  );
+});
+
+test("a sole document's fingerprint is authoritative over the envelope mirror", async () => {
+  const owner = await createUser("user");
+  const envelope = await createFinishedEnvelope(owner.userId, {
+    status: "completed",
+  });
+  const hash = envelope.signedPdfSha256!;
+  await database.query(
+    "update envelope_documents set signed_pdf_sha256=$1 where envelope_id=$2",
+    [randomSha256(), envelope.envelopeId],
+  );
+  assert.deepEqual(await verifyDocumentHash(hash, database), { match: false });
+  // A genuinely documentless legacy record keeps its original lookup.
+  await database.query("delete from envelope_documents where envelope_id=$1", [
+    envelope.envelopeId,
+  ]);
+  assert.equal((await verifyDocumentHash(hash, database)).match, true);
+});
+
+test("a document-specific single download preserves its filename and evidence ID", async () => {
+  const owner = await createUser("user");
+  const envelope = await createFinishedEnvelope(owner.userId, {
+    status: "completed",
+  });
+  for (const type of ["signed", "evidence"] as const) {
+    const named = await getSenderEnvelopeDownload(
+      owner.userId,
+      envelope.envelopeId,
+      type,
+      { database, documentId: envelope.envelopeId },
+    );
+    const legacy = await getSenderEnvelopeDownload(
+      owner.userId,
+      envelope.envelopeId,
+      type,
+      { database },
+    );
+    assert.equal(
+      named.fileName,
+      type === "signed" ? "lease.pdf" : "lease - certificate.pdf",
+    );
+    assert.equal(named.documentId, envelope.envelopeId);
+    assert.equal(
+      legacy.fileName,
+      type === "signed"
+        ? "Lease Agreement - signed.pdf"
+        : "Lease Agreement - certificate.pdf",
+    );
+    assert.equal(legacy.key, named.key);
+  }
+});
 
 test("envelopes deleted without an envelope_deleted audit event return no match", async () => {
   const owner = await createUser("user");

@@ -73,6 +73,7 @@ export async function GET(
         ipAddress: getClientIpAddress(request.headers),
         metadata: {
           envelopeId: id,
+          ...(download.documentId ? { documentId: download.documentId } : {}),
           file: type,
           ownerEmail: access.ownerEmail,
           ownerUserId: access.ownerUserId,

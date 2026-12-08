@@ -110,24 +110,27 @@ export async function verifyDocumentHash(
         e.completed_at AS "completedAt",
         e.declined_at AS "declinedAt",
         e.voided_at AS "voidedAt",
-        case when exists(select 1 from envelope_documents sibling where sibling.envelope_id=e.id and sibling.id<>d.id) then d.id end as "documentId",
+        d.id AS "documentId",
         d.source_pdf_filename as filename,d.signed_pdf_key as "signedKey",d.evidence_key as "certificateKey",
-        coalesce(d.signed_pdf_sha256,e.signed_pdf_sha256) AS "signedPdfSha256",
-        coalesce(d.evidence_sha256,e.evidence_sha256) AS "evidenceSha256",
-        coalesce(d.recipient_evidence_sha256,e.recipient_evidence_sha256) AS "recipientEvidenceSha256",
+        CASE WHEN d.id IS NULL THEN e.signed_pdf_sha256 ELSE d.signed_pdf_sha256 END AS "signedPdfSha256",
+        CASE WHEN d.id IS NULL THEN e.evidence_sha256 ELSE d.evidence_sha256 END AS "evidenceSha256",
+        CASE WHEN d.id IS NULL THEN e.recipient_evidence_sha256 ELSE d.recipient_evidence_sha256 END AS "recipientEvidenceSha256",
         (SELECT count(*)::int FROM signers s WHERE s.envelope_id = e.id AND s.role = 'signer') AS "signerCount",
         (SELECT count(*)::int FROM signers s WHERE s.envelope_id = e.id AND s.role = 'approver') AS "approverCount"
       FROM (
         SELECT d.envelope_id,d.id as document_id
         FROM envelope_documents d JOIN envelopes owner ON owner.id=d.envelope_id
-        WHERE owner.status='completed' AND (d.signed_pdf_sha256=$1 OR d.evidence_sha256=$1 OR d.recipient_evidence_sha256=$1)
+        WHERE owner.status IN ('completed', 'declined', 'voided')
+          AND ((owner.status='completed' AND d.signed_pdf_sha256=$1)
+            OR d.evidence_sha256=$1 OR d.recipient_evidence_sha256=$1)
         UNION ALL
         SELECT e.id,NULL FROM envelopes e
         WHERE (e.signed_pdf_sha256=$1 OR e.evidence_sha256=$1 OR e.recipient_evidence_sha256=$1)
-        AND (SELECT count(*) FROM envelope_documents WHERE envelope_id=e.id)<=1
+        AND NOT EXISTS (SELECT 1 FROM envelope_documents WHERE envelope_id=e.id)
       ) candidate
       JOIN envelopes e ON e.id=candidate.envelope_id
       LEFT JOIN envelope_documents d ON d.id=candidate.document_id AND d.envelope_id=e.id
+      ORDER BY candidate.document_id IS NULL
       LIMIT 1
     `,
     [normalizedSha256],
@@ -136,8 +139,10 @@ export async function verifyDocumentHash(
   if (row) {
     if (row.documentId) {
       if (
-        !row.signedKey ||
-        (await storedOutputHash(row.signedKey)) !== row.signedPdfSha256
+        row.status === "completed" &&
+        (!row.signedKey ||
+          !row.signedPdfSha256 ||
+          (await storedOutputHash(row.signedKey)) !== row.signedPdfSha256)
       )
         return { match: false };
       if (normalizedSha256 !== row.signedPdfSha256) {

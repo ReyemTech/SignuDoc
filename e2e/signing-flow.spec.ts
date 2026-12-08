@@ -686,7 +686,12 @@ test("a new install is set up, a sender sends a PDF and a recipient signs it", a
     });
 
     expect(verification.ok()).toBe(true);
-    expect(await verification.json()).toMatchObject({ match: true });
+    expect(await verification.json()).toMatchObject({
+      match: true,
+      documentId: envelopeId,
+      filename: "sample.pdf",
+      sha256: signedAttachment?.sha256,
+    });
 
     await recipientContext.close();
   });
@@ -2018,6 +2023,26 @@ test("an administrator makes an API key and a webhook, an app sends and download
       signers: [{ status: "signed" }],
       status: "completed",
     });
+
+    const [document] = (await finished.json()).documents;
+    const scoped = await api.get(document.signedUrl, { headers: auth });
+    await expectPdfResponse(scoped);
+    expect(document.downloadFilename).toBe("agreement.pdf");
+    expect(scoped.headers()["content-disposition"]).toContain(
+      'filename="agreement.pdf"',
+    );
+    if (process.env.SIGNER_REQUEST_EVIDENCE_ENABLED === "true") {
+      const evidenceDb = new pg.Pool({ connectionString: e2eDatabaseUrl });
+      try {
+        const row = await evidenceDb.query(
+          "select metadata->>'documentId' as id from audit_events where envelope_id=$1 and event='downloaded' order by sequence desc limit 1",
+          [envelope.id],
+        );
+        expect(row.rows).toEqual([{ id: document.id }]);
+      } finally {
+        await evidenceDb.end();
+      }
+    }
 
     for (const file of ["signed", "certificate"]) {
       const download = await api.get(

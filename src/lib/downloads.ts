@@ -845,7 +845,10 @@ async function resolveOutput(
       "Document downloads are available after completion.",
       409,
     );
-  if (documents.length > 1 && envelope.status === "completed") {
+  if (
+    envelope.status === "completed" &&
+    (documents.length > 1 || doc?.signedPdfSha256)
+  ) {
     if (!doc) throw new DocumentSelectionRequired(documents, type);
     let key = doc.signedPdfKey;
     let sha256 = doc.signedPdfSha256;
@@ -878,11 +881,21 @@ async function resolveOutput(
       sourceDocumentSha256: doc.sourcePdfHash,
     };
   }
-  return type === "signed"
-    ? buildSignedPdfDownload(envelope, database, storage)
-    : buildCertificateDownload(envelope, database, storage, {
-        redactForRecipients: recipient,
-      });
+  // Legacy files can predate stored fingerprints, and a terminal envelope
+  // certificate can exist without a signed PDF. Keep their rebuild rules.
+  const legacy =
+    type === "signed"
+      ? await buildSignedPdfDownload(envelope, database, storage)
+      : await buildCertificateDownload(envelope, database, storage, {
+          redactForRecipients: recipient,
+        });
+  return doc
+    ? {
+        ...legacy,
+        documentId: doc.id,
+        fileName: type === "signed" ? doc.filename : doc.certificateFilename,
+      }
+    : legacy;
 }
 export async function getSenderEnvelopeDownload(
   userId: string,

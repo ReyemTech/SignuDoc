@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import type { DbExecutor } from "./db/connection.ts";
 import { verifyDocumentHash, verifyRequestSchema } from "./verify.ts";
+import { createStorageService } from "./services/storage.ts";
 import { formatVerifyVerdict } from "./verify-result.ts";
 
 const SIGNED_HASH = "1".repeat(64);
@@ -134,6 +139,41 @@ test("verifyDocumentHash identifies both sender and recipient certificates for l
       title: "NDA",
     });
   }
+});
+
+test("a voided document certificate verifies its stored bytes without requiring a signed PDF", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "verify-terminal-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const prev = process.env.STORAGE_LOCAL_DIR,
+    driver = process.env.STORAGE_DRIVER;
+  process.env.STORAGE_DRIVER = "local";
+  process.env.STORAGE_LOCAL_DIR = dir;
+  t.after(() => {
+    if (prev === undefined) delete process.env.STORAGE_LOCAL_DIR;
+    else process.env.STORAGE_LOCAL_DIR = prev;
+    if (driver === undefined) delete process.env.STORAGE_DRIVER;
+    else process.env.STORAGE_DRIVER = driver;
+  });
+  const bytes = Buffer.from("void certificate");
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  const key = "verify/void/internal.pdf";
+  const storage = createStorageService();
+  await storage.putObject({ key, body: bytes, contentType: "application/pdf" });
+  const { db } = createMockDb(() => [
+    {
+      documentId: "single",
+      envelopeId: "envelope",
+      filename: "lease.pdf",
+      certificateKey: key,
+      signedKey: null,
+      signedPdfSha256: null,
+      evidenceSha256: hash,
+      status: "voided",
+    },
+  ]);
+  assert.equal((await verifyDocumentHash(hash, db)).match, true);
+  await storage.deleteObject(key);
+  assert.deepEqual(await verifyDocumentHash(hash, db), { match: false });
 });
 
 test("verifyDocumentHash falls back to envelope_deleted audit events for deleted signed PDFs and certificates", async () => {
