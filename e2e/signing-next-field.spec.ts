@@ -46,6 +46,20 @@ test("assigned fields navigate across pages and set the position for Next field"
       await expect(page.getByRole("status")).toHaveText("Saved");
     }
 
+    await page.getByRole("button", { exact: true, name: "Number" }).click();
+    const numberTarget = page.getByLabel("Place Number on page 2");
+    const numberBox = await numberTarget.boundingBox();
+
+    expect(numberBox).not.toBeNull();
+    await numberTarget.click({
+      position: { x: numberBox!.width * 0.55, y: numberBox!.height * 0.65 },
+    });
+    await expect(page.getByRole("status")).toHaveText("Saved");
+    await page
+      .getByRole("button", { exact: true, name: "Optional" })
+      .filter({ visible: true })
+      .click();
+
     await page.getByRole("button", { name: "Next →" }).click();
     await expect(page).toHaveURL(/\/review$/);
     await page.getByRole("button", { name: "Send envelope" }).click();
@@ -94,6 +108,10 @@ test("assigned fields navigate across pages and set the position for Next field"
   const secondFieldRow = signerPage.getByRole("button", {
     name: /^Signature · Page 2 /,
   });
+  const optionalNumber = signerPage.getByLabel("Number");
+  const optionalNumberRow = signerPage.getByRole("button", {
+    name: /^Number · Page 2 /,
+  });
   const signatureDialog = signerPage.getByRole("dialog", {
     name: "Add your signature",
   });
@@ -141,6 +159,12 @@ test("assigned fields navigate across pages and set the position for Next field"
   await expect(signerPage.getByText("Page 2 of 2")).toBeVisible();
   await expect(signatureField).toBeFocused();
   await signatureField.press("Enter");
+  await optionalNumber.fill("not a number");
+  await expect(nextField).toHaveAccessibleName(/1 remaining/);
+  await expect(optionalNumberRow).toHaveAccessibleName(/Fix this/);
+  await nextField.click();
+  await expect(optionalNumber).toBeFocused();
+  await optionalNumber.fill("");
   await expect(
     signerPage.getByText("All required fields complete"),
   ).toBeVisible();
