@@ -252,34 +252,45 @@ test("nobody else can store a picture for the envelope", async () => {
   );
 });
 
-test("a picture written while its draft is being deleted does not stay behind", async () => {
+test("a purge waits for an in-flight thumbnail write and removes its bytes", async () => {
   const draft = await insertDraft();
-  // The upload passes its first check, and the draft is deleted, files and
-  // all, before the picture reaches storage.
-  const storageWithSlowWrite: StorageService = {
-    ...storageService,
-    deleteObject: (key) => storageService.deleteObject(key),
-    getObject: (key) => storageService.getObject(key),
-    getObjectStream: (key) => storageService.getObjectStream(key),
-    headObject: (key) => storageService.headObject(key),
-    async putObject(input) {
-      await database.query("delete from public.envelopes where id = $1", [
-        draft.envelopeId,
-      ]);
-      await storageService.deleteObject(input.key);
-
-      return storageService.putObject(input);
-    },
-  };
-
-  await assert.rejects(
-    saveEnvelopeThumbnailForUser(draft.userId, draft.envelopeId, THUMBNAIL, {
+  const inPut = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const upload = saveEnvelopeThumbnailForUser(
+    draft.userId,
+    draft.envelopeId,
+    THUMBNAIL,
+    {
       database,
-      storageService: storageWithSlowWrite,
-    }),
-    assertNotFound,
+      storageService: {
+        ...storageService,
+        async putObject(input) {
+          inPut.resolve();
+          await resume.promise;
+          return storageService.putObject(input);
+        },
+      },
+    },
   );
-
+  await inPut.promise;
+  let purge: Promise<number> | undefined;
+  try {
+    await assert.rejects(
+      database.query("select id from envelopes where id=$1 for update nowait", [
+        draft.envelopeId,
+      ]),
+      { code: "55P03" },
+    );
+    purge = deleteEnvelopesAndFiles(
+      [draft.envelopeId],
+      database,
+      storageService,
+    );
+  } finally {
+    resume.resolve();
+    await upload;
+  }
+  assert.equal(await purge, 1);
   assert.equal(await thumbnailExists(draft), false);
 });
 

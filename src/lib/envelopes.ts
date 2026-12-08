@@ -2735,48 +2735,34 @@ export async function saveEnvelopeThumbnailForUser(
     database = getDb(),
     storageService = createStorageService(),
   }: {
-    database?: DbExecutor;
+    database?: DbPool;
     storageService?: StorageService;
   } = {},
 ): Promise<void> {
   assertThumbnailImage(body);
 
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  await withTransaction(async (tx) => {
+    const envelope = await getEnvelopeByIdForUser(userId, envelopeId, tx, {
+      lock: true,
+    });
 
-  if (!envelope) {
-    throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
-  }
+    if (!envelope) {
+      throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
+    }
 
-  const key = buildEnvelopeThumbnailKey({
-    envelopeId: envelope.id,
-    sourcePdfKey: envelope.sourcePdfKey,
-    userId,
-  });
+    const key = buildEnvelopeThumbnailKey({
+      envelopeId: envelope.id,
+      sourcePdfKey: envelope.sourcePdfKey,
+      userId,
+    });
 
-  await storageService.putObject({
-    body,
-    contentType: THUMBNAIL_CONTENT_TYPE,
-    keepExisting: true,
-    key,
-  });
-
-  // The envelope may have been deleted while the picture was being written:
-  // by its owner, by the cleanup job or with the whole account. Each of
-  // those removes the row first and the files after, so a row that is still
-  // here now will have this picture removed with it. A row that is gone has
-  // already had its files removed, and nothing would ever come back for this
-  // one.
-  const envelopeAfterWrite = await getEnvelopeByIdForUser(
-    userId,
-    envelopeId,
-    database,
-  );
-
-  if (!envelopeAfterWrite) {
-    await storageService.deleteObject(key);
-
-    throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
-  }
+    await storageService.putObject({
+      body,
+      contentType: THUMBNAIL_CONTENT_TYPE,
+      keepExisting: true,
+      key,
+    });
+  }, database);
 }
 
 export type EnvelopeThumbnail =
