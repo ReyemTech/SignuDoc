@@ -12,6 +12,7 @@ Everything about running your own SignuDoc: deploying it, setting it up, what it
 - [Bot protection](#bot-protection)
 - [Hosted mode](#hosted-mode)
 - [Self-hosting somewhere else](#self-hosting-somewhere-else)
+  - [Staged rollout for multi-document envelopes](#staged-rollout-for-multi-document-envelopes)
   - [Use an S3-compatible bucket](#use-an-s3-compatible-bucket)
 
 ## Deploy to Vercel
