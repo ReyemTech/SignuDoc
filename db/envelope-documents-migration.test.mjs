@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
-import { openTestDatabase } from "../src/lib/db/test-database.ts";
+import {
+  openTestDatabase,
+  waitUntilBlockedBy,
+} from "../src/lib/db/test-database.ts";
 
 test(
   "document migration preserves legacy artifacts, geometry and provider sessions",
@@ -293,6 +296,68 @@ test(
     } finally {
       await tx.query("rollback");
       tx.release();
+      await pool.end();
+    }
+  },
+);
+
+test(
+  "retired output cutover waits for a legacy sweep before locking its queue",
+  {
+    skip:
+      process.env.npm_lifecycle_event === "test" &&
+      !process.env.E2E_DATABASE_URL,
+  },
+  async () => {
+    const pool = await openTestDatabase();
+    const sweeper = await pool.connect();
+    const migrator = await pool.connect();
+    const schema = "retired_cutover_" + randomUUID().replaceAll("-", "");
+    const queued = schema + ".pending_file_deletions";
+    const guarded = schema + ".pending_finalization_output_deletions";
+    const migration = await readFile(
+      new URL(
+        "./migrations/20261207171000_guard_retired_fixed_output_keys.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const selected = "users/old/envelopes/gone/final.pdf";
+    const retained =
+      "users/old/envelopes/gone/documents/2/certificates/recipient.pdf";
+    let migrating;
+    try {
+      await pool.query(
+        `create schema ${schema}; create table ${queued} (like public.pending_file_deletions including all); create table ${guarded} (like public.pending_finalization_output_deletions including all)`,
+      );
+      await pool.query(
+        `insert into ${queued}(storage_key,envelope_id,queued_at) select key,'gone',1 from unnest($1::text[]) as key`,
+        [[selected, retained]],
+      );
+      await sweeper.query("begin");
+      await sweeper.query("select pg_advisory_xact_lock(746108323::bigint)");
+      await migrator.query("begin");
+      migrating = migrator.query(migration.replaceAll("public.", schema + "."));
+      await waitUntilBlockedBy(pool, sweeper);
+      await sweeper.query("set local lock_timeout='1s'");
+      await sweeper.query(`delete from ${queued} where storage_key=$1`, [
+        selected,
+      ]);
+      await sweeper.query("commit");
+      await migrating;
+      await migrator.query("commit");
+      assert.equal((await pool.query(`select 1 from ${queued}`)).rowCount, 0);
+      assert.deepEqual(
+        (await pool.query(`select storage_key from ${guarded}`)).rows,
+        [{ storage_key: retained }],
+      );
+    } finally {
+      await sweeper.query("rollback");
+      await migrating?.catch(() => undefined);
+      await migrator.query("rollback");
+      await pool.query(`drop schema if exists ${schema} cascade`);
+      sweeper.release();
+      migrator.release();
       await pool.end();
     }
   },
