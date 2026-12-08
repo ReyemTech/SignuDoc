@@ -565,6 +565,28 @@ test("two signers sign with qualified signatures, each in a revision of their ow
     await storageService.getObject(finished.rows[0]!.signed_pdf_key)
   ).body;
 
+  const pdf = await PDFDocument.load(signedPdf);
+  assert.ok(
+    pdf.getPageCount() > 1,
+    "the final provider PDF includes its audit page",
+  );
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const reader = await getDocument({
+    data: signedPdf.slice(),
+    useSystemFonts: false,
+    verbosity: 0,
+  }).promise;
+  const last = await reader.getPage(reader.numPages);
+  const annotations = (await last.getAnnotations()) as { url?: string }[];
+  assert.ok(
+    annotations.some(
+      (a) =>
+        a.url &&
+        new URL(a.url).searchParams.get("documentId") === draft.envelopeId,
+    ),
+  );
+  await reader.destroy();
+
   // Riley's revision is the start of the signed PDF, byte for byte.
   assert.deepEqual(
     Buffer.from(signedPdf.subarray(0, firstRevision.length)),

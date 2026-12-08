@@ -564,6 +564,99 @@ test("an interruption after the first document leaves the envelope pending and r
   );
 });
 
+for (const durable of [false, true]) {
+  test(`one document retains its storage names and verifies its real document ID with durable jobs ${durable ? "on" : "off"}`, async (t) => {
+    const f = await fixture();
+    const id = randomUUID();
+    await database.query(
+      `INSERT INTO envelope_documents(id,envelope_id,display_order,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash)
+      SELECT $2,envelope_id,2,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash FROM envelope_documents WHERE id=$1`,
+      [f.envelopeId, id],
+    );
+    await database.query(
+      "UPDATE fields SET document_id=$1 WHERE envelope_id=$2",
+      [id, f.envelopeId],
+    );
+    await database.query("DELETE FROM envelope_documents WHERE id=$1", [
+      f.envelopeId,
+    ]);
+    await database.query(
+      "UPDATE envelope_documents SET display_order=1 WHERE id=$1",
+      [id],
+    );
+    process.env.DURABLE_JOBS_ENABLED = String(durable);
+    t.after(() => {
+      process.env.DURABLE_JOBS_ENABLED = "true";
+    });
+    await submitSigningForToken(f.token, f.submission, {
+      database,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+    });
+    if (durable) {
+      const job = (
+        await database.query(
+          "SELECT id FROM recovery_jobs WHERE kind='finalize_envelope' AND envelope_id=$1",
+          [f.envelopeId],
+        )
+      ).rows[0];
+      assert.equal(
+        (await runRecoveryJobs({ database, jobId: job.id })).failed,
+        0,
+      );
+    }
+    const output = (
+      await database.query(
+        "SELECT signed_pdf_key FROM envelope_documents WHERE id=$1",
+        [id],
+      )
+    ).rows[0].signed_pdf_key;
+    for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+      keys.add(key);
+    assert.ok(!output.includes("/documents/"));
+    const pdf = (await storage.getObject(output)).body;
+    const text = (await auditText(pdf)).replaceAll(/\s+/g, "");
+    assert.ok(text.includes("documentId=" + id), text);
+    assert.ok(text.includes("envelopeId=" + f.envelopeId));
+  });
+}
+test("synchronous single-document completion verifies every stored artifact before publishing", async (t) => {
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  t.after(() => {
+    process.env.DURABLE_JOBS_ENABLED = "true";
+  });
+  for (const suffix of [
+    "/final.pdf",
+    "/certificates/internal.pdf",
+    "/certificates/recipient.pdf",
+  ]) {
+    const f = await fixture();
+    await assert.rejects(
+      submitSigningForToken(f.token, f.submission, {
+        database,
+        verifiedMethods: ["account"],
+        verifyPassword: async () => true,
+        storageService: {
+          ...storage,
+          putObject: (input) =>
+            storage.putObject({
+              ...input,
+              body: input.key.endsWith(suffix) ? Uint8Array.of(1) : input.body,
+            }),
+        },
+      }),
+      /stored PDF does not match/,
+    );
+    const record = (
+      await database.query(
+        "SELECT status,signed_pdf_key FROM envelopes WHERE id=$1",
+        [f.envelopeId],
+      )
+    ).rows[0];
+    assert.deepEqual(record, { status: "sent", signed_pdf_key: null });
+  }
+});
+
 test("version-1 finalization payload remains accepted as a single-document job", async () => {
   const f = await fixture();
   await submitSigningForToken(f.token, f.submission, {

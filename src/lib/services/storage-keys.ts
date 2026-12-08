@@ -139,6 +139,20 @@ export function buildEnvelopeSignedPdfKey(
   return path.posix.join(buildDocumentPrefix(input), "final.pdf");
 }
 
+export function buildFinalizationKeys(identity: DocumentStorageIdentity) {
+  return {
+    signedPdf: buildEnvelopeSignedPdfKey(identity),
+    certificate: buildEnvelopeCertificateKey({
+      ...identity,
+      audience: "internal",
+    }),
+    recipientCertificate: buildEnvelopeCertificateKey({
+      ...identity,
+      audience: "recipient",
+    }),
+  };
+}
+
 export function buildFinalizationAttemptKeys(
   input: DocumentStorageIdentity & { attemptId: string },
 ) {

@@ -117,7 +117,7 @@ import { issueSigningLink } from "./services/signing-links.ts";
 import { signingProviderById } from "./services/signing-providers.ts";
 import {
   buildEnvelopeCertificateKey,
-  buildEnvelopeSignedPdfKey,
+  buildFinalizationKeys,
   buildSignatureImageKey,
 } from "./services/storage-keys.ts";
 import {
@@ -3942,11 +3942,8 @@ async function submitSigningOnce(
             ...storageIdentity,
             documentId: legacy ? undefined : doc.id,
           };
-          storedArtifactKeys.push(
-            buildEnvelopeSignedPdfKey(identity),
-            buildEnvelopeCertificateKey({ ...identity, audience: "internal" }),
-            buildEnvelopeCertificateKey({ ...identity, audience: "recipient" }),
-          );
+          const keys = buildFinalizationKeys(identity);
+          storedArtifactKeys.push(...Object.values(keys));
           const result = await finalizeEnvelopeDocument(
             doc,
             {
@@ -3960,6 +3957,7 @@ async function submitSigningOnce(
             },
             {
               generatedAt,
+              keys,
               seal,
               branding: finalizationBranding,
               brandLogo: finalizationBrandLogo,
@@ -3967,7 +3965,7 @@ async function submitSigningOnce(
             },
             legacy,
           );
-          if (!legacy) await readVerifiedDocumentOutput(storageService, result);
+          await readVerifiedDocumentOutput(storageService, result);
           await publishDocumentOutput(tx, context.envelope.id, doc.id, result);
           artifacts ??= result;
         }

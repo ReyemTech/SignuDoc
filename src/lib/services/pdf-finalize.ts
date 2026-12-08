@@ -3479,7 +3479,7 @@ export async function finalizeEnvelope(
       signedPdf,
     };
   } catch (error) {
-    if (keys) throw error; // The durable manifest retires this attempt.
+    if (keys) throw error; // The caller owns cleanup for these names.
     await Promise.all([
       ...(signedPdf
         ? [storageService.deleteObject(signedPdf.key).catch(() => undefined)]
@@ -3566,7 +3566,7 @@ export async function finalizeEnvelopeDocument(
         ? input.pages
         : input.pages.filter((p) => p.documentId === doc.id),
       sourcePdf,
-      documentId: legacy ? undefined : doc.id,
+      documentId: doc.id,
     },
     { ...options, signedRevision },
   );

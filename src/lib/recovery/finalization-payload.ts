@@ -159,12 +159,13 @@ export const finalizationPayload = z
 
 export function finalizationDocuments(
   payload: z.infer<typeof finalizationPayload>,
+  legacyDocumentId?: string,
 ) {
   if (payload.version === 2) return payload.documents;
   const { envelope, revision } = payload;
   return [
     {
-      id: envelope.id,
+      id: legacyDocumentId ?? envelope.id,
       envelopeId: envelope.id,
       displayOrder: 1,
       sourcePdfKey: envelope.sourcePdfKey,

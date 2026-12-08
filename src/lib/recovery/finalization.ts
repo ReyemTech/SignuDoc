@@ -72,7 +72,15 @@ export async function processFinalizationJob(
     payload.publicVerificationToken ?? createPublicVerificationToken().token;
   const storageService =
     injectedStorage ?? createStorageService({ env, signal });
-  const documents = finalizationDocuments(payload);
+  // A v1 job predates document IDs. Its one document can have an ID
+  // different from the envelope after a restore or migration.
+  const legacyDocuments =
+    payload.version === 1
+      ? await listEnvelopeDocuments(database, payload.envelope.id)
+      : null;
+  if (legacyDocuments && legacyDocuments.length !== 1)
+    throw new RecoveryJobError("finalization_artifact_mismatch", true);
+  const documents = finalizationDocuments(payload, legacyDocuments?.[0].id);
   const identity = {
     envelopeId: payload.envelope.id,
     userId: payload.envelope.userId,
@@ -273,7 +281,7 @@ export async function processFinalizationJob(
       for (const [index, doc] of documents.entries()) {
         const accepted = current[index];
         if (
-          (payload.version === 2 && accepted.id !== doc.id) ||
+          accepted.id !== doc.id ||
           accepted.sourcePdfKey !== doc.sourcePdfKey ||
           accepted.sourcePdfHash !== doc.sourcePdfHash ||
           accepted.providerRevisionKey !== doc.providerRevisionKey ||
