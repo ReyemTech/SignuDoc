@@ -994,6 +994,7 @@ export async function copyEnvelopeToDraft(
     database,
     sourceEnvelopeId,
   );
+  if (sourceDocuments.length) checkDraftDocumentCount(sourceDocuments.length);
   const newEnvelopeId = randomUUID();
   const now = Math.floor(Date.now() / 1000);
   const copies = sourceDocuments.map((doc, index) => {

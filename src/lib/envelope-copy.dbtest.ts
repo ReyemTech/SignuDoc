@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { after, before, test } from "node:test";
+import { after, before, test, type TestContext } from "node:test";
 
 import { PDFDocument } from "pdf-lib";
 import type pg from "pg";
@@ -888,7 +888,18 @@ test("a purge waits for the copy, so the new draft still has the source's fields
   assert.equal(original.pages > 0, true);
 });
 
-test("copying a multi-document envelope preserves document order and local fields", async () => {
+function setPacketCreation(t: TestContext, enabled: boolean) {
+  const previous = process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+  process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = String(enabled);
+  t.after(() => {
+    if (previous === undefined)
+      delete process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED;
+    else process.env.MULTI_DOCUMENT_ENVELOPES_ENABLED = previous;
+  });
+}
+
+test("copying a multi-document envelope preserves document order and local fields", async (t) => {
+  setPacketCreation(t, true);
   const userId = await createUser();
   const { envelopeId, riley } = await createPreparedDraft(userId);
   const addendumPdf = await PDFDocument.create();
@@ -947,7 +958,8 @@ test("copying a multi-document envelope preserves document order and local field
   );
 });
 
-test("a failed packet copy removes every staged source and leaves the original intact", async () => {
+test("a failed packet copy removes every staged source and leaves the original intact", async (t) => {
+  setPacketCreation(t, true);
   const userId = await createUser();
   const { envelopeId } = await createPreparedDraft(userId);
   const extra = await addDocumentArtifacts(
@@ -979,4 +991,19 @@ test("a failed packet copy removes every staged source and leaves the original i
   assert.equal(staged.length, 2);
   for (const key of staged) assert.equal(await fileExists(key), false);
   for (const key of extra.keys) assert.equal(await fileExists(key), true);
+});
+
+test("copy rejects a packet when multi-document creation is disabled", async (t) => {
+  setPacketCreation(t, false);
+  const userId = await createUser();
+  const { envelopeId } = await createPreparedDraft(userId);
+  await markNotDraft(envelopeId, "completed");
+  await copyEnvelopeToDraft(userId, envelopeId, { database, storageService });
+  await addDocumentArtifacts(database, storageService, envelopeId, userId);
+  const before = await countEnvelopes(userId);
+  await assert.rejects(
+    copyEnvelopeToDraft(userId, envelopeId, { database, storageService }),
+    /Multiple documents are disabled/,
+  );
+  assert.equal(await countEnvelopes(userId), before);
 });
