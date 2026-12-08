@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import {
   deletePendingFile,
@@ -83,6 +83,8 @@ type SessionSecret = {
 type EnvelopeStatus = "completed" | "declined" | "draft" | "sent" | "voided";
 
 type SessionRow = {
+  userId: string;
+  sourcePdfKey: string;
   documentId: string;
   baseSha256: string | null;
   contentDigest: string;
@@ -466,6 +468,8 @@ export async function resumeProviderSigning(
         sessions.id,
         sessions.envelope_id AS "envelopeId",
         sessions.document_id AS "documentId",
+        d.source_pdf_key AS "sourcePdfKey",
+        envelopes.user_id AS "userId",
         envelopes.status AS "envelopeStatus",
         envelopes.title AS "envelopeTitle",
         sessions.provider,
@@ -480,6 +484,7 @@ export async function resumeProviderSigning(
         signers.status='notified' AS "signerStillActive",
         signers.name AS "signerName"
       FROM provider_signing_sessions AS sessions
+      JOIN envelope_documents d ON d.id=sessions.document_id AND d.envelope_id=sessions.envelope_id
       JOIN signers ON signers.id = sessions.signer_id
       JOIN envelopes ON envelopes.id = sessions.envelope_id
       WHERE sessions.id = $1
@@ -622,6 +627,7 @@ export async function resumeProviderSigning(
     return { redirectUrl: step.redirectUrl };
   }
 
+  let signedIntentId: string | undefined;
   try {
     const checked = checkSignerSignature(step.cms, contentDigest, {
       level: session.level,
@@ -663,20 +669,14 @@ export async function resumeProviderSigning(
     const signed = fillSignature(prepared, cms);
     const signedSha256 = sha256Hex(signed);
 
-    await withTransaction(async (tx) => {
-      await lockProviderEnvelope(tx, session.envelopeId);
-      const active = await tx.query(
-        "SELECT id FROM provider_signing_sessions WHERE id=$1 AND state='signing' AND revision_key=$2 FOR SHARE",
-        [session.id, session.revisionKey],
-      );
-      if (!active.rowCount)
-        throw new SigningMutationError("This signing session has ended.", 409);
-      await storageService.putObject({
-        body: signed,
-        contentType: "application/pdf",
-        key: session.revisionKey,
-      });
-    }, database);
+    signedIntentId = randomUUID();
+    const signedKey = buildSignerRevisionKey({
+      envelopeId: session.envelopeId,
+      userId: session.userId,
+      sourcePdfKey: session.sourcePdfKey,
+      sessionId: signedIntentId,
+    });
+    await registerDraftSources(database, signedIntentId, [signedKey]);
 
     const result = await submitSigningForToken(
       secret.token,
@@ -685,6 +685,8 @@ export async function resumeProviderSigning(
         database,
         providerSignature: {
           baseSha256: session.baseSha256,
+          preparedKey: session.revisionKey,
+          signedIntentId,
           documentId: session.documentId,
           evidence: {
             certificateIssuer: checked.issuer,
@@ -699,7 +701,7 @@ export async function resumeProviderSigning(
           },
           revision: {
             bytes: signed,
-            key: session.revisionKey,
+            key: signedKey,
             sha256: signedSha256,
           },
           sessionId: session.id,
@@ -711,10 +713,13 @@ export async function resumeProviderSigning(
       },
     );
 
-    // The revision this one was built on is inside it now. Saving the
-    // submission deleted it (see commitProviderRevision in signing.ts).
     return { redirectPath: result.redirectPath };
   } catch (error) {
+    if (signedIntentId) {
+      const abandoned = await abandonDraftSources(database, signedIntentId);
+      for (const key of abandoned)
+        await deletePendingFile(key, database, storageService);
+    }
     await failSession(session, database, storageService, "signing");
 
     if (error instanceof SignerSignatureError) {

@@ -2063,3 +2063,123 @@ test("envelope purge drains a paused provider startup PUT before retiring its re
   assert.equal(await purge, 1);
   assert.equal(await stored(key), false);
 });
+
+test("a successful callback preserves the template's prepared bytes and finalizes from a fresh signed revision", async () => {
+  const draft = await createDraft();
+  await send(draft, "qualified");
+  await (
+    await signAtProvider(await linkFor(draft.riley.id), draft.riley)
+  ).finish();
+  const trip = await signAtProvider(await linkFor(draft.casey.id), draft.casey);
+  const sessionId = trip.query.get("state")!;
+  const preparedKey = (
+    await database.query(
+      "select revision_key from provider_signing_sessions where id=$1",
+      [sessionId],
+    )
+  ).rows[0].revision_key;
+  const prepared = Buffer.from(
+    (await storageService.getObject(preparedKey)).body,
+  );
+  const hash = (bytes: Uint8Array) =>
+    createHash("sha256").update(bytes).digest("hex");
+  const templateId = randomUUID();
+  await database.query(
+    `insert into templates(id,user_id,name,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,roles,fields)
+    values($1,$2,'Prepared original',$3,'shared.pdf',$4,1,'[{"id":"r","name":"Signer"}]','[]')`,
+    [templateId, draft.userId, preparedKey, prepared.length],
+  );
+
+  let registered = false;
+  await resumeProviderSigning(sessionId, trip.query, {
+    database,
+    verifiedMethodsFor: () => [],
+    storageService: {
+      ...storageService,
+      async putObject(input) {
+        if (input.key.includes("/revisions/")) {
+          registered = !!(
+            await database.query(
+              "select 1 from draft_storage_cleanup where $1=any(storage_keys)",
+              [input.key],
+            )
+          ).rowCount;
+        }
+        return storageService.putObject(input);
+      },
+    },
+  });
+  const row = (
+    await database.query(
+      `select t.source_pdf_key, s.revision_key, d.provider_revision_key, d.provider_revision_sha256, d.signed_pdf_key,
+      e.revision_key as legacy_revision_key from provider_signing_sessions s join envelope_documents d on d.id=s.document_id
+      join envelopes e on e.id=d.envelope_id cross join templates t where s.id=$1 and t.id=$2`,
+      [sessionId, templateId],
+    )
+  ).rows[0];
+  const original = Buffer.from(
+    (await storageService.getObject(row.source_pdf_key)).body,
+  );
+  assert.equal(hash(original), hash(prepared));
+  assert.deepEqual(original, prepared);
+  assert.notEqual(row.revision_key, preparedKey);
+  assert.equal(row.revision_key, row.provider_revision_key);
+  assert.equal(row.legacy_revision_key, row.revision_key);
+  const signed = Buffer.from(
+    (await storageService.getObject(row.revision_key)).body,
+  );
+  assert.notEqual(hash(signed), hash(prepared));
+  assert.equal(hash(signed), row.provider_revision_sha256);
+  const output = Buffer.from(
+    (await storageService.getObject(row.signed_pdf_key)).body,
+  );
+  assert.deepEqual(output.subarray(0, signed.length), signed);
+  assert.equal(registered, true);
+});
+
+test("an unacknowledged signed revision PUT leaves a durable deletion ticket", async () => {
+  const draft = await createDraft();
+  await send(draft, "qualified");
+  const trip = await signAtProvider(await linkFor(draft.riley.id), draft.riley);
+  let signedKey = "";
+  await assert.rejects(
+    resumeProviderSigning(trip.query.get("state")!, trip.query, {
+      database,
+      verifiedMethodsFor: () => [],
+      storageService: {
+        ...storageService,
+        async putObject(input) {
+          await storageService.putObject(input);
+          signedKey = input.key;
+          throw new Error("lost signed PUT acknowledgement");
+        },
+        async deleteObject() {
+          throw new Error("storage deletes unavailable");
+        },
+      },
+    }),
+    /lost signed PUT acknowledgement/,
+  );
+  assert.ok(signedKey);
+  assert.equal(await stored(signedKey), true);
+  assert.equal(
+    (
+      await database.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [signedKey],
+      )
+    ).rowCount,
+    1,
+  );
+  assert.deepEqual(
+    (
+      await database.query(
+        "select provider_revision_key from envelope_documents where envelope_id=$1",
+        [draft.envelopeId],
+      )
+    ).rows,
+    [{ provider_revision_key: null }],
+  );
+  await runRetentionSweep({ database, storageService });
+  assert.equal(await stored(signedKey), false);
+});

@@ -8,6 +8,10 @@ import {
   publishDocumentOutput,
 } from "./envelope-documents.ts";
 import type { EnvelopeDocumentRecord } from "./schemas/envelope-document.ts";
+import {
+  clearDraftStorageIntent,
+  lockDraftSources,
+} from "./draft-storage-recovery.ts";
 import { emailSubject } from "./services/email-subject.ts";
 import { PDFDocument } from "pdf-lib";
 import { Buffer } from "node:buffer";
@@ -315,6 +319,8 @@ export type ProviderSignatureEvidence = {
  * PDF of its own. See provider-signing.ts.
  */
 export type ProviderSignatureCompletion = {
+  preparedKey: string;
+  signedIntentId: string;
   documentId: string;
   /** The revision this one was added to, as it was when the signer began. */
   baseSha256: string | null;
@@ -2721,20 +2727,17 @@ async function reauthenticatePart11Signer(
   };
 }
 
-/**
- * Makes a provider-signed revision the envelope's current one, within the
- * transaction that records the signature. Refused when another revision was
- * committed since this signer began, so no signature is ever built on a
- * revision that is no longer the latest. Returns the storage key of the
- * revision it replaces (null when it was built on the source PDF), which the
- * new one contains and which can go once the transaction commits.
+/** Publish the signed object and transfer its intent to the document and
+ * session in the signature acceptance transaction. Return the committed
+ * deletion tickets for revisions that lost their last owner.
  */
 async function commitProviderRevision(
   tx: DbExecutor,
   envelopeId: string,
   completion: ProviderSignatureCompletion,
   now: number,
-): Promise<string | null> {
+  storageService: StorageService,
+): Promise<string[]> {
   const documentId = completion.documentId;
   const current = await queryOne<{ revisionKey: string | null }>(
     tx,
@@ -2751,6 +2754,32 @@ async function commitProviderRevision(
     );
   }
 
+  await lockDraftSources(tx, completion.signedIntentId);
+  const session = await tx.query(
+    `
+      UPDATE provider_signing_sessions
+      SET state = 'completed', completed_at = $1, secret_data = '', revision_key=$5
+      WHERE id = $2 AND envelope_id = $3 AND document_id=$4 AND state = 'signing' AND revision_key=$6
+    `,
+    [
+      now,
+      completion.sessionId,
+      envelopeId,
+      documentId,
+      completion.revision.key,
+      completion.preparedKey,
+    ],
+  );
+
+  if (session.rowCount !== 1) {
+    throw new SigningMutationError("This signing session has ended.", 409);
+  }
+
+  await storageService.putObject({
+    body: completion.revision.bytes,
+    contentType: "application/pdf",
+    key: completion.revision.key,
+  });
   await tx.query(
     `
       UPDATE envelope_documents
@@ -2776,22 +2805,15 @@ async function commitProviderRevision(
     ],
   );
 
-  const session = await tx.query(
-    `
-      UPDATE provider_signing_sessions
-      SET state = 'completed', completed_at = $1, secret_data = ''
-      WHERE id = $2 AND envelope_id = $3 AND document_id=$4 AND state = 'signing'
-    `,
-    [now, completion.sessionId, envelopeId, documentId],
-  );
+  await clearDraftStorageIntent(tx, completion.signedIntentId);
 
-  if (session.rowCount !== 1) {
-    throw new SigningMutationError("This signing session has ended.", 409);
+  const retired: string[] = [];
+  for (const key of new Set([completion.preparedKey, current.revisionKey])) {
+    if (!key || key === completion.revision.key) continue;
+    const ticket = await retireProviderRevision(tx, envelopeId, key);
+    if (ticket) retired.push(ticket);
   }
-
-  return current.revisionKey && current.revisionKey !== completion.revision.key
-    ? retireProviderRevision(tx, envelopeId, current.revisionKey)
-    : null;
+  return retired;
 }
 
 /**
@@ -3316,8 +3338,8 @@ async function submitSigningOnce(
   // starts now, however long the provider took.
   const routedAt = Math.floor(Date.now() / 1000);
   const submittedAt = providerSignature?.submittedAt ?? routedAt;
-  // The revision this signer's replaces, deleted once the change is saved.
-  let replacedRevisionKey: string | null = null;
+  // Prepared and superseded revisions awaiting post-commit cleanup.
+  let retiredRevisions: string[] = [];
   const {
     currentSignerFields,
     currentSignerId,
@@ -3505,11 +3527,12 @@ async function submitSigningOnce(
           signerId: currentSignerId,
           tokenHash: presentedTokenHash,
         });
-        replacedRevisionKey = await commitProviderRevision(
+        retiredRevisions = await commitProviderRevision(
           tx,
           context.envelope.id,
           providerSignature,
           routedAt,
+          storageService,
         );
         await persistSignerFields(tx);
         await recordAuditEvent(
@@ -3521,8 +3544,8 @@ async function submitSigningOnce(
         );
       }, database);
       signingStatePersisted = true;
-      if (replacedRevisionKey)
-        await deleteRetiredFile(replacedRevisionKey, database, storageService);
+      for (const key of retiredRevisions)
+        await deleteRetiredFile(key, database, storageService);
       return {
         envelopeId: context.envelope.id,
         redirectPath: `/sign/${encodeURIComponent(token)}`,
@@ -3564,11 +3587,12 @@ async function submitSigningOnce(
         nextSignerDeadline = lockedEnvelope.expiresAt;
 
         if (providerSignature) {
-          replacedRevisionKey = await commitProviderRevision(
+          retiredRevisions = await commitProviderRevision(
             tx,
             context.envelope.id,
             providerSignature,
             routedAt,
+            storageService,
           );
         }
 
@@ -3710,8 +3734,8 @@ async function submitSigningOnce(
         }
       }, database);
       signingStatePersisted = true;
-      if (replacedRevisionKey)
-        await deleteRetiredFile(replacedRevisionKey, database, storageService);
+      for (const key of retiredRevisions)
+        await deleteRetiredFile(key, database, storageService);
 
       // Nobody to invite while others in this step are still signing. In
       // an embedded envelope nobody is emailed: the app starts the next
@@ -3836,11 +3860,12 @@ async function submitSigningOnce(
         );
         if (!accepted) throw new SigningAccessError("expired");
         if (providerSignature)
-          replacedRevisionKey = await commitProviderRevision(
+          retiredRevisions = await commitProviderRevision(
             tx,
             context.envelope.id,
             providerSignature,
             routedAt,
+            storageService,
           );
         await persistSignerFieldsAndAcceptance(tx);
         await recordAuditEvent(signedAuditEvent, tx);
@@ -3903,8 +3928,8 @@ async function submitSigningOnce(
         );
       }, database);
       signingStatePersisted = true;
-      if (replacedRevisionKey)
-        await deleteRetiredFile(replacedRevisionKey, database, storageService);
+      for (const key of retiredRevisions)
+        await deleteRetiredFile(key, database, storageService);
       return signingSubmitResponseSchema.parse({
         envelopeId: context.envelope.id,
         redirectPath: doneRedirectPath,
@@ -3981,11 +4006,12 @@ async function submitSigningOnce(
         // Made while the envelope is locked: the files have fixed keys, and
         // a second submission at the same time waits, then stops above.
         if (providerSignature) {
-          replacedRevisionKey = await commitProviderRevision(
+          retiredRevisions = await commitProviderRevision(
             tx,
             context.envelope.id,
             providerSignature,
             routedAt,
+            storageService,
           );
         }
 
@@ -4103,8 +4129,8 @@ async function submitSigningOnce(
         return files.files;
       }, database);
       signingStatePersisted = true;
-      if (replacedRevisionKey)
-        await deleteRetiredFile(replacedRevisionKey, database, storageService);
+      for (const key of retiredRevisions)
+        await deleteRetiredFile(key, database, storageService);
     } catch (error) {
       await discardUnpublishedFinalizationOutputs(
         context.envelope.id,
