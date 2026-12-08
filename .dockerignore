@@ -16,4 +16,9 @@
 !public/**
 !src/
 !src/**
+!e2e/
+e2e/*
+!e2e/support/
+e2e/support/*
+!e2e/support/signer-packet-fixture.ts
 **/.env*
