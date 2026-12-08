@@ -1,0 +1,5 @@
+repositoryID: 8cdeb5f9-62fc-4489-9187-98191b3780fc
+
+ignore:
+  - name: signudoc
+    version: "-sha-"

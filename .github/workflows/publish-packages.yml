@@ -258,6 +258,11 @@ jobs:
           test "$(helm show chart "$pulled" | yq -er '.version')" = "$CHART_VERSION"
           manifest=$(docker buildx imagetools inspect "${chart_ref#oci://}:$CHART_VERSION" --format '{{json .Manifest}}')
           digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$manifest")
+      - name: Publish Artifact Hub repository metadata
+        run: |
+          oras push "${CHART_REGISTRY#oci://}/signudoc:artifacthub.io" \
+            --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
+            "deploy/reyemtech/artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml"
       - name: Create GitHub Release
         if: env.CREATE_RELEASE == 'true'
         env:
