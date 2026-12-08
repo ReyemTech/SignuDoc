@@ -255,6 +255,14 @@ test(
       await insert(oldLive);
       await insert(retired);
       await tx.query(migration.replaceAll("public.", schema + "."));
+      const followUp = await readFile(
+        new URL(
+          "./migrations/20261207171000_guard_retired_fixed_output_keys.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      );
+      await tx.query(followUp.replaceAll("public.", schema + "."));
       await insert(newLive);
       await insert(purging);
       await insert(attempt);
@@ -267,7 +275,7 @@ test(
       ).rows;
       assert.deepEqual(
         rows,
-        [newLive, oldLive].sort().map((storage_key) => ({
+        [newLive, oldLive, purging, retired].sort().map((storage_key) => ({
           storage_key,
           queued_at: 1234,
           last_tried_at: 5678,
@@ -280,7 +288,7 @@ test(
       ).rows;
       assert.deepEqual(
         legacy.map((r) => r.storage_key),
-        [attempt, purging, retired].sort(),
+        [attempt],
       );
     } finally {
       await tx.query("rollback");

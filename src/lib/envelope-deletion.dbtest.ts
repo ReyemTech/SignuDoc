@@ -1376,3 +1376,34 @@ test("scheduled deletion keeps the finished fingerprints of every document", asy
     match: false,
   });
 });
+
+test("legacy inserts cannot expose fixed outputs after their original envelope is gone", async () => {
+  const owner = await createUser("admin");
+  const retired = randomUUID();
+  const key = `users/${owner.userId}/envelopes/${retired}/documents/retired-doc/final.pdf`;
+  await database.query(
+    "insert into pending_file_deletions(storage_key,envelope_id,queued_at) values($1,$2,1)",
+    [key, retired],
+  );
+  try {
+    assert.deepEqual(await pendingFileDeletions(retired), []);
+    assert.equal(
+      (
+        await database.query(
+          "select 1 from pending_finalization_output_deletions where storage_key=$1",
+          [key],
+        )
+      ).rowCount,
+      1,
+    );
+  } finally {
+    await database.query(
+      "delete from pending_file_deletions where storage_key=$1",
+      [key],
+    );
+    await database.query(
+      "delete from pending_finalization_output_deletions where storage_key=$1",
+      [key],
+    );
+  }
+});
