@@ -1,6 +1,23 @@
 import { createHash, randomBytes } from "node:crypto";
 
-import { getDb, queryOne, type DbPool } from "./db/connection.ts";
+import {
+  deletePendingFile,
+  deleteRetiredFile,
+  retireProviderRevision,
+} from "./retention.ts";
+import {
+  registerDraftSources,
+  lockDraftSources,
+  clearDraftStorageIntent,
+  abandonDraftSources,
+} from "./draft-storage-recovery.ts";
+import {
+  getDb,
+  queryOne,
+  withTransaction,
+  type DbExecutor,
+  type DbPool,
+} from "./db/connection.ts";
 import { findSignatures, fillSignature } from "./services/pdf-incremental.ts";
 import {
   prepareRevisionZero,
@@ -224,12 +241,6 @@ export async function startProviderSigning(
     userId: context.envelope.userId,
   });
 
-  await storageService.putObject({
-    body: revision.bytes,
-    contentType: "application/pdf",
-    key: revisionKey,
-  });
-
   let step;
 
   try {
@@ -246,7 +257,6 @@ export async function startProviderSigning(
       state: sessionId,
     });
   } catch (error) {
-    await storageService.deleteObject(revisionKey).catch(() => undefined);
     console.error(`[signing] ${provider.name} refused to start:`, error);
     throw new SigningMutationError(
       `${provider.name} could not start the signature. Try again in a moment.`,
@@ -255,18 +265,26 @@ export async function startProviderSigning(
   }
 
   const now = Math.floor(Date.now() / 1000);
-  const earlier = await database.query<{ revisionKey: string }>(
-    `
+  // The provider only needs the digest. Register the local key before the
+  // first PUT so a crash or an uncertain acknowledgement always has an owner.
+  await registerDraftSources(database, sessionId, [revisionKey]);
+  let retired: string[];
+  try {
+    retired = await withTransaction(async (tx) => {
+      await lockProviderEnvelope(tx, context.envelope.id);
+      await lockDraftSources(tx, sessionId);
+      const earlier = await tx.query<{ revisionKey: string }>(
+        `
       UPDATE provider_signing_sessions
       SET state = 'failed', secret_data = ''
       WHERE signer_id = $1 AND state = 'pending'
       RETURNING revision_key AS "revisionKey"
     `,
-    [signer.id],
-  );
+        [signer.id],
+      );
 
-  await database.query(
-    `
+      await tx.query(
+        `
       INSERT INTO provider_signing_sessions (
         id, envelope_id, signer_id, provider, level, state, base_sha256,
         revision_key, content_digest, secret_data, submitted_at, created_at,
@@ -274,30 +292,67 @@ export async function startProviderSigning(
       )
       VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10, $11, $12, $13)
     `,
-    [
-      sessionId,
-      context.envelope.id,
-      signer.id,
-      provider.id,
-      level,
-      document.providerRevisionSha256 ?? null,
-      revisionKey,
-      revision.digest.toString("hex"),
-      sealSecret({ providerData: step.data, submission: input, token }, env),
-      submittedAt,
-      now,
-      now + SESSION_SECONDS,
-      document.id,
-    ],
-  );
+        [
+          sessionId,
+          context.envelope.id,
+          signer.id,
+          provider.id,
+          level,
+          document.providerRevisionSha256 ?? null,
+          revisionKey,
+          revision.digest.toString("hex"),
+          sealSecret(
+            { providerData: step.data, submission: input, token },
+            env,
+          ),
+          submittedAt,
+          now,
+          now + SESSION_SECONDS,
+          document.id,
+        ],
+      );
 
+      await storageService.putObject({
+        body: revision.bytes,
+        contentType: "application/pdf",
+        key: revisionKey,
+      });
+
+      await clearDraftStorageIntent(tx, sessionId);
+      const retiredKeys: string[] = [];
+      for (const row of earlier.rows) {
+        const key = await retireProviderRevision(
+          tx,
+          context.envelope.id,
+          row.revisionKey,
+        );
+        if (key) retiredKeys.push(key);
+      }
+      return retiredKeys;
+    }, database);
+  } catch (error) {
+    for (const key of await abandonDraftSources(database, sessionId))
+      await deletePendingFile(key, database, storageService);
+    throw error;
+  }
   // Only one trip to the provider at a time: an earlier one, in another tab,
   // can no longer finish.
-  for (const row of earlier.rows) {
-    await storageService.deleteObject(row.revisionKey).catch(() => undefined);
-  }
+  for (const key of retired)
+    await deleteRetiredFile(key, database, storageService);
 
   return { redirectUrl: step.redirectUrl };
+}
+
+async function lockProviderEnvelope(tx: DbExecutor, envelopeId: string) {
+  const row = await tx.query(
+    "SELECT id FROM envelopes WHERE id=$1 AND status='sent' FOR NO KEY UPDATE",
+    [envelopeId],
+  );
+  if (!row.rowCount)
+    throw new SigningMutationError(
+      "This envelope is no longer available for signing.",
+      409,
+    );
 }
 
 /** A signature by a certificate in someone else's name. */
@@ -354,20 +409,21 @@ async function failSession(
   storageService: StorageService,
   from: "pending" | "signing",
 ) {
-  const failed = await database.query(
-    `
+  const retired = await withTransaction(async (tx) => {
+    const failed = await tx.query(
+      `
       UPDATE provider_signing_sessions
       SET state = 'failed', secret_data = ''
       WHERE id = $1 AND state = $2
     `,
-    [session.id, from],
-  );
+      [session.id, from],
+    );
 
-  if (failed.rowCount === 1) {
-    await storageService
-      .deleteObject(session.revisionKey)
-      .catch(() => undefined);
-  }
+    return failed.rowCount
+      ? retireProviderRevision(tx, session.envelopeId, session.revisionKey)
+      : null;
+  }, database);
+  if (retired) await deleteRetiredFile(retired, database, storageService);
 }
 
 function signedContentDigest(bytes: Uint8Array): Buffer {
@@ -607,11 +663,20 @@ export async function resumeProviderSigning(
     const signed = fillSignature(prepared, cms);
     const signedSha256 = sha256Hex(signed);
 
-    await storageService.putObject({
-      body: signed,
-      contentType: "application/pdf",
-      key: session.revisionKey,
-    });
+    await withTransaction(async (tx) => {
+      await lockProviderEnvelope(tx, session.envelopeId);
+      const active = await tx.query(
+        "SELECT id FROM provider_signing_sessions WHERE id=$1 AND state='signing' AND revision_key=$2 FOR SHARE",
+        [session.id, session.revisionKey],
+      );
+      if (!active.rowCount)
+        throw new SigningMutationError("This signing session has ended.", 409);
+      await storageService.putObject({
+        body: signed,
+        contentType: "application/pdf",
+        key: session.revisionKey,
+      });
+    }, database);
 
     const result = await submitSigningForToken(
       secret.token,

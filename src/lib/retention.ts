@@ -331,26 +331,40 @@ async function endAbandonedProviderSessions(
   return ended.rowCount ?? 0;
 }
 
-/**
- * Deletes the signer revisions nothing needs any more: those of sessions
- * that failed, and those a later signer's revision replaced (it contains
- * them). Each is deleted when that happens, and again here in case that
- * delete failed. The session keeps its key until the file is gone or another
- * record owns it. The envelope's
- * current revision is never one of them: only a completed session sets it,
- * in the same transaction that completes the session.
- */
+/** Retire session pointers and persist the last owner's storage ticket together. */
+export async function retireProviderRevision(
+  tx: DbExecutor,
+  envelopeId: string,
+  key: string,
+): Promise<string | null> {
+  if (!key) return null;
+  await tx.query(
+    `UPDATE provider_signing_sessions SET revision_key=''
+    WHERE envelope_id=$1 AND revision_key=$2 AND (state='failed' OR (state='completed'
+      AND NOT EXISTS (SELECT 1 FROM envelopes WHERE id=$1 AND revision_key=$2)
+      AND NOT EXISTS (SELECT 1 FROM envelope_documents WHERE envelope_id=$1 AND provider_revision_key=$2)))`,
+    [envelopeId, key],
+  );
+  const keys = await queueRetiredEnvelopeFiles(
+    envelopeId,
+    [key],
+    getCurrentUnixTimestamp(),
+    tx,
+  );
+  return keys[0] ?? null;
+}
+
 async function deleteUnusedProviderRevisions(
   database: DbExecutor,
   storageService: StorageService,
 ) {
   const unused = await queryMany<{
-    id: string;
+    envelopeId: string;
     revisionKey: string;
   }>(
     database,
     `
-      SELECT sessions.id, sessions.revision_key AS "revisionKey"
+      SELECT sessions.envelope_id AS "envelopeId", sessions.revision_key AS "revisionKey"
       FROM provider_signing_sessions sessions
       JOIN envelopes ON envelopes.id = sessions.envelope_id
       WHERE sessions.revision_key <> ''
@@ -369,32 +383,13 @@ async function deleteUnusedProviderRevisions(
   );
 
   for (const session of unused) {
-    const retire = async (tx: DbExecutor) => {
-      const row = await tx.query(
-        "SELECT 1 FROM provider_signing_sessions WHERE id=$1 AND revision_key=$2 FOR UPDATE",
-        [session.id, session.revisionKey],
-      );
-      if (!row.rowCount) return;
-      const keys = await unreferencedRetiredKeys(
-        tx,
-        [session.revisionKey],
-        session.id,
-      );
-      if (keys.length) await storageService.deleteObject(session.revisionKey);
-      await tx.query(
-        "UPDATE provider_signing_sessions SET revision_key='' WHERE id=$1 AND revision_key=$2",
-        [session.id, session.revisionKey],
-      );
-    };
-    try {
-      if (isPool(database)) await withTransaction(retire, database);
-      else await retire(database);
-    } catch (error) {
-      console.error(
-        `Failed to delete the unused signer revision of session ${session.id}:`,
-        error,
-      );
-    }
+    const retire = (tx: DbExecutor) =>
+      retireProviderRevision(tx, session.envelopeId, session.revisionKey);
+    const key = isPool(database)
+      ? await withTransaction(retire, database)
+      : await retire(database);
+    if (key && isPool(database))
+      await deleteRetiredFile(key, database, storageService);
   }
 }
 
@@ -1366,7 +1361,6 @@ async function queuePendingFileDeletions(
 async function referencedStorageKeys(
   tx: DbExecutor,
   keys: readonly string[],
-  retiringSessionId: string | null = null,
 ): Promise<Set<string>> {
   const shared = await queryMany<{ key: string }>(
     tx,
@@ -1378,21 +1372,20 @@ async function referencedStorageKeys(
       OR EXISTS (SELECT 1 FROM envelope_documents WHERE key IN (source_pdf_key,signed_pdf_key,provider_revision_key,evidence_key)
         OR evidence_key=regexp_replace(key,'/recipient[.](pdf|json)$','/internal.\\1'))
       OR EXISTS (SELECT 1 FROM fields WHERE image_key=key)
-      OR EXISTS (SELECT 1 FROM provider_signing_sessions WHERE revision_key=key AND id IS DISTINCT FROM $2)
+      OR EXISTS (SELECT 1 FROM provider_signing_sessions WHERE revision_key=key)
       OR EXISTS (SELECT 1 FROM finalization_attempts WHERE key=ANY(storage_keys))
       OR EXISTS (SELECT 1 FROM finalization_document_checkpoints WHERE key=ANY(storage_keys))
     `,
-    [keys, retiringSessionId],
+    [keys],
   );
   return new Set(shared.map((row) => row.key));
 }
 
 /** Acquire these locks after removing the owning rows. When two purges
  * overlap, the last owner to commit is responsible for their shared files. */
-export async function unreferencedRetiredKeys(
+async function unreferencedRetiredKeys(
   tx: DbExecutor,
   candidates: readonly string[],
-  retiringSessionId: string | null = null,
 ) {
   if (!candidates.length) return [];
   const keys = [...candidates].sort();
@@ -1400,7 +1393,7 @@ export async function unreferencedRetiredKeys(
     "SELECT pg_advisory_xact_lock(hashtextextended(key, 37)) FROM unnest($1::text[]) AS key ORDER BY key",
     [keys],
   );
-  const held = await referencedStorageKeys(tx, keys, retiringSessionId);
+  const held = await referencedStorageKeys(tx, keys);
   return keys.filter((key) => !held.has(key));
 }
 

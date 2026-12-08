@@ -27,6 +27,8 @@ import { type Branding } from "./branding.ts";
 import { readBrandLogo } from "./brand-logo.ts";
 import {
   deletePendingFile,
+  deleteRetiredFile,
+  retireProviderRevision,
   discardUnpublishedFinalizationOutputs,
   queueFileDeletions,
 } from "./retention.ts";
@@ -2787,18 +2789,9 @@ async function commitProviderRevision(
     throw new SigningMutationError("This signing session has ended.", 409);
   }
 
-  return current.revisionKey === completion.revision.key
-    ? null
-    : current.revisionKey;
-}
-
-async function deleteReplacedRevision(
-  key: string | null,
-  storageService: StorageService,
-) {
-  if (key) {
-    await storageService.deleteObject(key).catch(() => undefined);
-  }
+  return current.revisionKey && current.revisionKey !== completion.revision.key
+    ? retireProviderRevision(tx, envelopeId, current.revisionKey)
+    : null;
 }
 
 /**
@@ -3528,7 +3521,8 @@ async function submitSigningOnce(
         );
       }, database);
       signingStatePersisted = true;
-      await deleteReplacedRevision(replacedRevisionKey, storageService);
+      if (replacedRevisionKey)
+        await deleteRetiredFile(replacedRevisionKey, database, storageService);
       return {
         envelopeId: context.envelope.id,
         redirectPath: `/sign/${encodeURIComponent(token)}`,
@@ -3716,7 +3710,8 @@ async function submitSigningOnce(
         }
       }, database);
       signingStatePersisted = true;
-      await deleteReplacedRevision(replacedRevisionKey, storageService);
+      if (replacedRevisionKey)
+        await deleteRetiredFile(replacedRevisionKey, database, storageService);
 
       // Nobody to invite while others in this step are still signing. In
       // an embedded envelope nobody is emailed: the app starts the next
@@ -3908,7 +3903,8 @@ async function submitSigningOnce(
         );
       }, database);
       signingStatePersisted = true;
-      await deleteReplacedRevision(replacedRevisionKey, storageService);
+      if (replacedRevisionKey)
+        await deleteRetiredFile(replacedRevisionKey, database, storageService);
       return signingSubmitResponseSchema.parse({
         envelopeId: context.envelope.id,
         redirectPath: doneRedirectPath,
@@ -4107,7 +4103,8 @@ async function submitSigningOnce(
         return files.files;
       }, database);
       signingStatePersisted = true;
-      await deleteReplacedRevision(replacedRevisionKey, storageService);
+      if (replacedRevisionKey)
+        await deleteRetiredFile(replacedRevisionKey, database, storageService);
     } catch (error) {
       await discardUnpublishedFinalizationOutputs(
         context.envelope.id,

@@ -35,7 +35,11 @@ import { runRecoveryJobs } from "./recovery/worker.ts";
 import { completeReadOnlyReviewForToken } from "./signing.ts";
 import { getSenderEnvelopeDownload } from "./downloads.ts";
 import { runEnvelopeSchedule } from "./envelope-schedule.ts";
-import { AccountPurgeDeferredError, runRetentionSweep } from "./retention.ts";
+import {
+  AccountPurgeDeferredError,
+  deleteEnvelopesAndFiles,
+  runRetentionSweep,
+} from "./retention.ts";
 import { invalidateSettingsCache } from "./settings.ts";
 import { type EmailService } from "./services/email.ts";
 import { verifyAuditChain } from "./services/audit.ts";
@@ -683,10 +687,19 @@ test("a signer who does not finish at the provider can try again", async () => {
 
   const token = await linkFor(draft.riley.id);
 
+  let cancelledKey = "";
   standIns.state.signerCancels = true;
 
   try {
     const cancelled = await signAtProvider(token, draft.riley);
+    cancelledKey = String(
+      (
+        await database.query(
+          "select revision_key from provider_signing_sessions where id=$1",
+          [cancelled.query.get("state")],
+        )
+      ).rows[0].revision_key,
+    );
 
     await assert.rejects(
       cancelled.finish(),
@@ -705,7 +718,8 @@ test("a signer who does not finish at the provider can try again", async () => {
   );
 
   assert.deepEqual(await sessionStates(draft.envelopeId), ["failed"]);
-  assert.equal(await stored(failed.rows[0]!.revision_key), false);
+  assert.equal(failed.rows[0]!.revision_key, "");
+  assert.equal(await stored(cancelledKey), false);
 
   const signer = await database.query<{ status: string }>(
     `select status from signers where id = $1`,
@@ -1008,11 +1022,17 @@ test("a revision the cleanup cannot delete is tried again, and the current one i
     storageService: failingStorage,
   });
 
-  // Ended, but the revision and the key that finds it are both kept.
+  // The failed write leaves its durable deletion ticket after retiring the session pointer.
   assert.equal((await sessionRow(abandonedId)).state, "failed");
+  assert.equal((await sessionRow(abandonedId)).revision_key, "");
   assert.equal(
-    (await sessionRow(abandonedId)).revision_key,
-    abandonedBefore.revision_key,
+    (
+      await database.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [abandonedBefore.revision_key],
+      )
+    ).rowCount,
+    1,
   );
   assert.equal(await stored(abandonedBefore.revision_key), true);
 
@@ -1022,27 +1042,38 @@ test("a revision the cleanup cannot delete is tried again, and the current one i
   assert.equal(await stored(abandonedBefore.revision_key), false);
 
   // Riley and Casey sign. Riley's revision is deleted once Casey's replaces
-  // it; here that delete is taken to have failed, so the file is back.
+  // it. A real deletion outage leaves a retry for the sweep.
   const riley = await signAtProvider(rileyToken, draft.riley);
 
   await riley.finish();
 
   const rileyRevision = await sessionRow(riley.query.get("state") ?? "");
-  const rileyBytes = (
-    await storageService.getObject(rileyRevision.revision_key)
-  ).body;
   const casey = await signAtProvider(
     await linkFor(draft.casey.id),
     draft.casey,
   );
 
-  await casey.finish();
-  await storageService.putObject({
-    body: rileyBytes,
-    contentType: "application/pdf",
-    key: rileyRevision.revision_key,
+  await resumeProviderSigning(casey.query.get("state") ?? "", casey.query, {
+    database,
+    verifiedMethodsFor: () => [],
+    storageService: {
+      ...storageService,
+      async deleteObject(key) {
+        if (key === rileyRevision.revision_key)
+          throw new Error("replacement cleanup unavailable");
+        await storageService.deleteObject(key);
+      },
+    },
   });
-
+  assert.equal(
+    (
+      await database.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [rileyRevision.revision_key],
+      )
+    ).rowCount,
+    1,
+  );
   const caseyRevision = await sessionRow(casey.query.get("state") ?? "");
 
   await runRetentionSweep({ database, now: expiresAt, storageService });
@@ -1928,3 +1959,107 @@ for (const reviewer of [true, false]) {
     }
   });
 }
+
+test("provider startup records its revision before a PUT with a lost acknowledgement", async () => {
+  const draft = await createDraft();
+  await send(draft, "advanced");
+  const token = await linkFor(draft.riley.id);
+  standIns.setSigner(certificateFor(draft.riley.name));
+  let revision = "";
+  let registered = false;
+  await assert.rejects(
+    startProviderSigning(token, submissionFor(draft.riley), {
+      database,
+      storageService: {
+        ...storageService,
+        async putObject(input) {
+          revision = input.key;
+          registered = !!(
+            await database.query(
+              "select 1 from draft_storage_cleanup where $1=any(storage_keys)",
+              [revision],
+            )
+          ).rowCount;
+          await storageService.putObject(input);
+          throw new Error("lost provider PUT acknowledgement");
+        },
+        async deleteObject() {
+          throw new Error("cleanup offline");
+        },
+      },
+    }),
+    /lost provider PUT/,
+  );
+  assert.ok(revision);
+  assert.equal(registered, true);
+  assert.equal(
+    (
+      await database.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [revision],
+      )
+    ).rowCount,
+    1,
+  );
+  await runRetentionSweep({ database, storageService });
+  assert.equal(await stored(revision), false);
+});
+
+test("replacing a provider session preserves its prepared revision if a template owns it", async () => {
+  const draft = await createDraft();
+  await send(draft, "advanced");
+  const token = await linkFor(draft.riley.id);
+  const first = await signAtProvider(token, draft.riley);
+  const { rows } = await database.query(
+    "select revision_key from provider_signing_sessions where id=$1",
+    [first.query.get("state")],
+  );
+  const key = String(rows[0].revision_key);
+  await database.query(
+    `insert into templates(id,user_id,name,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,roles,fields)
+    values($1,$2,'Shared',$3,'shared.pdf',1,1,'[{"id":"r","name":"Signer"}]','[]')`,
+    [randomUUID(), draft.userId, key],
+  );
+  await signAtProvider(token, draft.riley);
+  assert.equal(await stored(key), true);
+});
+
+test("envelope purge drains a paused provider startup PUT before retiring its revision", async () => {
+  const draft = await createDraft();
+  await send(draft, "advanced");
+  const token = await linkFor(draft.riley.id);
+  standIns.setSigner(certificateFor(draft.riley.name));
+  const inPut = Promise.withResolvers<string>();
+  const resume = Promise.withResolvers<void>();
+  const start = startProviderSigning(token, submissionFor(draft.riley), {
+    database,
+    storageService: {
+      ...storageService,
+      async putObject(input) {
+        inPut.resolve(input.key);
+        await resume.promise;
+        return storageService.putObject(input);
+      },
+    },
+  });
+  const key = await inPut.promise;
+  let purge: Promise<number> | undefined;
+  try {
+    await assert.rejects(
+      database.query("select id from envelopes where id=$1 for update nowait", [
+        draft.envelopeId,
+      ]),
+      { code: "55P03" },
+    );
+    purge = deleteEnvelopesAndFiles(
+      [draft.envelopeId],
+      database,
+      storageService,
+    );
+  } finally {
+    resume.resolve();
+    await start;
+  }
+  assert.equal(await purge, 1);
+  assert.equal(await stored(key), false);
+});
