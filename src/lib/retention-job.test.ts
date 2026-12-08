@@ -396,6 +396,23 @@ function createFakeRetentionPool(
     }
 
     if (
+      sql ===
+      "SELECT signed_pdf_key,evidence_key FROM envelopes WHERE id=$1 FOR NO KEY UPDATE"
+    ) {
+      const row = state.envelopes.find((envelope) => envelope.id === values[0]);
+      return queryResult(
+        row
+          ? [
+              {
+                signed_pdf_key: row.signedPdfKey,
+                evidence_key: row.evidenceKey,
+              },
+            ]
+          : [],
+      );
+    }
+
+    if (
       sql === "SELECT id FROM envelopes WHERE user_id = $1 FOR NO KEY UPDATE"
     ) {
       const rows = state.envelopes

@@ -22,6 +22,7 @@ import {
   buildEnvelopeThumbnailKey,
   getRecipientCertificateKey,
   parseFinalizationAttemptKey,
+  parseFixedFinalizationKey,
 } from "./services/storage-keys.ts";
 import {
   createStorageService,
@@ -1426,6 +1427,40 @@ export async function deletePendingFile(
   storageService: StorageService,
 ): Promise<boolean> {
   try {
+    const fixed = parseFixedFinalizationKey(key);
+    if (fixed) {
+      // A retry may already have read this name from the deletion queue
+      // when another signer claims it. Hold the publisher's envelope lock
+      // through both the ownership check and any external delete.
+      const remove = async (tx: DbExecutor) => {
+        const envelope = await queryOne<{
+          signed_pdf_key: string | null;
+          evidence_key: string | null;
+        }>(
+          tx,
+          "SELECT signed_pdf_key,evidence_key FROM envelopes WHERE id=$1 FOR NO KEY UPDATE",
+          [fixed.envelopeId],
+        );
+        const published =
+          envelope &&
+          (envelope.signed_pdf_key === key ||
+            envelope.evidence_key === fixed.internalKey ||
+            (await queryOne(
+              tx,
+              `SELECT id FROM envelope_documents WHERE envelope_id=$1
+            AND (signed_pdf_key=$2 OR evidence_key=$3) LIMIT 1`,
+              [fixed.envelopeId, key, fixed.internalKey],
+            )));
+        if (!published) await storageService.deleteObject(key);
+        await tx.query(
+          "DELETE FROM pending_file_deletions WHERE storage_key = $1",
+          [key],
+        );
+      };
+      if (isPool(database)) await withTransaction(remove, database);
+      else await remove(database);
+      return true;
+    }
     const attempt = parseFinalizationAttemptKey(key);
     if (attempt) {
       // The manifest is removed in the same commit that publishes pointers.

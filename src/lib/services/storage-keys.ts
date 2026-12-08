@@ -176,6 +176,19 @@ export function buildFinalizationAttemptKeys(
   };
 }
 
+/** Synchronous publication can reuse these fixed names after a rollback. */
+export function parseFixedFinalizationKey(key: string) {
+  const match =
+    /^users\/[^/]+\/envelopes\/([^/]+)(?:\/documents\/[A-Za-z0-9_-]+)?\/(?:final\.pdf|certificates\/(?:internal|recipient)\.pdf)$/.exec(
+      key,
+    );
+  if (!match) return null;
+  return {
+    envelopeId: match[1],
+    internalKey: key.replace(/\/recipient\.pdf$/, "/internal.pdf"),
+  };
+}
+
 /** The envelope and lease owning an immutable finalization output. */
 export function parseFinalizationAttemptKey(key: string) {
   const match =

@@ -20,6 +20,7 @@ import { enqueueEmail } from "./recovery/email.ts";
 import { tryDeliverWorkflowEmails } from "./recovery/workflow-email.ts";
 import { type Branding } from "./branding.ts";
 import { readBrandLogo } from "./brand-logo.ts";
+import { deletePendingFile, queueFileDeletions } from "./retention.ts";
 import { removeUnclaimedEnvelopeCertificates } from "./certificate-cleanup.ts";
 import {
   type DbExecutor,
@@ -3366,6 +3367,17 @@ async function submitSigningOnce(
     }
   }
 
+  async function discardUnpublishedFiles(keys: readonly string[]) {
+    await queueFileDeletions(
+      context.envelope.id,
+      keys,
+      Math.floor(Date.now() / 1000),
+      database,
+    );
+    for (const key of keys)
+      await deletePendingFile(key, database, storageService);
+  }
+
   let signingStatePersisted = false;
 
   try {
@@ -4045,24 +4057,7 @@ async function submitSigningOnce(
       signingStatePersisted = true;
       await deleteReplacedRevision(replacedRevisionKey, storageService);
     } catch (error) {
-      if (storedArtifactKeys.length) {
-        // A lost COMMIT response or another submission may already have
-        // published these fixed names. Check under the same envelope lock.
-        await withTransaction(async (tx) => {
-          const row = await queryOne<{ status: string }>(
-            tx,
-            "SELECT status FROM envelopes WHERE id=$1 FOR NO KEY UPDATE",
-            [context.envelope.id],
-          );
-          if (row?.status !== "completed") {
-            await Promise.all(
-              storedArtifactKeys.map((key) =>
-                storageService.deleteObject(key).catch(() => undefined),
-              ),
-            );
-          }
-        }, database);
-      }
+      await discardUnpublishedFiles(storedArtifactKeys);
 
       throw error;
     }
@@ -4096,7 +4091,7 @@ async function submitSigningOnce(
   } catch (error) {
     if (!signingStatePersisted) {
       let unusedKeys = drawnSignatureUploads.map((upload) => upload.imageKey);
-      if (durable && unusedKeys.length) {
+      if (unusedKeys.length) {
         // A lost COMMIT response can leave these exact images referenced by
         // an accepted signature. If the outcome cannot be read, keep them.
         unusedKeys = await withTransaction(async (tx) => {
@@ -4113,11 +4108,7 @@ async function submitSigningOnce(
           return unusedKeys.filter((key) => !retained.has(key));
         }, database).catch(() => []);
       }
-      await Promise.all(
-        unusedKeys.map((key) =>
-          storageService.deleteObject(key).catch(() => undefined),
-        ),
-      );
+      await discardUnpublishedFiles(unusedKeys);
     }
 
     throw error;

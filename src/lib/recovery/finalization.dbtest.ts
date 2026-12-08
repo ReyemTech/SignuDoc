@@ -10,7 +10,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { PDFDocument } from "pdf-lib";
 
-import { afterStatement, openTestDatabase } from "../db/test-database.ts";
+import {
+  afterStatement,
+  openTestDatabase,
+  waitUntilBlockedBy,
+} from "../db/test-database.ts";
 import type { DbPool } from "../db/connection.ts";
 import {
   runRetentionSweep,
@@ -800,6 +804,147 @@ for (const changed of ["original", "image"]) {
     for (const row of abandoned.rows) keys.add(row.storage_key);
   });
 }
+
+test("a lost synchronous commit acknowledgment retains the accepted drawn signature", async (t) => {
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  t.after(() => {
+    process.env.DURABLE_JOBS_ENABLED = "true";
+  });
+  const f = await fixture();
+  let published = false;
+  const lostAck = afterStatement(
+    database,
+    (sql) => {
+      if (/UPDATE envelopes\s+SET\s+status = 'completed'/.test(sql))
+        published = true;
+      return published && sql === "COMMIT";
+    },
+    async () => {
+      published = false;
+      throw new Error("lost synchronous commit acknowledgment");
+    },
+  );
+  await assert.rejects(
+    submitSigningForToken(f.token, f.submission, {
+      database: lostAck,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+    }),
+    /lost synchronous commit acknowledgment/,
+  );
+  const row = (
+    await database.query(
+      `SELECT e.status,f.image_key FROM envelopes e JOIN fields f ON e.id=f.envelope_id WHERE e.id=$1`,
+      [f.envelopeId],
+    )
+  ).rows[0];
+  for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+    keys.add(key);
+  assert.equal(row.status, "completed");
+  assert.ok(row.image_key);
+  assert.deepEqual(
+    Buffer.from((await storage.getObject(row.image_key)).body),
+    Buffer.from(png, "base64"),
+  );
+});
+
+test("synchronous rollback queues failed deletions and a later publication protects its fixed keys", async (t) => {
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  t.after(() => {
+    process.env.DURABLE_JOBS_ENABLED = "true";
+  });
+  const f = await fixture();
+  const failing = afterStatement(
+    database,
+    (sql) => /UPDATE envelopes\s+SET\s+status = 'completed'/.test(sql),
+    async () => {
+      throw new Error("rollback synchronous publication");
+    },
+  );
+  const written = new Set<string>();
+  await assert.rejects(
+    submitSigningForToken(f.token, f.submission, {
+      database: failing,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+      storageService: {
+        ...storage,
+        async putObject(input) {
+          written.add(input.key);
+          keys.add(input.key);
+          return storage.putObject(input);
+        },
+        async deleteObject() {
+          throw new Error("fixture delete unavailable");
+        },
+      },
+    }),
+    /rollback synchronous publication/,
+  );
+  assert.equal(written.size, 4);
+  const queued = (
+    await database.query(
+      "SELECT storage_key FROM pending_file_deletions WHERE envelope_id=$1",
+      [f.envelopeId],
+    )
+  ).rows.map((r) => r.storage_key);
+  assert.deepEqual(new Set(queued), written);
+  // The sweeper must acquire the same lock as a publisher before even
+  // starting its DELETE. A pre-publication snapshot would be unsafe here.
+  const writer = await database.connect();
+  const fixed = queued.find((key) => key.endsWith("/final.pdf"))!;
+  let sweep: Promise<boolean> | undefined;
+  try {
+    await writer.query("BEGIN");
+    await writer.query(
+      "SELECT id FROM envelopes WHERE id=$1 FOR NO KEY UPDATE",
+      [f.envelopeId],
+    );
+    sweep = deletePendingFile(fixed, database, storage);
+    await waitUntilBlockedBy(database, writer);
+  } finally {
+    await writer.query("ROLLBACK");
+    writer.release();
+    await sweep;
+  }
+  assert.equal((await storage.headObject(fixed)).exists, false);
+  await submitSigningForToken(f.token, f.submission, {
+    database,
+    verifiedMethods: ["account"],
+    verifyPassword: async () => true,
+  });
+  for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+    keys.add(key);
+  const live = (
+    await database.query(
+      "SELECT signed_pdf_key,signed_pdf_sha256,evidence_key,evidence_sha256,recipient_evidence_sha256 FROM envelopes WHERE id=$1",
+      [f.envelopeId],
+    )
+  ).rows[0];
+  for (const key of written) await deletePendingFile(key, database, storage);
+  for (const [key, hash] of [
+    [live.signed_pdf_key, live.signed_pdf_sha256],
+    [live.evidence_key, live.evidence_sha256],
+    [
+      getRecipientCertificateKey(live.evidence_key),
+      live.recipient_evidence_sha256,
+    ],
+  ]) {
+    assert.equal(sha256Hex((await storage.getObject(key)).body), hash);
+  }
+  for (const key of written)
+    if (key.endsWith(".png"))
+      assert.equal((await storage.headObject(key)).exists, false);
+  assert.equal(
+    (
+      await database.query(
+        "SELECT 1 FROM pending_file_deletions WHERE envelope_id=$1",
+        [f.envelopeId],
+      )
+    ).rowCount,
+    0,
+  );
+});
 
 test("ambiguous acceptance keeps the bound drawn image and a publication rollback keeps only accepted state", async () => {
   const f = await fixture();
