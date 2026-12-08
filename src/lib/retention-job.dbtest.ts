@@ -8,7 +8,12 @@ import { after, before, test } from "node:test";
 
 import type pg from "pg";
 
-import { openTestDatabase } from "./db/test-database.ts";
+import { afterStatement, openTestDatabase } from "./db/test-database.ts";
+import {
+  deletePendingFile,
+  queueFileDeletions,
+  queueRetiredEnvelopeFiles,
+} from "./retention.ts";
 import {
   RETENTION_ADVISORY_LOCK_ID,
   retentionJobFailed,
@@ -523,4 +528,85 @@ test("a retried deletion preserves a source claimed since the original purge", a
   await run("authorized");
   assert.equal((await storageService.headObject(sourcePdfKey)).exists, true);
   assert.deepEqual(await pendingRowsForKeys([sourcePdfKey]), []);
+});
+
+test("ordinary cleanup fences another owner attaching a key during storage DELETE", async () => {
+  const owner = await createUser();
+  const template = await createTemplateWithPdf(owner);
+  const key = "retired/" + randomUUID() + ".pdf";
+  await storageService.putObject({
+    key,
+    body: new Uint8Array([1]),
+    contentType: "application/pdf",
+  });
+  await queueFileDeletions("retired", [key], 1, database);
+  let attachError: unknown;
+  const done = await deletePendingFile(key, database, {
+    ...storageService,
+    async deleteObject(deleting) {
+      try {
+        await database.query(
+          "update templates set source_pdf_key=$1 where id=$2",
+          [key, template.id],
+        );
+      } catch (error) {
+        attachError = error;
+      }
+      await storageService.deleteObject(deleting);
+    },
+  });
+  assert.equal(done, true);
+  assert.equal((attachError as { code?: string })?.code, "40001");
+  assert.equal(
+    (
+      await database.query("select source_pdf_key from templates where id=$1", [
+        template.id,
+      ])
+    ).rows[0].source_pdf_key,
+    template.sourcePdfKey,
+  );
+});
+
+test("acknowledging an old retry cannot erase the last owner's new deletion", async () => {
+  const owner = await createUser();
+  const template = await createTemplateWithPdf(owner);
+  const key = template.sourcePdfKey;
+  await queueFileDeletions("old", [key], 1, database);
+  const checked = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const sweeper = afterStatement(
+    database,
+    (sql) =>
+      sql.includes("SELECT key FROM unnest") && sql.includes("FROM templates"),
+    async () => {
+      checked.resolve();
+      await resume.promise;
+    },
+  );
+  const cleanup = deletePendingFile(key, sweeper, storageService);
+  await checked.promise;
+  const writer = await database.connect();
+  let retirement: Promise<unknown> | undefined;
+  try {
+    await writer.query("begin");
+    await writer.query("delete from templates where id=$1", [template.id]);
+    const { rows } = await writer.query(
+      "select pg_try_advisory_xact_lock(hashtextextended($1,37)) as available",
+      [key],
+    );
+    assert.equal(rows[0].available, false);
+    retirement = queueRetiredEnvelopeFiles("last", [key], 2, writer);
+    resume.resolve();
+    assert.equal(await cleanup, true);
+    await retirement;
+    await writer.query("commit");
+  } finally {
+    resume.resolve();
+    await cleanup;
+    await writer.query("rollback");
+    writer.release();
+  }
+  assert.deepEqual(await pendingRowsForKeys([key]), [key]);
+  assert.equal(await deletePendingFile(key, database, storageService), true);
+  assert.equal((await storageService.headObject(key)).exists, false);
 });

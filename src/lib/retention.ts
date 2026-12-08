@@ -1548,68 +1548,36 @@ export async function deletePendingFile(
 ): Promise<boolean> {
   try {
     const fixed = parseFixedFinalizationKey(key);
-    if (fixed) {
-      // A retry may already have read this name from the deletion queue
-      // when another signer claims it. Hold the publisher's envelope lock
-      // through both the ownership check and any external delete.
-      const remove = async (tx: DbExecutor) => {
-        const envelope = await lockOutputEnvelope(tx, fixed.envelopeId);
-        // A second sweeper may have handled this queued name while we waited.
-        if (
-          queue === "pending_finalization_output_deletions" &&
-          !(await queryOne(
-            tx,
-            "SELECT 1 FROM pending_finalization_output_deletions WHERE storage_key=$1 FOR UPDATE",
-            [key],
-          ))
-        )
-          return;
-        if (!(await isPublishedOutput(tx, envelope, key, fixed)))
-          await storageService.deleteObject(key);
-        await tx.query(`DELETE FROM ${queue} WHERE storage_key = $1`, [key]);
-      };
-      if (isPool(database)) await withTransaction(remove, database);
-      else await remove(database);
-      return true;
-    }
-    if (queue === "pending_finalization_output_deletions")
+    if (!fixed && queue === "pending_finalization_output_deletions")
       throw new Error("Unexpected key in finalization output cleanup queue");
-    const attempt = parseFinalizationAttemptKey(key);
-    if (attempt) {
-      // The manifest is removed in the same commit that publishes pointers.
-      // A single snapshot sees the active manifest or the published result.
-      // An abandoned lease can never re-acquire its immutable names.
-      const held = await queryOne(
-        database,
-        `SELECT 1 FROM envelopes WHERE id = $1
-          AND (signed_pdf_key = $2 OR evidence_key = $3)
-        UNION ALL
-        SELECT 1 FROM envelope_documents WHERE signed_pdf_key=$2 OR evidence_key=$3
-        UNION ALL
-        SELECT 1 FROM finalization_document_checkpoints WHERE $2=ANY(storage_keys)
-        UNION ALL
-        SELECT 1 FROM finalization_attempts WHERE lease_token = $4 AND $2 = ANY(storage_keys)
-        LIMIT 1`,
-        [attempt.envelopeId, key, attempt.internalKey, attempt.leaseToken],
+    const remove = async (tx: DbExecutor) => {
+      // Match publication's envelope-before-storage lock order. Other owners
+      // (including templates and restored rows) attach through the key lock.
+      if (fixed) await lockOutputEnvelope(tx, fixed.envelopeId);
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 37))", [
+        key,
+      ]);
+      const ticket = await queryOne(
+        tx,
+        `SELECT 1 FROM ${queue} WHERE storage_key=$1 FOR UPDATE`,
+        [key],
       );
-      if (held) {
-        await database.query(
-          "UPDATE pending_file_deletions SET last_tried_at = $2 WHERE storage_key = $1",
+      if (!ticket) return true;
+      const held = (await referencedStorageKeys(tx, [key])).has(key);
+      if (held && parseFinalizationAttemptKey(key)) {
+        await tx.query(
+          `UPDATE ${queue} SET last_tried_at = $2 WHERE storage_key = $1`,
           [key, getCurrentUnixTimestamp()],
         );
         return false;
       }
-    }
-    // A restore can attach a previously retired key to another record while
-    // storage is down. Its new owner takes responsibility for eventual cleanup.
-    if (!(await referencedStorageKeys(database, [key])).has(key))
-      await storageService.deleteObject(key);
-    await database.query(
-      `DELETE FROM pending_file_deletions WHERE storage_key = $1`,
-      [key],
-    );
-
-    return true;
+      if (!held) await storageService.deleteObject(key);
+      await tx.query(`DELETE FROM ${queue} WHERE storage_key = $1`, [key]);
+      return true;
+    };
+    return isPool(database)
+      ? await withTransaction(remove, database)
+      : await remove(database);
   } catch (error) {
     console.error(
       `Failed to delete stored file ${key}; it stays queued for the next cleanup:`,

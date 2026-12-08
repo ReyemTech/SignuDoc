@@ -170,11 +170,16 @@ function createFakeRetentionPool(
 
     if (
       sql ===
-      "SELECT 1 FROM pending_finalization_output_deletions WHERE storage_key=$1 FOR UPDATE"
+        "SELECT 1 FROM pending_finalization_output_deletions WHERE storage_key=$1 FOR UPDATE" ||
+      sql ===
+        "SELECT 1 FROM pending_file_deletions WHERE storage_key=$1 FOR UPDATE"
     ) {
       return queryResult(
         state.pendingFileDeletions.filter(
-          (row) => row.storageKey === values[0] && row.guarded,
+          (row) =>
+            row.storageKey === values[0] &&
+            Boolean(row.guarded) ===
+              sql.includes("pending_finalization_output_deletions"),
         ),
       );
     }
