@@ -45,6 +45,18 @@ const nextConfig: NextConfig = {
       "./node_modules/harfbuzzjs/dist/harfbuzz-subset.wasm",
     ],
   },
+  // Upload route modules are not runtime dependencies of signing functions.
+  // Keep their source files out of the traced PDF/signing bundles.
+  outputFileTracingExcludes: {
+    "/sign/**": [
+      "./src/app/api/uploads/route.ts",
+      "./src/app/api/v1/uploads/route.ts",
+    ],
+    "/api/signing/**": [
+      "./src/app/api/uploads/route.ts",
+      "./src/app/api/v1/uploads/route.ts",
+    ],
+  },
 };
 
 export default nextConfig;
