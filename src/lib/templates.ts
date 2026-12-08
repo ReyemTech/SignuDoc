@@ -1,4 +1,4 @@
-import { unreferencedRetiredKeys } from "./retention.ts";
+import { deleteRetiredFile, queueRetiredEnvelopeFiles } from "./retention.ts";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -746,27 +746,20 @@ export async function deleteTemplate(
     storageService = createStorageService(),
   }: TemplateOptions = {},
 ): Promise<void> {
-  await withTransaction(async (tx) => {
+  const keys = await withTransaction(async (tx) => {
     const template = await queryOne<{ sourcePdfKey: string }>(
       tx,
       'DELETE FROM templates WHERE id=$1 AND user_id=$2 RETURNING source_pdf_key AS "sourcePdfKey"',
       [templateId, userId],
     );
     if (!template) throw new TemplateError("Template not found.", 404);
-    const keys = await unreferencedRetiredKeys(tx, [template.sourcePdfKey]);
-    if (!keys.length) return;
-    // A storage outage rolls the row deletion back so the sender can retry.
-    try {
-      await storageService.deleteObject(template.sourcePdfKey);
-    } catch (error) {
-      console.error(
-        `Failed to delete the document of template ${templateId}:`,
-        error,
-      );
-      throw new TemplateError(
-        "The template's document could not be deleted, so the template was kept. Try again in a moment.",
-        503,
-      );
-    }
+    return queueRetiredEnvelopeFiles(
+      `template:${templateId}`,
+      [template.sourcePdfKey],
+      Math.floor(Date.now() / 1000),
+      tx,
+    );
   }, database);
+  for (const key of keys)
+    await deleteRetiredFile(key, database, storageService);
 }
