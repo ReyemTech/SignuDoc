@@ -12,6 +12,7 @@ import { tryDeliverWorkflowEmails } from "./recovery/workflow-email.ts";
 import { describeFilesToKeep, keepPronoun } from "./files-to-keep.ts";
 import {
   type DbExecutor,
+  type DbPool,
   getDb,
   queryMany,
   queryOne,
@@ -1417,6 +1418,76 @@ export async function queueFileDeletions(
   );
 }
 
+type PublishedOutputKeys = {
+  signed_pdf_key: string | null;
+  evidence_key: string | null;
+};
+
+function lockOutputEnvelope(tx: DbExecutor, envelopeId: string) {
+  return queryOne<PublishedOutputKeys>(
+    tx,
+    "SELECT signed_pdf_key,evidence_key FROM envelopes WHERE id=$1 FOR NO KEY UPDATE",
+    [envelopeId],
+  );
+}
+
+async function isPublishedOutput(
+  tx: DbExecutor,
+  envelope: PublishedOutputKeys | null,
+  key: string,
+  fixed: NonNullable<ReturnType<typeof parseFixedFinalizationKey>>,
+) {
+  if (!envelope) return false;
+  if (
+    envelope.signed_pdf_key === key ||
+    envelope.evidence_key === fixed.internalKey
+  )
+    return true;
+  const document = await queryOne(
+    tx,
+    `SELECT id FROM envelope_documents WHERE envelope_id=$1
+      AND (signed_pdf_key=$2 OR evidence_key=$3) LIMIT 1`,
+    [fixed.envelopeId, key, fixed.internalKey],
+  );
+  return document !== null;
+}
+
+/** An ambiguous COMMIT may already have published some or all of these names. */
+export async function discardUnpublishedFinalizationOutputs(
+  envelopeId: string,
+  keys: readonly string[],
+  database: DbPool,
+  storageService: StorageService,
+) {
+  if (!keys.length) return;
+  const queued = await withTransaction(async (tx) => {
+    const envelope = await lockOutputEnvelope(tx, envelopeId);
+    const abandoned: string[] = [];
+    for (const key of keys) {
+      const fixed = parseFixedFinalizationKey(key);
+      if (!fixed || fixed.envelopeId !== envelopeId)
+        throw new Error("Unrecognized synchronous finalization output");
+      if (!(await isPublishedOutput(tx, envelope, key, fixed)))
+        abandoned.push(key);
+    }
+    if (abandoned.length)
+      await tx.query(
+        `INSERT INTO pending_finalization_output_deletions (storage_key,envelope_id,queued_at)
+          SELECT key,$2,$3 FROM unnest($1::text[]) AS key
+          ON CONFLICT (storage_key) DO NOTHING`,
+        [abandoned, envelopeId, getCurrentUnixTimestamp()],
+      );
+    return abandoned;
+  }, database);
+  for (const key of queued)
+    await deletePendingFile(
+      key,
+      database,
+      storageService,
+      "pending_finalization_output_deletions",
+    );
+}
+
 /**
  * Deletes one queued file and takes it off the queue. Returns false, after
  * logging, when it could not, so it stays queued for the next cleanup.
@@ -1425,6 +1496,9 @@ export async function deletePendingFile(
   key: string,
   database: DbExecutor,
   storageService: StorageService,
+  queue:
+    | "pending_file_deletions"
+    | "pending_finalization_output_deletions" = "pending_file_deletions",
 ): Promise<boolean> {
   try {
     const fixed = parseFixedFinalizationKey(key);
@@ -1433,34 +1507,27 @@ export async function deletePendingFile(
       // when another signer claims it. Hold the publisher's envelope lock
       // through both the ownership check and any external delete.
       const remove = async (tx: DbExecutor) => {
-        const envelope = await queryOne<{
-          signed_pdf_key: string | null;
-          evidence_key: string | null;
-        }>(
-          tx,
-          "SELECT signed_pdf_key,evidence_key FROM envelopes WHERE id=$1 FOR NO KEY UPDATE",
-          [fixed.envelopeId],
-        );
-        const published =
-          envelope &&
-          (envelope.signed_pdf_key === key ||
-            envelope.evidence_key === fixed.internalKey ||
-            (await queryOne(
-              tx,
-              `SELECT id FROM envelope_documents WHERE envelope_id=$1
-            AND (signed_pdf_key=$2 OR evidence_key=$3) LIMIT 1`,
-              [fixed.envelopeId, key, fixed.internalKey],
-            )));
-        if (!published) await storageService.deleteObject(key);
-        await tx.query(
-          "DELETE FROM pending_file_deletions WHERE storage_key = $1",
-          [key],
-        );
+        const envelope = await lockOutputEnvelope(tx, fixed.envelopeId);
+        // A second sweeper may have handled this queued name while we waited.
+        if (
+          queue === "pending_finalization_output_deletions" &&
+          !(await queryOne(
+            tx,
+            "SELECT 1 FROM pending_finalization_output_deletions WHERE storage_key=$1 FOR UPDATE",
+            [key],
+          ))
+        )
+          return;
+        if (!(await isPublishedOutput(tx, envelope, key, fixed)))
+          await storageService.deleteObject(key);
+        await tx.query(`DELETE FROM ${queue} WHERE storage_key = $1`, [key]);
       };
       if (isPool(database)) await withTransaction(remove, database);
       else await remove(database);
       return true;
     }
+    if (queue === "pending_finalization_output_deletions")
+      throw new Error("Unexpected key in finalization output cleanup queue");
     const attempt = parseFinalizationAttemptKey(key);
     if (attempt) {
       // The manifest is removed in the same commit that publishes pointers.
@@ -1499,10 +1566,10 @@ export async function deletePendingFile(
     // To the back of the queue, so that files which keep failing do not
     // stop the cleanup from reaching the others.
     await database
-      .query(
-        `UPDATE pending_file_deletions SET last_tried_at = $2 WHERE storage_key = $1`,
-        [key, getCurrentUnixTimestamp()],
-      )
+      .query(`UPDATE ${queue} SET last_tried_at = $2 WHERE storage_key = $1`, [
+        key,
+        getCurrentUnixTimestamp(),
+      ])
       .catch((updateError: unknown) => {
         console.error(
           `Failed to note the failed deletion of stored file ${key}:`,
@@ -1519,11 +1586,18 @@ async function retryPendingFiles(
   storageService: StorageService,
   limit = PENDING_FILE_DELETIONS_PER_SWEEP,
 ): Promise<{ done: number; failures: string[] }> {
-  const pending = await queryMany<{ storageKey: string }>(
+  const pending = await queryMany<{
+    storageKey: string;
+    guarded: boolean;
+  }>(
     database,
     `
-      SELECT storage_key AS "storageKey"
-      FROM pending_file_deletions
+      SELECT storage_key AS "storageKey", guarded
+      FROM (
+        SELECT storage_key, queued_at, last_tried_at, false AS guarded FROM pending_file_deletions
+        UNION ALL
+        SELECT storage_key, queued_at, last_tried_at, true AS guarded FROM pending_finalization_output_deletions
+      ) AS pending
       ORDER BY last_tried_at ASC NULLS FIRST, queued_at ASC, storage_key ASC
       LIMIT $1
     `,
@@ -1532,8 +1606,11 @@ async function retryPendingFiles(
   let done = 0;
   const failures: string[] = [];
 
-  for (const { storageKey } of pending) {
-    if (await deletePendingFile(storageKey, database, storageService)) {
+  for (const { storageKey, guarded } of pending) {
+    const queue = guarded
+      ? "pending_finalization_output_deletions"
+      : "pending_file_deletions";
+    if (await deletePendingFile(storageKey, database, storageService, queue)) {
       done += 1;
     } else {
       failures.push(storageKey);

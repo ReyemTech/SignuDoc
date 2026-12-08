@@ -20,6 +20,7 @@ import {
   runRetentionSweep,
   queueFileDeletions,
   deletePendingFile,
+  deletePendingFiles,
   listEnvelopeStorageKeys,
 } from "../retention.ts";
 import { setPersonRole, findRecordKeeper } from "../people.ts";
@@ -68,6 +69,10 @@ after(async () => {
   for (const key of keys) await storage.deleteObject(key);
   await database.query(
     "DELETE FROM pending_file_deletions WHERE storage_key=ANY($1)",
+    [[...keys]],
+  );
+  await database.query(
+    "DELETE FROM pending_finalization_output_deletions WHERE storage_key=ANY($1)",
     [[...keys]],
   );
   await database.end();
@@ -848,7 +853,7 @@ test("a lost synchronous commit acknowledgment retains the accepted drawn signat
   );
 });
 
-test("synchronous rollback queues failed deletions and a later publication protects its fixed keys", async (t) => {
+test("legacy cleanup cannot see reusable outputs after synchronous rollback or a lost retry acknowledgment", async (t) => {
   process.env.DURABLE_JOBS_ENABLED = "false";
   t.after(() => {
     process.env.DURABLE_JOBS_ENABLED = "true";
@@ -888,19 +893,36 @@ test("synchronous rollback queues failed deletions and a later publication prote
       [f.envelopeId],
     )
   ).rows.map((r) => r.storage_key);
-  assert.deepEqual(new Set(queued), written);
+  const images = [...written].filter((key) => key.endsWith(".png"));
+  const outputs = [...written].filter((key) => !key.endsWith(".png"));
+  assert.deepEqual(queued, images);
+  const guardedKeys = async () =>
+    (
+      await database.query(
+        "SELECT storage_key FROM pending_finalization_output_deletions WHERE envelope_id=$1",
+        [f.envelopeId],
+      )
+    ).rows.map((r) => r.storage_key);
+  assert.deepEqual(new Set(await guardedKeys()), new Set(outputs));
   // The sweeper must acquire the same lock as a publisher before even
   // starting its DELETE. A pre-publication snapshot would be unsafe here.
   const writer = await database.connect();
-  const fixed = queued.find((key) => key.endsWith("/final.pdf"))!;
-  let sweep: Promise<boolean> | undefined;
+  const fixed = outputs.find((key) => key.endsWith("/final.pdf"))!;
+  let sweep: Promise<number> | undefined;
   try {
     await writer.query("BEGIN");
     await writer.query(
       "SELECT id FROM envelopes WHERE id=$1 FOR NO KEY UPDATE",
       [f.envelopeId],
     );
-    sweep = deletePendingFile(fixed, database, storage);
+    sweep = deletePendingFiles(database, {
+      ...storage,
+      async deleteObject(key) {
+        if (key.includes("/certificates/") || images.includes(key))
+          throw new Error("fixture deletion deferred");
+        return storage.deleteObject(key);
+      },
+    });
     await waitUntilBlockedBy(database, writer);
   } finally {
     await writer.query("ROLLBACK");
@@ -908,11 +930,58 @@ test("synchronous rollback queues failed deletions and a later publication prote
     await sweep;
   }
   assert.equal((await storage.headObject(fixed)).exists, false);
-  await submitSigningForToken(f.token, f.submission, {
+  assert.equal((await guardedKeys()).length, 2);
+  let committing = false;
+  let outputQueueWrites = 0;
+  const lostAck = afterStatement(
     database,
-    verifiedMethods: ["account"],
-    verifyPassword: async () => true,
-  });
+    (sql, values) => {
+      if (
+        sql.includes("INSERT INTO pending_finalization_output_deletions") ||
+        (sql.includes("INSERT INTO pending_file_deletions") &&
+          (values[0] as string[]).some((key) => outputs.includes(key)))
+      )
+        outputQueueWrites++;
+      if (/UPDATE envelopes\s+SET\s+status = 'completed'/.test(sql))
+        committing = true;
+      return committing && sql === "COMMIT";
+    },
+    async () => {
+      committing = false;
+      throw new Error("lost retry acknowledgment");
+    },
+  );
+  await assert.rejects(
+    submitSigningForToken(f.token, f.submission, {
+      database: lostAck,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+    }),
+    /lost retry acknowledgment/,
+  );
+  assert.equal(
+    outputQueueWrites,
+    0,
+    "already published outputs must never be queued",
+  );
+  // The old pod selects only its own table and unconditionally deletes storage.
+  const legacyRows = (
+    await database.query(
+      "SELECT storage_key FROM pending_file_deletions WHERE envelope_id=$1",
+      [f.envelopeId],
+    )
+  ).rows;
+  assert.deepEqual(
+    legacyRows.map((r) => r.storage_key),
+    images,
+  );
+  for (const { storage_key } of legacyRows) {
+    await storage.deleteObject(storage_key);
+    await database.query(
+      "DELETE FROM pending_file_deletions WHERE storage_key=$1",
+      [storage_key],
+    );
+  }
   for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
     keys.add(key);
   const live = (
@@ -921,7 +990,8 @@ test("synchronous rollback queues failed deletions and a later publication prote
       [f.envelopeId],
     )
   ).rows[0];
-  for (const key of written) await deletePendingFile(key, database, storage);
+  await deletePendingFiles(database, storage);
+  assert.deepEqual(await guardedKeys(), []);
   for (const [key, hash] of [
     [live.signed_pdf_key, live.signed_pdf_sha256],
     [live.evidence_key, live.evidence_sha256],

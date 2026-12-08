@@ -213,3 +213,79 @@ test(
     }
   },
 );
+
+test(
+  "cleanup migration moves queued live outputs and routes legacy inserts at commit",
+  {
+    skip:
+      process.env.npm_lifecycle_event === "test" &&
+      !process.env.E2E_DATABASE_URL,
+  },
+  async () => {
+    const pool = await openTestDatabase();
+    const tx = await pool.connect();
+    const schema = "migration_" + randomUUID().replaceAll("-", "");
+    const migration = await readFile(
+      new URL(
+        "./migrations/20261207152000_guarded_finalization_output_cleanup.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    try {
+      await tx.query("begin");
+      await tx.query(`create schema ${schema}`);
+      await tx.query(`set local search_path to ${schema}`);
+      await tx.query(`
+        create table envelopes (id text primary key);
+        create table pending_file_deletions (storage_key text primary key, envelope_id text, queued_at bigint, last_tried_at bigint);
+        insert into envelopes values ('live'), ('purging');
+      `);
+      const base = "users/user/envelopes/";
+      const oldLive = base + "live/final.pdf";
+      const retired = base + "retired/certificates/internal.pdf";
+      const newLive = base + "live/documents/doc-A/certificates/recipient.pdf";
+      const purging = base + "purging/documents/doc-B/final.pdf";
+      const attempt = base + "live/finalization/lease/final.pdf";
+      const insert = (key) =>
+        tx.query(
+          "insert into pending_file_deletions values ($1,$2,1234,5678)",
+          [key, key.split("/")[3]],
+        );
+      await insert(oldLive);
+      await insert(retired);
+      await tx.query(migration.replaceAll("public.", schema + "."));
+      await insert(newLive);
+      await insert(purging);
+      await insert(attempt);
+      await tx.query("delete from envelopes where id='purging'");
+      await tx.query("set constraints all immediate");
+      const rows = (
+        await tx.query(
+          "select storage_key, queued_at::int, last_tried_at::int from pending_finalization_output_deletions order by storage_key",
+        )
+      ).rows;
+      assert.deepEqual(
+        rows,
+        [newLive, oldLive].sort().map((storage_key) => ({
+          storage_key,
+          queued_at: 1234,
+          last_tried_at: 5678,
+        })),
+      );
+      const legacy = (
+        await tx.query(
+          "select storage_key from pending_file_deletions order by storage_key",
+        )
+      ).rows;
+      assert.deepEqual(
+        legacy.map((r) => r.storage_key),
+        [attempt, purging, retired].sort(),
+      );
+    } finally {
+      await tx.query("rollback");
+      tx.release();
+      await pool.end();
+    }
+  },
+);

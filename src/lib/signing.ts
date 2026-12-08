@@ -20,7 +20,11 @@ import { enqueueEmail } from "./recovery/email.ts";
 import { tryDeliverWorkflowEmails } from "./recovery/workflow-email.ts";
 import { type Branding } from "./branding.ts";
 import { readBrandLogo } from "./brand-logo.ts";
-import { deletePendingFile, queueFileDeletions } from "./retention.ts";
+import {
+  deletePendingFile,
+  discardUnpublishedFinalizationOutputs,
+  queueFileDeletions,
+} from "./retention.ts";
 import { removeUnclaimedEnvelopeCertificates } from "./certificate-cleanup.ts";
 import {
   type DbExecutor,
@@ -3367,7 +3371,7 @@ async function submitSigningOnce(
     }
   }
 
-  async function discardUnpublishedFiles(keys: readonly string[]) {
+  async function discardUnpublishedImages(keys: readonly string[]) {
     await queueFileDeletions(
       context.envelope.id,
       keys,
@@ -4057,7 +4061,12 @@ async function submitSigningOnce(
       signingStatePersisted = true;
       await deleteReplacedRevision(replacedRevisionKey, storageService);
     } catch (error) {
-      await discardUnpublishedFiles(storedArtifactKeys);
+      await discardUnpublishedFinalizationOutputs(
+        context.envelope.id,
+        storedArtifactKeys,
+        database,
+        storageService,
+      );
 
       throw error;
     }
@@ -4108,7 +4117,7 @@ async function submitSigningOnce(
           return unusedKeys.filter((key) => !retained.has(key));
         }, database).catch(() => []);
       }
-      await discardUnpublishedFiles(unusedKeys);
+      await discardUnpublishedImages(unusedKeys);
     }
 
     throw error;
