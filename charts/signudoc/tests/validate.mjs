@@ -78,6 +78,41 @@ function render(...options) {
   return renderRelease("demo", ...options);
 }
 
+// The chart's schema must accept its documented extension points and the
+// deployment values used by the package publishing workflow.
+const deploymentValues = join(chart, "../../deploy/reyemtech/workload/values.yaml");
+render("-f", deploymentValues);
+render(
+  "--set-json",
+  'config={"CUSTOM_SETTING":"value","FEATURE_FLAGS":"one,two"}',
+  "--set-json",
+  'affinity={"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":50,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app":"signudoc"}}}}]}}',
+  "--set-json",
+  'resources={"requests":{"cpu":"250m","example.com/custom":"2"},"limits":{"memory":"2Gi"}}',
+  "--set-json",
+  'ingress.annotations={"cert-manager.io/cluster-issuer":"issuer","nginx.ingress.kubernetes.io/proxy-read-timeout":"120"}',
+  "--set-json",
+  'extraEnv=[{"name":"CUSTOM","value":"yes","valueFrom":{"secretKeyRef":{"name":"custom","key":"value"}}}]',
+  "--set-json",
+  'extraVolumes=[{"name":"custom","projected":{"sources":[{"serviceAccountToken":{"path":"token"}}]}}]',
+);
+
+for (const [setting, value] of [
+  ["storage.driver", "unsupported"],
+  ["migration.mode", "unsupported"],
+  ["replicaCount", "one"],
+  ["replicaCount", "0"],
+  ["replicaCount", "-1"],
+  ["autoscaling.enabled", "not-a-boolean"],
+  ["image.pullPolicy", "sometimes"],
+]) {
+  assert.throws(
+    () => render("--set", `${setting}=${value}`),
+    /values don't meet the specifications of the schema|values fail against the schema/i,
+    `Expected schema validation to reject ${setting}=${value}`,
+  );
+}
+
 function workload(objects, kind) {
   const object = objects.find((resource) => resource.kind === kind);
   assert.ok(object, `Expected a rendered ${kind}`);
@@ -195,7 +230,9 @@ assert.throws(
   () =>
     render(
       "--set",
-      "cron.recovery.enabled=true,config.DURABLE_JOBS_ENABLED=true,extraEnv[0].name=DURABLE_JOBS_ENABLED,extraEnv[0].value=false",
+      "cron.recovery.enabled=true,extraEnv[0].name=DURABLE_JOBS_ENABLED,extraEnv[0].value=false",
+      "--set-string",
+      "config.DURABLE_JOBS_ENABLED=true",
     ),
   /DURABLE_JOBS_ENABLED is managed by the chart/,
 );
@@ -359,7 +396,9 @@ assert.ok(
 
 const scheduled = render(
   "--set",
-  "storage.driver=blob,cron.backup.enabled=true,cron.retention.enabled=true,cron.recovery.enabled=true,config.DURABLE_JOBS_ENABLED=true,cron.retention.schedule=15 2 * * *,existingSecret=deployment-env",
+  "storage.driver=blob,cron.backup.enabled=true,cron.retention.enabled=true,cron.recovery.enabled=true,cron.retention.schedule=15 2 * * *,existingSecret=deployment-env",
+  "--set-string",
+  "config.DURABLE_JOBS_ENABLED=true",
 );
 const longRelease = renderRelease(
   "production.signudoc-in-a-longer-named-namespace",
