@@ -297,6 +297,7 @@ test("signer reviews all PDFs but only completes assigned fields", async ({
       "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
       "e2e/support/signer-packet-fixture.ts",
       sender.userId,
+      "--radio-choices",
     ],
     {
       env: {
@@ -326,10 +327,27 @@ test("signer reviews all PDFs but only completes assigned fields", async ({
   await expect(page.locator("[data-signing-field-id]")).toHaveCount(0);
   for (const [index, documentId] of packet.documentIds.slice(0, 2).entries()) {
     await selector.selectOption(documentId);
-    await page.locator("[data-signing-field-id]").first().click();
+    await page.getByRole("button", { name: "Signature", exact: true }).click();
     const apply = page.getByRole("button", { name: "Apply signature" });
     if (index === 0) await apply.click();
   }
+  const finish = page.getByRole("button", { name: "Finish", exact: true });
+  await expect(
+    page.getByRole("button", {
+      name: "Go to next required field. 2 remaining.",
+    }),
+  ).toBeEnabled();
+  await selector.selectOption(packet.documentIds[0]);
+  await page.getByRole("radio", { name: "Yes" }).click();
+  await expect(finish).toBeDisabled();
+  await page
+    .getByRole("button", { name: "Go to next required field. 1 remaining." })
+    .click();
+  await expect(selector).toHaveValue(packet.documentIds[1]);
+  await page.getByRole("radio", { name: "No" }).click();
+  await expect(finish).toBeEnabled();
+  await selector.selectOption(packet.documentIds[0]);
+  await expect(page.getByRole("radio", { name: "Yes" })).toBeChecked();
   await page.getByRole("button", { name: "Finish", exact: true }).click();
   await page
     .getByRole("button", { name: "Finish signing", exact: true })

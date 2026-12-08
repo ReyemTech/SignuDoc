@@ -63,6 +63,7 @@ import { type SigningSubmission } from "@/lib/schemas/field";
 import { MAX_DECLINE_REASON_LENGTH } from "@/lib/schemas/signer";
 import {
   countAnswerableFields,
+  withRadioGroupsOnce,
   isNumberEntry,
   NUMBER_ENTRY_MESSAGE,
 } from "@/lib/field-choices";
@@ -228,7 +229,9 @@ function getRadioGroup(
     (other) =>
       other.type === "radio" &&
       (other.id === field.id ||
-        (field.groupId !== undefined && other.groupId === field.groupId)),
+        (field.groupId !== undefined &&
+          other.groupId === field.groupId &&
+          other.documentId === field.documentId)),
   );
 }
 
@@ -696,25 +699,9 @@ export function SigningLiveShell({
       window.removeEventListener("pageshow", askAgainOnReturn);
     };
   }, [hasUnsubmittedEntries]);
-  // A group of radio buttons is one question: it is listed and counted once.
-  const seenRadioGroups = new Set<string>();
-  const actionSummaryFields = record.currentSignerFields.filter((field) => {
-    if (!isActionSummaryField(field)) {
-      return false;
-    }
-
-    if (field.type !== "radio" || field.groupId === undefined) {
-      return true;
-    }
-
-    if (seenRadioGroups.has(field.groupId)) {
-      return false;
-    }
-
-    seenRadioGroups.add(field.groupId);
-
-    return true;
-  });
+  const actionSummaryFields = withRadioGroupsOnce(
+    record.currentSignerFields.filter(isActionSummaryField),
+  );
   const orderedActionFields = [...actionSummaryFields].sort(
     (left, right) =>
       documents.findIndex((d) => d.id === left.documentId) -

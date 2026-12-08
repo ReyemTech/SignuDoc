@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   fieldPlacementSchema,
   replaceFieldsResponseSchema,
+  replaceFieldsSchema,
   signingFieldSubmissionSchema,
 } from "./field.ts";
 
@@ -144,4 +145,29 @@ test("dropdown choices accept 80-code-point emoji strings and refuse lone surrog
       false,
     );
   }
+});
+
+test("radio placement groups can have different owners on different documents", () => {
+  const base = {
+    type: "radio",
+    groupId: "reused",
+    page: 1,
+    required: true,
+    x: 0.1,
+    y: 0.1,
+    width: 0.05,
+    height: 0.05,
+  };
+  const first = { ...base, documentId: "a", signerId: "first" };
+  const second = { ...base, documentId: "b", signerId: "second" };
+  assert.equal(
+    replaceFieldsSchema.safeParse({ fields: [first, second] }).success,
+    true,
+  );
+  assert.equal(
+    replaceFieldsSchema.safeParse({
+      fields: [first, { ...second, documentId: undefined }],
+    }).success,
+    false,
+  );
 });

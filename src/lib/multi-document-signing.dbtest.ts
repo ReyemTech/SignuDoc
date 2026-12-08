@@ -138,7 +138,7 @@ test("a signer completes only required fields assigned across their documents", 
 });
 
 test("a no-field signer completes a read-only review with a review_completed event and no signed event", async () => {
-  const p = await createSignerPacket(database, userId, true);
+  const p = await createSignerPacket(database, userId, { reviewerFirst: true });
   const payload = await signing.getSigningPayloadForToken(p.token, {
     database,
   });
@@ -182,7 +182,7 @@ test("a no-field signer completes a read-only review with a review_completed eve
 });
 
 test("review completion advances the same signing step exactly once", async () => {
-  const p = await createSignerPacket(database, userId, true);
+  const p = await createSignerPacket(database, userId, { reviewerFirst: true });
   const results = await Promise.allSettled(
     [1, 2].map(() =>
       signing.completeReadOnlyReviewForToken(p.token, ack, { database }),
@@ -206,5 +206,60 @@ test("review completion advances the same signing step exactly once", async () =
       )
     ).rowCount,
     1,
+  );
+});
+
+test("a simple signer must answer each document's radio question when group IDs match", async () => {
+  const packet = await createSignerPacket(database, userId, {
+    radioChoices: true,
+  });
+  await signing.recordSignerConsent(
+    packet.token,
+    { disclosureVersion: ELECTRONIC_RECORDS_DISCLOSURE_VERSION },
+    { database },
+  );
+  const signatures = packet.fieldIds.map((fieldId) => ({
+    fieldId,
+    type: "signature",
+    inputMethod: "typed",
+    value: "Packet Signer",
+  }));
+  const submit = (answers: string[]) =>
+    signing.submitSigningForToken(
+      packet.token,
+      {
+        clientTimezoneOffsetMinutes: 0,
+        fields: [
+          ...signatures,
+          ...answers.map((fieldId) => ({
+            fieldId,
+            type: "radio",
+            checked: true,
+          })),
+        ],
+      },
+      { database },
+    );
+  const answer = (doc: string, label: string) =>
+    packet.choices.find(
+      (field) => field.documentId === doc && field.label === label,
+    )!.id!;
+  const firstYes = answer(packet.documentIds[0], "Yes");
+  const firstNo = answer(packet.documentIds[0], "No");
+  const secondNo = answer(packet.documentIds[1], "No");
+  await assert.rejects(submit([firstYes]), /required/i);
+  await assert.rejects(submit([firstYes, firstNo, secondNo]), /only one/i);
+  await submit([firstYes, secondNo]);
+  assert.deepEqual(
+    (
+      await database.query(
+        "select document_id,label from fields where envelope_id=$1 and checked order by label desc",
+        [packet.envelopeId],
+      )
+    ).rows,
+    [
+      { document_id: packet.documentIds[0], label: "Yes" },
+      { document_id: packet.documentIds[1], label: "No" },
+    ],
   );
 });

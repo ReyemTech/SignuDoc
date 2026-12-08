@@ -21,7 +21,10 @@ export async function fixtureLink(database: pg.Pool, signerId: string) {
 export async function createSignerPacket(
   database: pg.Pool,
   userId: string,
-  reviewerFirst = false,
+  {
+    reviewerFirst = false,
+    radioChoices = false,
+  }: { reviewerFirst?: boolean; radioChoices?: boolean } = {},
 ) {
   const documents = await Promise.all(
     ["Agreement.pdf", "Schedule.pdf", "Notes.pdf"].map(
@@ -69,6 +72,23 @@ export async function createSignerPacket(
           width: 0.4,
           height: 0.1,
         })),
+        ...(radioChoices
+          ? documentIds.slice(0, 2).flatMap((documentId) =>
+              ["Yes", "No"].map((label, index) => ({
+                documentId,
+                signerId,
+                type: "radio",
+                groupId: "decision",
+                label,
+                page: 1,
+                required: true,
+                x: 0.1 + index * 0.15,
+                y: 0.45,
+                width: 0.035,
+                height: 0.035,
+              })),
+            )
+          : []),
         {
           documentId: documentIds[2],
           signerId: reviewerId,
@@ -95,7 +115,8 @@ export async function createSignerPacket(
     documentIds,
     signerId,
     reviewerId,
-    fieldIds: fields.filter((f) => f.signerId === signerId).map((f) => f.id!),
+    fieldIds: fields.filter((f) => f.type === "signature").map((f) => f.id!),
+    choices: fields.filter((field) => field.type === "radio"),
     token: await fixtureLink(database, reviewerFirst ? reviewerId : signerId),
   };
 }
@@ -110,7 +131,11 @@ if (
   globalThis.__signudocPgPool = database;
   try {
     console.log(
-      JSON.stringify(await createSignerPacket(database, process.argv[2])),
+      JSON.stringify(
+        await createSignerPacket(database, process.argv[2], {
+          radioChoices: process.argv.includes("--radio-choices"),
+        }),
+      ),
     );
   } finally {
     await database.end();

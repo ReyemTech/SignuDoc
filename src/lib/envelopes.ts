@@ -38,6 +38,7 @@ import {
 } from "./envelope-deadline.ts";
 import {
   countAnswerableFields,
+  withRadioGroupsOnce,
   describeChoiceFieldProblem,
   findChoiceFieldProblem,
 } from "./field-choices.ts";
@@ -1803,25 +1804,6 @@ export async function findUnreadableDropdown(
   }
 
   return null;
-}
-
-/** The fields with each group of radio buttons counted once. */
-function withRadioGroupsOnce(fields: readonly FieldRecord[]): FieldRecord[] {
-  const seenGroups = new Set<string>();
-
-  return fields.filter((field) => {
-    if (field.type !== "radio" || !field.groupId) {
-      return true;
-    }
-
-    if (seenGroups.has(field.groupId)) {
-      return false;
-    }
-
-    seenGroups.add(field.groupId);
-
-    return true;
-  });
 }
 
 function getMissingSignatureSigner(

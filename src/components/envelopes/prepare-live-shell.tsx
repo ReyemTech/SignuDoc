@@ -280,7 +280,8 @@ function isSameChoice(field: PrepareField, other: PrepareField) {
     (field.type === "radio" &&
       other.type === "radio" &&
       field.groupId !== undefined &&
-      field.groupId === other.groupId)
+      field.groupId === other.groupId &&
+      field.documentId === other.documentId)
   );
 }
 

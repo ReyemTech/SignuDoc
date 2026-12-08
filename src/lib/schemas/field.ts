@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import {
+  radioGroupKey,
   MAX_FIELD_OPTION_LENGTH,
   MAX_FIELD_OPTIONS,
   MAX_NUMBER_ENTRY_LENGTH,
@@ -151,15 +152,21 @@ export const fieldPlacementListSchema = z
       { count: number; required: boolean; signerId: string }
     >();
 
+    // Missing document IDs are allowed only when the envelope contains one PDF.
+    // A legacy placement and an explicit placement on that PDF share its groups.
+    const legacyDocumentId = fields.find(
+      (field) => field.documentId,
+    )?.documentId;
     fields.forEach((field, index) => {
       if (field.type !== "radio" || field.groupId === undefined) {
         return;
       }
 
-      const group = groups.get(field.groupId);
+      const key = radioGroupKey(field, legacyDocumentId);
+      const group = groups.get(key);
 
       if (!group) {
-        groups.set(field.groupId, {
+        groups.set(key, {
           count: 1,
           required: field.required,
           signerId: field.signerId,
