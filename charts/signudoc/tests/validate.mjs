@@ -2,12 +2,61 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const chart = fileURLToPath(new URL("../", import.meta.url));
+const readmePath = join(chart, "README.md");
+assert.ok(existsSync(readmePath), "Expected a README in the chart package");
+const readme = readFileSync(readmePath, "utf8");
+for (const [topic, pattern] of [
+  ["external PostgreSQL", /externally managed PostgreSQL/i],
+  ["operator-supplied secrets", /`existingSecret`/],
+  ["storage drivers", /`local`[\s\S]*`blob`[\s\S]*`s3`/],
+  ["ingress and TLS", /^## Ingress and TLS$/m],
+  ["migration behavior", /^## Migrations$/m],
+  ["scheduled jobs and backups", /^## Scheduled jobs and backups$/m],
+  [
+    "OCI installation",
+    /^helm install signudoc oci:\/\/ghcr\.io\/reyemtech\/charts\/signudoc/m,
+  ],
+  [
+    "OCI upgrade",
+    /^helm upgrade signudoc oci:\/\/ghcr\.io\/reyemtech\/charts\/signudoc/m,
+  ],
+]) {
+  assert.match(readme, pattern, `Expected the chart README to cover ${topic}`);
+}
+
+const chartMetadata = JSON.parse(
+  execFileSync("yq", ["-o=json", ".", join(chart, "Chart.yaml")], {
+    encoding: "utf8",
+  }),
+);
+const annotations = chartMetadata.annotations ?? {};
+assert.equal(annotations["artifacthub.io/category"], "security");
+assert.equal(annotations["artifacthub.io/license"], "MIT");
+assert.equal(annotations["artifacthub.io/prerelease"], "false");
+assert.ok(
+  chartMetadata.sources?.includes("https://github.com/ReyemTech/SignuDoc"),
+);
+const listingLinks = JSON.parse(
+  execFileSync("yq", ["-o=json", ".", "-"], {
+    input: annotations["artifacthub.io/links"] ?? "[]",
+    encoding: "utf8",
+  }),
+);
+for (const name of ["documentation", "support"]) {
+  const link = listingLinks.find((entry) => entry.name === name);
+  assert.match(
+    link?.url ?? "",
+    /^https:\/\//,
+    `Expected an Artifact Hub ${name} link`,
+  );
+}
+
 const s3 = [
   "--set",
   "storage.driver=s3,replicaCount=3,autoscaling.enabled=true",
@@ -600,12 +649,20 @@ const [appMajor, appMinor, appPatch] = packageVersion.split(".");
 const rtVersion = `${appMajor}.${appMinor}.${Number(appPatch) + 1}-rt.142`;
 const packageDirectory = mkdtempSync(join(tmpdir(), "signudoc-chart-package-"));
 try {
-  for (const [refType, refName, expected, packageMode] of [
-    ["tag", `v${packageVersion}`, packageVersion, "stable"],
-    ["branch", "main", `${packageVersion}-sha-${commit}`, "snapshot"],
-    ["branch", "main", packageVersion, "stable"],
-    ["branch", "main", rtVersion, "rt"],
-    ["tag", `v${rtVersion}`, rtVersion, "rt"],
+  for (const [refType, refName, expected, packageMode, prerelease] of [
+    ["tag", `v${packageVersion}`, packageVersion, "stable", "false"],
+    ["branch", "main", packageVersion, "stable", "false"],
+    ["branch", "main", rtVersion, "rt", "true"],
+    ["tag", `v${rtVersion}`, rtVersion, "rt", "true"],
+    [
+      "branch",
+      "feature/docs",
+      `${packageVersion}-sha-${commit}`,
+      "snapshot",
+      "true",
+    ],
+    ["branch", "main", `${packageVersion}-sha-${commit}`, "auto", "true"],
+    ["tag", `v${packageVersion}`, packageVersion, "auto", "false"],
   ]) {
     const output = execFileSync(
       "bash",
@@ -622,17 +679,18 @@ try {
     ).trim();
     assert.equal(output, expected);
     const archive = join(packageDirectory, `signudoc-${expected}.tgz`);
-    assert.equal(
-      execFileSync("helm", ["show", "chart", archive], {
+    const packagedChart = JSON.parse(
+      execFileSync("yq", ["-o=json", ".", "-"], {
+        input: execFileSync("helm", ["show", "chart", archive]),
         encoding: "utf8",
-      }).match(/^version: (.+)$/m)?.[1],
-      expected,
+      }),
     );
+    assert.equal(packagedChart.version, expected);
+    assert.equal(packagedChart.appVersion, packageVersion);
     assert.equal(
-      execFileSync("helm", ["show", "chart", archive], {
-        encoding: "utf8",
-      }).match(/^appVersion: (.+)$/m)?.[1],
-      packageVersion,
+      packagedChart.annotations?.["artifacthub.io/prerelease"],
+      prerelease,
+      `Unexpected prerelease annotation for ${refType} ${refName} in ${packageMode} mode`,
     );
     const values = execFileSync("helm", ["show", "values", archive], {
       encoding: "utf8",

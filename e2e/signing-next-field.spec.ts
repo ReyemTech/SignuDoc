@@ -6,7 +6,7 @@ import { writeSamplePdf } from "./support/sample-pdf";
 
 const SIGNER_EMAIL = "next.field@example.com";
 
-test("Next field follows incomplete signatures across pages and disables when done", async ({
+test("assigned fields navigate across pages and set the position for Next field", async ({
   browser,
   page,
 }, testInfo) => {
@@ -46,6 +46,37 @@ test("Next field follows incomplete signatures across pages and disables when do
       await expect(page.getByRole("status")).toHaveText("Saved");
     }
 
+    await page.getByRole("button", { exact: true, name: "Number" }).click();
+    const numberTarget = page.getByLabel("Place Number on page 2");
+    const numberBox = await numberTarget.boundingBox();
+
+    expect(numberBox).not.toBeNull();
+    await numberTarget.click({
+      position: { x: numberBox!.width * 0.55, y: numberBox!.height * 0.65 },
+    });
+    await expect(page.getByRole("status")).toHaveText("Saved");
+    await page
+      .getByRole("button", { exact: true, name: "Optional" })
+      .filter({ visible: true })
+      .click();
+
+    await page.getByRole("button", { exact: true, name: "Text" }).click();
+    const optionalTextTarget = page.getByLabel("Place Text on page 2");
+    const optionalTextBox = await optionalTextTarget.boundingBox();
+
+    expect(optionalTextBox).not.toBeNull();
+    await optionalTextTarget.click({
+      position: {
+        x: optionalTextBox!.width * 0.7,
+        y: optionalTextBox!.height * 0.65,
+      },
+    });
+    await expect(page.getByRole("status")).toHaveText("Saved");
+    await page
+      .getByRole("button", { exact: true, name: "Optional" })
+      .filter({ visible: true })
+      .click();
+
     await page.getByRole("button", { name: "Next →" }).click();
     await expect(page).toHaveURL(/\/review$/);
     await page.getByRole("button", { name: "Send envelope" }).click();
@@ -64,7 +95,8 @@ test("Next field follows incomplete signatures across pages and disables when do
     to: SIGNER_EMAIL,
   });
   const signerContext = await browser.newContext({
-    viewport: { height: 900, width: 1440 },
+    reducedMotion: "reduce",
+    viewport: { height: 900, width: 900 },
   });
   const signerPage = await signerContext.newPage();
 
@@ -83,50 +115,74 @@ test("Next field follows incomplete signatures across pages and disables when do
   const nextField = signerPage.getByRole("button", {
     name: /Go to next required field/,
   });
-  const firstField = signerPage.getByRole("button", {
+  const signatureField = signerPage.getByRole("button", {
     exact: true,
     name: "Signature",
   });
-
-  await expect(signerPage.getByText("Page 1 of 2")).toBeVisible();
-  await nextField.click();
-  await expect(firstField).toBeFocused();
-  await firstField.press("Enter");
-
-  const firstSignatureDialog = signerPage.getByRole("dialog", {
+  const firstFieldRow = signerPage.getByRole("button", {
+    name: /^Signature · Page 1 /,
+  });
+  const secondFieldRow = signerPage.getByRole("button", {
+    name: /^Signature · Page 2 /,
+  });
+  const optionalNumber = signerPage.getByLabel("Number");
+  const optionalNumberRow = signerPage.getByRole("button", {
+    name: /^Number · Page 2 /,
+  });
+  const signatureDialog = signerPage.getByRole("dialog", {
     name: "Add your signature",
   });
 
-  await firstSignatureDialog
-    .getByLabel("Type signature")
-    .fill("Nora Navigation");
-  await firstSignatureDialog
+  await expect(signerPage.getByText("Page 1 of 2")).toBeVisible();
+  await expect(secondFieldRow).toHaveAccessibleName(
+    /Signature · Page 2.*Required/,
+  );
+  await secondFieldRow.click();
+  await expect(signerPage.getByText("Page 2 of 2")).toBeVisible();
+  await expect(
+    signerPage
+      .getByRole("img", { name: "Rendered PDF page 2" })
+      .locator("canvas"),
+  ).toHaveCSS("opacity", "1");
+  await expect(signatureField).toBeFocused();
+  await expect(signatureField).toBeInViewport();
+  await expect(secondFieldRow).toHaveAccessibleName(/Current field/);
+  await expect(signatureDialog).toBeHidden();
+
+  await expect(nextField).toHaveAccessibleName(/2 remaining/);
+  await nextField.click();
+  await expect(signerPage.getByText("Page 1 of 2")).toBeVisible();
+  await expect(signatureField).toBeFocused();
+  await signatureField.press("Enter");
+
+  await signatureDialog.getByLabel("Type signature").fill("Nora Navigation");
+  await signatureDialog
     .getByRole("button", { name: "Apply signature" })
     .click();
-  await expect(firstField).toBeFocused();
+  await expect(signerPage.getByText("Page 1 of 2")).toBeVisible();
+  await expect(signatureField).toBeFocused();
+  await expect(firstFieldRow).toHaveAccessibleName(
+    /Signature · Page 1.*Nora Navigation.*Complete/,
+  );
+
+  for (const key of ["Enter", "Space"]) {
+    await firstFieldRow.press(key);
+    await expect(signatureField).toBeFocused();
+    await expect(signatureField).toHaveText("Nora Navigation");
+    await expect(signatureDialog).toBeHidden();
+  }
 
   await nextField.click();
   await expect(signerPage.getByText("Page 2 of 2")).toBeVisible();
-  await expect(
-    signerPage.getByRole("img", { name: "Rendered PDF page 2" }),
-  ).toBeVisible();
-  await expect
-    .poll(() =>
-      signerPage.evaluate(() =>
-        document.activeElement?.getAttribute("data-signing-field-id"),
-      ),
-    )
-    .not.toBeNull();
-
-  const secondFieldId = await signerPage.evaluate(() =>
-    document.activeElement?.getAttribute("data-signing-field-id"),
-  );
-  const secondField = signerPage.locator(
-    `[data-signing-field-id="${secondFieldId}"]`,
-  );
-
-  await expect(secondField).toBeFocused();
-  await secondField.press("Enter");
+  await expect(signatureField).toBeFocused();
+  await signatureField.press("Enter");
+  await expect(nextField).toBeDisabled();
+  await optionalNumber.fill("not a number");
+  await expect(nextField).toHaveAccessibleName(/1 remaining/);
+  await expect(optionalNumberRow).toHaveAccessibleName(/Fix this/);
+  await nextField.click();
+  await expect(optionalNumber).toBeFocused();
+  await optionalNumber.fill("");
   await expect(
     signerPage.getByText("All required fields complete"),
   ).toBeVisible();

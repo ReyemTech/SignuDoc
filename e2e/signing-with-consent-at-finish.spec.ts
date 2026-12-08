@@ -127,7 +127,9 @@ test("an administrator lets signers agree to electronic records when they finish
       .getByRole("dialog", { name: "Add your signature" })
       .getByRole("button", { name: "Apply signature" })
       .click();
-    await signerPage.getByRole("button", { name: "Finish" }).click();
+    await signerPage
+      .getByRole("button", { exact: true, name: "Finish" })
+      .click();
 
     const finish = signerPage.getByRole("dialog", { name: "Finish signing?" });
     const finishButton = finish.getByRole("button", { name: "Finish signing" });
