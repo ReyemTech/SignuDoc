@@ -710,7 +710,35 @@ export function EnvelopeDetailShell({
               </>
             ) : null}
 
-            {activeRecord.status === "completed" ? (
+            {activeRecord.status === "completed" &&
+            record.documents?.length > 1 ? (
+              <ul className="space-y-2">
+                {record.documents.map((doc) => (
+                  <li
+                    key={doc.id}
+                    className="flex flex-wrap items-baseline gap-3"
+                  >
+                    {doc.signedUrl && (
+                      <a
+                        className="font-semibold underline"
+                        href={doc.signedUrl}
+                      >
+                        {doc.filename}
+                      </a>
+                    )}
+                    {doc.certificateUrl && (
+                      <a
+                        className="text-sm underline"
+                        aria-label={`Certificate for ${doc.filename}`}
+                        href={doc.certificateUrl}
+                      >
+                        Certificate
+                      </a>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : activeRecord.status === "completed" ? (
               <>
                 <ShellButton
                   onClick={() => handleDownload("evidence")}

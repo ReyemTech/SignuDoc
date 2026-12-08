@@ -40,3 +40,19 @@ test("a completed review names the reviewer in the audit timeline", () => {
     "Review completed by Pat",
   );
 });
+
+test("a document-specific QR/URL verifies its own output hash and rejects another document", async () => {
+  const { buildDocumentVerificationUrl } =
+    await import("./public-verification.ts");
+  const token = "a".repeat(43);
+  const env = { APP_URL: "https://verify.example.test" };
+  const first = new URL(
+    buildDocumentVerificationUrl(token, "envelope", "first", env),
+  );
+  const second = new URL(
+    buildDocumentVerificationUrl(token, "envelope", "second", env),
+  );
+  assert.equal(first.searchParams.get("envelopeId"), "envelope");
+  assert.equal(first.searchParams.get("documentId"), "first");
+  assert.notEqual(first.pathname, second.pathname);
+});

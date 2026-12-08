@@ -286,6 +286,9 @@ async function createFakeDb(initial: {
       return queryResult(values.includes(envelopeId) ? [{ ...signer }] : []);
     }
 
+    if (sql.includes("from envelope_documents where envelope_id"))
+      return queryResult([]);
+
     if (sql.includes("FROM fields WHERE envelope_id IN")) {
       return queryResult(values.includes(envelopeId) ? [{ ...field }] : []);
     }

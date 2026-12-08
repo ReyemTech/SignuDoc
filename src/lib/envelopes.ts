@@ -1,3 +1,4 @@
+import { senderDocumentViews } from "./document-delivery.ts";
 import { emailSubject } from "./services/email-subject.ts";
 import { randomUUID } from "node:crypto";
 
@@ -583,6 +584,7 @@ export type EnvelopeDetailDeadline = {
 };
 
 export type EnvelopeDetailData = {
+  documents: ReturnType<typeof senderDocumentViews>;
   finalizationPending?: boolean;
   /** People who get a copy of the finished document without signing. */
   copyRecipients: readonly CopyRecipientRecord[];
@@ -2435,13 +2437,19 @@ export async function getEnvelopeDetailDataForUser(
     return null;
   }
 
-  const [signersByEnvelope, fieldsByEnvelope, auditEvents, copyRecipients] =
-    await Promise.all([
-      listSignersForEnvelopeIds([envelopeId], database),
-      listFieldsForEnvelopeIds([envelopeId], database),
-      listAuditEventsForEnvelope(envelopeId, database),
-      listCopyRecipientsForEnvelopeId(envelopeId, database),
-    ]);
+  const [
+    signersByEnvelope,
+    fieldsByEnvelope,
+    auditEvents,
+    copyRecipients,
+    documents,
+  ] = await Promise.all([
+    listSignersForEnvelopeIds([envelopeId], database),
+    listFieldsForEnvelopeIds([envelopeId], database),
+    listAuditEventsForEnvelope(envelopeId, database),
+    listCopyRecipientsForEnvelopeId(envelopeId, database),
+    listEnvelopeDocuments(database, envelopeId),
+  ]);
   const signers = signersByEnvelope.get(envelopeId) ?? [];
   const fields = fieldsByEnvelope.get(envelopeId) ?? [];
   const fieldCountsBySigner = new Map(
@@ -2543,6 +2551,12 @@ export async function getEnvelopeDetailDataForUser(
   }
 
   return {
+    documents: senderDocumentViews(
+      documents,
+      envelopeId,
+      envelope.status === "completed",
+      "browser",
+    ),
     copyRecipients,
     createdAt: envelope.createdAt,
     finalizationPending: Boolean(envelope.finalizationPending),

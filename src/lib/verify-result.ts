@@ -12,6 +12,9 @@ export type VerifyResult =
       /** People who approved or rejected instead of signing. */
       approverCount: number;
       envelopeDeleted: false;
+      documentId?: string;
+      filename?: string;
+      sha256?: string;
       envelopeId: string;
       fileKind: VerifyFileKind;
       finishedAt: number | null;
@@ -110,7 +113,7 @@ export function formatVerifyVerdict(result: VerifyResult): VerifyVerdict {
       result.approverCount
         ? ` and ${result.approverCount} approver${result.approverCount === 1 ? "" : "s"}`
         : ""
-    }. Envelope ID ${result.envelopeId}.`,
+    }. Envelope ID ${result.envelopeId}.${result.filename ? ` File: ${result.filename}. SHA-256: ${result.sha256}.` : ""}`,
     heading: `This file is unchanged. It is the ${fileLabel} this site produced for \u201c${result.title}\u201d.`,
     tone: "success",
   };

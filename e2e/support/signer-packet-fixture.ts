@@ -24,16 +24,23 @@ export async function createSignerPacket(
   {
     reviewerFirst = false,
     radioChoices = false,
-  }: { reviewerFirst?: boolean; radioChoices?: boolean } = {},
+    delivery = false,
+  }: {
+    reviewerFirst?: boolean;
+    radioChoices?: boolean;
+    delivery?: boolean;
+  } = {},
 ) {
   const documents = await Promise.all(
-    ["Agreement.pdf", "Schedule.pdf", "Notes.pdf"].map(
-      async (filename, index) => {
-        const pdf = await PDFDocument.create();
-        pdf.addPage(index === 1 ? [792, 612] : [612, 792]).drawText(filename);
-        return { filename, body: await pdf.save() };
-      },
-    ),
+    [
+      "Agreement.pdf",
+      "Schedule.pdf",
+      delivery ? "Agreement.pdf" : "Notes.pdf",
+    ].map(async (filename, index) => {
+      const pdf = await PDFDocument.create();
+      pdf.addPage(index === 1 ? [792, 612] : [612, 792]).drawText(filename);
+      return { filename, body: await pdf.save() };
+    }),
   );
   const draft = await createDraftEnvelope(
     userId,
@@ -49,7 +56,16 @@ export async function createSignerPacket(
   const saved = await replaceDraftEnvelopeSigners(
     userId,
     envelopeId,
-    { signers: reviewerFirst ? parties.reverse() : parties },
+    {
+      signers: reviewerFirst ? parties.reverse() : parties,
+      ...(delivery
+        ? {
+            copyRecipients: [
+              { name: "Watcher", email: `watcher-${userId}@example.test` },
+            ],
+          }
+        : {}),
+    },
     database,
   );
   const signerId = saved.signers.find((s) => s.name === "Packet Signer")!.id!;
@@ -133,6 +149,7 @@ if (
     console.log(
       JSON.stringify(
         await createSignerPacket(database, process.argv[2], {
+          delivery: process.argv.includes("--delivery"),
           radioChoices: process.argv.includes("--radio-choices"),
         }),
       ),

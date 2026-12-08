@@ -1,3 +1,4 @@
+import { senderDocumentViews } from "../document-delivery.ts";
 import { documentPreview } from "../envelope-documents.ts";
 import { z } from "zod";
 
@@ -44,7 +45,10 @@ export type ApiSigner = {
 };
 
 export type ApiEnvelope = {
-  documents: ReturnType<typeof documentPreview>[];
+  documents: (ReturnType<typeof documentPreview> &
+    ReturnType<typeof senderDocumentViews>[number] & {
+      downloadFilename: string;
+    })[];
   completedAt: string | null;
   copyRecipients: Array<{ email: string; id: string; name: string }>;
   createdAt: string;
@@ -73,7 +77,9 @@ export function isoTime(seconds: number | null | undefined): string | null {
 }
 
 type EnvelopeRow = {
-  documents: Parameters<typeof documentPreview>[0][];
+  documents: (Parameters<typeof documentPreview>[0] & {
+    signedPdfKey?: string | null;
+  })[];
   apiMetadata: Record<string, unknown> | null;
   delivery: "email" | "embedded";
   completedAt: number | null;
@@ -112,7 +118,7 @@ const ENVELOPE_COLUMNS = `
   e.title,
   (SELECT COALESCE(json_agg(json_build_object(
     'id', d.id, 'envelopeId', d.envelope_id, 'sourcePdfFilename', d.source_pdf_filename,
-    'pageCount', d.page_count, 'sourcePdfSizeBytes', d.source_pdf_size_bytes
+    'signedPdfKey', d.signed_pdf_key, 'pageCount', d.page_count, 'sourcePdfSizeBytes', d.source_pdf_size_bytes
   ) ORDER BY d.display_order), '[]'::json) FROM envelope_documents d WHERE d.envelope_id=e.id) AS documents,
   e.status,
   e.page_count AS "pageCount",
@@ -192,8 +198,18 @@ export function toApiEnvelope(
     row.status === "declined" ||
     row.status === "voided";
 
+  const views = senderDocumentViews(
+    row.documents,
+    row.id,
+    row.status === "completed",
+    "api",
+  );
   return {
-    documents: row.documents.map((doc) => documentPreview(doc, "api")),
+    documents: row.documents.map((doc, i) => ({
+      ...views[i],
+      downloadFilename: views[i].filename,
+      ...documentPreview(doc, "api"),
+    })),
     completedAt: isoTime(row.completedAt),
     copyRecipients: signers
       .filter((signer) => signer.role === "cc")

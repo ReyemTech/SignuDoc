@@ -51,6 +51,7 @@ import { sniffLogoContentType, type BrandLogo } from "../brand-logo.ts";
 import { buildBrandPalette, DEFAULT_BRAND_COLOR } from "../brand-color.ts";
 import {
   buildPublicVerificationUrl,
+  buildDocumentVerificationUrl,
   hashPublicVerificationToken,
 } from "../public-verification.ts";
 import {
@@ -3361,14 +3362,16 @@ export async function finalizeEnvelope(
       ? hashPublicVerificationToken(input.publicVerificationToken)
       : null,
   };
-  const url = input.publicVerificationToken
-    ? new URL(buildPublicVerificationUrl(input.publicVerificationToken, env))
+  const verificationUrl = input.publicVerificationToken
+    ? input.documentId
+      ? buildDocumentVerificationUrl(
+          input.publicVerificationToken,
+          input.envelope.id,
+          input.documentId,
+          env,
+        )
+      : buildPublicVerificationUrl(input.publicVerificationToken, env)
     : undefined;
-  if (url && input.documentId) {
-    url.searchParams.set("envelopeId", input.envelope.id);
-    url.searchParams.set("documentId", input.documentId);
-  }
-  const verificationUrl = url?.toString();
   const renderInput = {
     auditEvents: input.auditEvents,
     completedAt: generatedAt,

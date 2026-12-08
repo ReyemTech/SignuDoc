@@ -16,9 +16,7 @@ async function sha256OfFile(file: File): Promise<string> {
 }
 
 async function hasPdfSignature(file: File): Promise<boolean> {
-  const header = new Uint8Array(
-    await file.slice(0, 1024).arrayBuffer(),
-  );
+  const header = new Uint8Array(await file.slice(0, 1024).arrayBuffer());
   const marker = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
 
   for (let offset = 0; offset <= header.length - marker.length; offset += 1) {
@@ -30,7 +28,7 @@ async function hasPdfSignature(file: File): Promise<boolean> {
   return false;
 }
 
-export function VerifyForm() {
+export function VerifyForm({ expectedHash }: { expectedHash?: string } = {}) {
   const [fileName, setFileName] = useState<string | null>(null);
   const [hash, setHash] = useState<string | null>(null);
   const [answer, setAnswer] = useState<VerifyResult | null>(null);
@@ -62,6 +60,7 @@ export function VerifyForm() {
       const sha256 = await sha256OfFile(file);
 
       setHash(sha256);
+      if (expectedHash) return;
 
       const response = await fetch("/api/verify", {
         body: JSON.stringify({ sha256 }),
@@ -143,10 +142,14 @@ export function VerifyForm() {
         <span className="block text-[0.9375rem] font-bold text-(--fg)">
           {isDragActive
             ? "Drop the PDF to verify"
-            : "Choose or drop a signed PDF or audit certificate"}
+            : expectedHash
+              ? "Choose your signed PDF to compare"
+              : "Choose or drop a signed PDF or audit certificate"}
         </span>
         <span className="mt-1 block text-sm text-(--secondary)">
-          The file stays on your device. Only its SHA-256 fingerprint is sent.
+          {expectedHash
+            ? "Your file is compared on this device."
+            : "The file stays on your device. Only its SHA-256 fingerprint is sent."}
         </span>
         <input
           accept="application/pdf,.pdf"
@@ -162,6 +165,19 @@ export function VerifyForm() {
       <div aria-live="polite" className="space-y-3" role="status">
         {isChecking ? <p>Checking {fileName}...</p> : null}
         {error ? <p className="notice notice-danger">{error}</p> : null}
+        {expectedHash && hash && (
+          <p
+            className={
+              hash === expectedHash
+                ? "notice notice-success"
+                : "notice notice-danger"
+            }
+          >
+            {hash === expectedHash
+              ? "Your PDF matches this document."
+              : "Your PDF does not match this document."}
+          </p>
+        )}
         {verdict ? (
           <div
             className={`rounded-2xl px-5 py-4 ${

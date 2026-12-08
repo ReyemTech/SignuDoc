@@ -1,3 +1,5 @@
+import { storedOutputHash } from "./public-verification.ts";
+import { getRecipientCertificateKey } from "./services/storage-keys.ts";
 import { z } from "zod";
 
 import { getDb, queryOne, type DbExecutor } from "./db/connection.ts";
@@ -32,6 +34,10 @@ export const verifyRequestSchema = z.object({
 });
 
 type VerifyRow = {
+  signedKey?: string | null;
+  certificateKey?: string | null;
+  documentId?: string | null;
+  filename?: string | null;
   approverCount: number;
   completedAt: number | null;
   declinedAt: number | null;
@@ -104,24 +110,56 @@ export async function verifyDocumentHash(
         e.completed_at AS "completedAt",
         e.declined_at AS "declinedAt",
         e.voided_at AS "voidedAt",
-        e.signed_pdf_sha256 AS "signedPdfSha256",
-        e.evidence_sha256 AS "evidenceSha256",
-        e.recipient_evidence_sha256 AS "recipientEvidenceSha256",
+        case when exists(select 1 from envelope_documents sibling where sibling.envelope_id=e.id and sibling.id<>d.id) then d.id end as "documentId",
+        d.source_pdf_filename as filename,d.signed_pdf_key as "signedKey",d.evidence_key as "certificateKey",
+        coalesce(d.signed_pdf_sha256,e.signed_pdf_sha256) AS "signedPdfSha256",
+        coalesce(d.evidence_sha256,e.evidence_sha256) AS "evidenceSha256",
+        coalesce(d.recipient_evidence_sha256,e.recipient_evidence_sha256) AS "recipientEvidenceSha256",
         (SELECT count(*)::int FROM signers s WHERE s.envelope_id = e.id AND s.role = 'signer') AS "signerCount",
         (SELECT count(*)::int FROM signers s WHERE s.envelope_id = e.id AND s.role = 'approver') AS "approverCount"
-      FROM envelopes e
-      WHERE e.signed_pdf_sha256 = $1
-         OR e.evidence_sha256 = $1
-         OR e.recipient_evidence_sha256 = $1
+      FROM (
+        SELECT d.envelope_id,d.id as document_id
+        FROM envelope_documents d JOIN envelopes owner ON owner.id=d.envelope_id
+        WHERE owner.status='completed' AND (d.signed_pdf_sha256=$1 OR d.evidence_sha256=$1 OR d.recipient_evidence_sha256=$1)
+        UNION ALL
+        SELECT e.id,NULL FROM envelopes e
+        WHERE (e.signed_pdf_sha256=$1 OR e.evidence_sha256=$1 OR e.recipient_evidence_sha256=$1)
+        AND (SELECT count(*) FROM envelope_documents WHERE envelope_id=e.id)<=1
+      ) candidate
+      JOIN envelopes e ON e.id=candidate.envelope_id
+      LEFT JOIN envelope_documents d ON d.id=candidate.document_id AND d.envelope_id=e.id
       LIMIT 1
     `,
     [normalizedSha256],
   );
 
   if (row) {
+    if (row.documentId) {
+      if (
+        !row.signedKey ||
+        (await storedOutputHash(row.signedKey)) !== row.signedPdfSha256
+      )
+        return { match: false };
+      if (normalizedSha256 !== row.signedPdfSha256) {
+        if (!row.certificateKey) return { match: false };
+        const key =
+          row.evidenceSha256 === normalizedSha256
+            ? row.certificateKey
+            : getRecipientCertificateKey(row.certificateKey);
+        if ((await storedOutputHash(key)) !== normalizedSha256)
+          return { match: false };
+      }
+    }
     return {
       approverCount: row.approverCount,
       envelopeDeleted: false,
+      ...(row.documentId
+        ? {
+            documentId: row.documentId,
+            filename: row.filename!,
+            sha256: normalizedSha256,
+          }
+        : {}),
       envelopeId: row.envelopeId,
       fileKind:
         row.signedPdfSha256 === normalizedSha256

@@ -1,4 +1,9 @@
 import {
+  collectCompletionFiles,
+  type CompletionFiles,
+} from "./completion-files.ts";
+import { recipientDocumentLinks } from "./document-delivery.ts";
+import {
   listEnvelopeDocuments,
   publishDocumentOutput,
 } from "./envelope-documents.ts";
@@ -102,7 +107,7 @@ import {
   type TransactionalEmailMessage,
 } from "./services/email.ts";
 import { withUserEmailLegalFooter } from "./services/email-legal-footer.ts";
-import { hashOpaqueToken } from "./services/opaque-tokens.ts";
+import { hashOpaqueToken, issueOpaqueToken } from "./services/opaque-tokens.ts";
 import {
   finalizeEnvelopeDocument,
   readVerifiedDocumentOutput,
@@ -545,8 +550,16 @@ function buildCompletionSignerEmail(input: {
   signerEmail: string;
   signerName: string;
   signedDownloadUrl: string;
+  documents: ReturnType<typeof recipientDocumentLinks>;
 }) {
   const subject = emailSubject`"${input.envelopeTitle}" is fully signed`;
+  const description = input.documents.length
+    ? input.attached
+      ? "Your completed PDFs and certificates are attached."
+      : "Your completed PDFs and certificates are ready to download."
+    : input.attached
+      ? "The completed document and its certificate are attached. Keep them: they are your copy of the agreement."
+      : "The completed document and its certificate are ready.";
   const textBody = [
     `Hi ${input.signerName},`,
     "",
@@ -554,13 +567,18 @@ function buildCompletionSignerEmail(input: {
     ...(input.copyOnly
       ? [`${input.senderName} asked for you to receive a copy.`]
       : []),
-    input.attached
-      ? "The completed document and its certificate are attached. Keep them: they are your copy of the agreement."
-      : "The completed document and its certificate are ready.",
+    description,
     "",
     `Download links (available for ${RECIPIENT_DOWNLOAD_LINK_TTL_DAYS} days; an expired link offers to send a new one):`,
-    `Signed PDF: ${input.signedDownloadUrl}`,
-    `Redacted certificate: ${input.evidenceDownloadUrl}`,
+    ...(input.documents.length
+      ? input.documents.flatMap((d) => [
+          `${d.filename}: ${d.signedUrl}`,
+          `${d.certificateFilename}: ${d.evidenceUrl}`,
+        ])
+      : [
+          `Signed PDF: ${input.signedDownloadUrl}`,
+          `Redacted certificate: ${input.evidenceDownloadUrl}`,
+        ]),
   ].join("\n");
   const htmlBody = [
     `<p>Hi ${escapeHtml(input.signerName)},</p>`,
@@ -568,11 +586,16 @@ function buildCompletionSignerEmail(input: {
     input.copyOnly
       ? `<p>${escapeHtml(input.senderName)} asked for you to receive a copy.</p>`
       : "",
-    input.attached
-      ? "<p>The completed document and its certificate are attached. Keep them: they are your copy of the agreement.</p>"
-      : "<p>The completed document and its certificate are ready.</p>",
+    `<p>${escapeHtml(description)}</p>`,
     `<p>Download links are available for ${RECIPIENT_DOWNLOAD_LINK_TTL_DAYS} days. An expired link offers to send a new one.</p>`,
-    `<p><a href="${escapeHtml(input.signedDownloadUrl)}">Download signed PDF</a><br /><a href="${escapeHtml(input.evidenceDownloadUrl)}">Download redacted certificate</a></p>`,
+    input.documents.length
+      ? input.documents
+          .map(
+            (d) =>
+              `<p><a href="${escapeHtml(d.signedUrl)}">${escapeHtml(d.filename)}</a><br /><a href="${escapeHtml(d.evidenceUrl)}">${escapeHtml(d.certificateFilename)}</a></p>`,
+          )
+          .join("")
+      : `<p><a href="${escapeHtml(input.signedDownloadUrl)}">Download signed PDF</a><br /><a href="${escapeHtml(input.evidenceDownloadUrl)}">Download redacted certificate</a></p>`,
   ].join("");
   const legalFooter = withUserEmailLegalFooter(
     {
@@ -1317,11 +1340,16 @@ function applyCurrentSignerDecline(
   });
 }
 
-type CompletionEmailInput = {
-  attachments: {
-    recipientCertificate: Uint8Array;
-    signedPdf: Uint8Array;
-  };
+type CompletionEmailInput = (
+  | { files: CompletionFiles; attachments?: never }
+  | {
+      files?: never;
+      attachments: {
+        recipientCertificate: Uint8Array;
+        signedPdf: Uint8Array;
+      };
+    }
+) & {
   copyRecipients: readonly CopyRecipientRecord[];
   database?: DbExecutor;
   envelopeId: string;
@@ -1331,6 +1359,7 @@ type CompletionEmailInput = {
 };
 
 function completionAttachments(input: CompletionEmailInput): EmailAttachment[] {
+  if (input.files) return input.files.attachments;
   const fileNameStem =
     sanitizeFileNameSegment(input.envelopeTitle) ||
     `envelope-${input.envelopeId}`;
@@ -1403,6 +1432,11 @@ async function prepareRecipientCompletionEmail(
         evidenceDownloadUrl: evidenceLink.url,
         senderName: normalizeSenderName(input.sender),
         signedDownloadUrl: signedLink.url,
+        documents: recipientDocumentLinks(
+          input.files?.documents ?? [],
+          signedLink.url,
+          evidenceLink.url,
+        ),
         signerEmail: signer.email,
         signerName: signer.name,
       }),
@@ -3183,12 +3217,19 @@ async function submitSigningOnce(
   const embedded = context.signer.id
     ? await readEmbedEvidence(context.envelope.id, context.signer.id, database)
     : null;
-  const doneRedirectPath = getSigningDoneRedirectPath(
-    token,
-    context.envelope.title,
-    action,
-    embedded?.origin,
-  );
+  const completionLink =
+    context.documents.length > 1
+      ? issueOpaqueToken({
+          expiresInSeconds: RECIPIENT_DOWNLOAD_LINK_TTL_SECONDS,
+        })
+      : null;
+  const doneRedirectPath =
+    getSigningDoneRedirectPath(
+      token,
+      context.envelope.title,
+      action,
+      embedded?.origin,
+    ) + (completionLink ? "&copy=" + completionLink.token : "");
 
   if (review !== isReadOnlyReviewer(context))
     throw new SigningMutationError(
@@ -3347,6 +3388,7 @@ async function submitSigningOnce(
           spent_signing_token_hash = signing_token_hash,
           signing_token_hash = NULL,
           signing_token_expires_at = NULL,
+          completion_download_token_hash=$6, completion_download_expires_at=$7,
           signed_at = $1,
           updated_at = $2
         WHERE id = $3
@@ -3360,6 +3402,8 @@ async function submitSigningOnce(
         currentSignerId,
         context.envelope.id,
         presentedTokenHash,
+        completionLink?.tokenHash ?? null,
+        completionLink?.exp ?? null,
       ],
     );
 
@@ -3894,10 +3938,10 @@ async function submitSigningOnce(
       ? null
       : await readBrandLogo(database);
     // Set once this submission may have stored the final files.
-    let finalArtifacts: FinalizedEnvelopeArtifacts;
+    let completionFiles: CompletionFiles;
 
     try {
-      finalArtifacts = await withTransaction(async (tx) => {
+      completionFiles = await withTransaction(async (tx) => {
         await lockSentEnvelope(context.envelope.id, tx);
         await assertStillSignersTurn(context.envelope.id, currentSignerId, tx);
         await lockSignerForPresentedToken(tx, {
@@ -3950,6 +3994,7 @@ async function submitSigningOnce(
         }
 
         const documents = await listEnvelopeDocuments(tx, context.envelope.id);
+        const files = collectCompletionFiles(documents, context.envelope);
         const legacy = documents.length === 1;
         const generatedAt = Math.floor(Date.now() / 1000);
         let artifacts: FinalizedEnvelopeArtifacts | undefined;
@@ -3981,7 +4026,10 @@ async function submitSigningOnce(
             },
             legacy,
           );
-          await readVerifiedDocumentOutput(storageService, result);
+          files.add(
+            doc.id,
+            await readVerifiedDocumentOutput(storageService, result),
+          );
           await publishDocumentOutput(tx, context.envelope.id, doc.id, result);
           artifacts ??= result;
         }
@@ -4056,7 +4104,7 @@ async function submitSigningOnce(
           tx,
         );
 
-        return artifacts;
+        return files.files;
       }, database);
       signingStatePersisted = true;
       await deleteReplacedRevision(replacedRevisionKey, storageService);
@@ -4073,10 +4121,7 @@ async function submitSigningOnce(
 
     try {
       await sendCompletionEmails({
-        attachments: {
-          recipientCertificate: finalArtifacts.recipientCertificate.body,
-          signedPdf: finalArtifacts.signedPdf.body,
-        },
+        files: completionFiles,
         copyRecipients,
         database,
         emailService: emailService!,

@@ -1,9 +1,12 @@
+import { PreparingDownloads } from "./preparing-downloads";
 import { Brand } from "@/components/layout/brand";
 import { PublicLegalFooter } from "@/components/layout/public-legal-links";
 
 const fallbackEnvelopeTitle = "this document";
 
 type SigningDoneShellProps = {
+  preparing?: boolean;
+  documents?: { id: string; filename: string; signedUrl: string }[];
   /** An approver approved, rather than a signer signing. */
   approved?: boolean;
   reviewed?: boolean;
@@ -13,6 +16,8 @@ type SigningDoneShellProps = {
 };
 
 export function SigningDoneShell({
+  preparing = false,
+  documents = [],
   approved = false,
   reviewed = false,
   embedded = false,
@@ -67,9 +72,23 @@ export function SigningDoneShell({
             </span>
             .
           </p>
-          <p className="mx-auto mt-3 max-w-[480px] text-base leading-7 text-(--secondary)">
-            You&apos;ll receive an email once everyone has finished.
-          </p>
+          {preparing ? (
+            <PreparingDownloads />
+          ) : documents.length ? (
+            <ul className="mt-5 space-y-2">
+              {documents.map((doc) => (
+                <li key={doc.id}>
+                  <a className="font-semibold underline" href={doc.signedUrl}>
+                    {doc.filename}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mx-auto mt-3 max-w-[480px] text-base leading-7 text-(--secondary)">
+              You&apos;ll receive an email once everyone has finished.
+            </p>
+          )}
           {embedded ? null : (
             <p className="mt-8 inline-flex rounded-full bg-(--surface) px-4 py-2 text-sm font-semibold text-(--secondary)">
               You can close this tab.

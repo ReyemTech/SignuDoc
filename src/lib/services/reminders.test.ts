@@ -147,6 +147,9 @@ test("premature manual reminder returns 429 with UTC availability message matchi
         return queryResult([]);
       }
 
+      if (normalized.includes("from envelope_documents where envelope_id"))
+        return queryResult([]);
+
       if (normalized.startsWith("SELECT delivery FROM envelopes")) {
         return queryResult([{ delivery: "email" }]);
       }

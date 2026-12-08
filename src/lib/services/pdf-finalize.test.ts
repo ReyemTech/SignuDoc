@@ -536,7 +536,8 @@ test("appends the shared branded audit page with a document-specific verificatio
       if (!link.url) return false;
       const url = new URL(link.url);
       return (
-        url.pathname === "/verify/envelope/" + token &&
+        url.pathname.startsWith("/verify/envelope/") &&
+        url.pathname !== "/verify/envelope/" + token &&
         url.searchParams.get("envelopeId") === f.envelope.id &&
         url.searchParams.get("documentId") === "rider"
       );

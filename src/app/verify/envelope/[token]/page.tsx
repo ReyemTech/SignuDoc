@@ -10,16 +10,27 @@ export const metadata: Metadata = {
 
 export default async function EnvelopeVerificationPage({
   params,
+  searchParams,
 }: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
   params: Promise<{ token: string }>;
 }) {
   const { token } = await params;
+  const query = await searchParams;
+  const scope = new URLSearchParams();
+  for (const key of ["envelopeId", "documentId"])
+    if (query[key] !== undefined)
+      scope.set(key, typeof query[key] === "string" ? query[key] : "");
   return (
     <PublicDocumentShell
       description="This page shows the public completion record. It does not publish signer contact details or the private audit history."
       title="Envelope verification"
     >
-      <EnvelopeVerificationResult token={token} />
+      <EnvelopeVerificationResult
+        key={token + scope.toString()}
+        token={token}
+        query={scope.toString()}
+      />
     </PublicDocumentShell>
   );
 }

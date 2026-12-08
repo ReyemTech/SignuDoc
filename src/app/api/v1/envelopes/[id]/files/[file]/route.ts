@@ -77,7 +77,19 @@ export async function GET(request: Request, context: Context) {
         return apiError(404, "not_found", "Envelope not found.");
       }
 
-      const download = await getSenderEnvelopeDownload(actor.userId, id, type);
+      const documentId = new URL(request.url).searchParams.get("documentId");
+      if (
+        envelope.status === "completed" &&
+        envelope.documents.length > 1 &&
+        documentId === null
+      )
+        return Response.json(
+          { documents: envelope.documents },
+          { headers: { "cache-control": "private, no-store" } },
+        );
+      const download = await getSenderEnvelopeDownload(actor.userId, id, type, {
+        documentId,
+      });
       return createDownloadResponse(download, {
         beforeSend: () =>
           recordRequestEvidence({
@@ -87,6 +99,7 @@ export async function GET(request: Request, context: Context) {
             headers: request.headers,
             ipAddress: getClientIpAddress(request.headers),
             metadata: {
+              documentId: download.documentId,
               fileSha256: download.fileSha256 ?? null,
               fileType: download.fileType,
               signedDocumentSha256: download.signedDocumentSha256 ?? null,

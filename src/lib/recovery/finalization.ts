@@ -1,3 +1,4 @@
+import { collectCompletionFiles } from "../completion-files.ts";
 import {
   listEnvelopeDocuments,
   publishDocumentOutput,
@@ -163,8 +164,7 @@ export async function processFinalizationJob(
     branding,
   });
   const outputs: DocumentOutput[] = [];
-  let attachments:
-    { signedPdf: Uint8Array; recipientCertificate: Uint8Array } | undefined;
+  const files = collectCompletionFiles(documents, payload.envelope);
   for (const { document, keys } of plans) {
     signal.throwIfAborted();
     const checkpoint =
@@ -245,7 +245,7 @@ export async function processFinalizationJob(
     // of the contents that will be published on the verification record.
     try {
       const verified = await readVerifiedDocumentOutput(storageService, output);
-      attachments ??= verified;
+      files.add(document.id, verified);
     } catch (error) {
       if (error instanceof StoredPdfMismatchError)
         throw new RecoveryJobError("finalization_artifact_mismatch", true);
@@ -331,7 +331,7 @@ export async function processFinalizationJob(
         signers: payload.signers,
         copyRecipients: payload.copyRecipients,
         sender: payload.sender,
-        attachments: attachments!,
+        files: files.files,
       });
     },
   });

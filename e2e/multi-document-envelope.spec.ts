@@ -1,14 +1,19 @@
 import { execFile } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { expect, test as base } from "@playwright/test";
 import { hashPassword } from "better-auth/crypto";
 import { PDFDocument } from "pdf-lib";
 import pg from "pg";
 
-import { drainRecovery, extractLink, waitForEmail } from "./support/outbox";
+import {
+  drainRecovery,
+  extractLink,
+  extractLinks,
+  waitForEmail,
+} from "./support/outbox";
 import { writeSamplePdf } from "./support/sample-pdf";
 import {
   e2eAppUrl,
@@ -287,7 +292,7 @@ test("a single PDF keeps its fields when an older pod answers autosave", async (
   ).toEqual([{ sole: true }]);
 });
 
-test("signer reviews all PDFs but only completes assigned fields", async ({
+test("sender, signers, and watchers receive and download all three signed outputs by filename", async ({
   page,
   sender,
 }) => {
@@ -298,6 +303,7 @@ test("signer reviews all PDFs but only completes assigned fields", async ({
       "e2e/support/signer-packet-fixture.ts",
       sender.userId,
       "--radio-choices",
+      "--delivery",
     ],
     {
       env: {
@@ -372,6 +378,113 @@ test("signer reviews all PDFs but only completes assigned fields", async ({
     .click();
   await expect(page.getByText(/Your review has been recorded/)).toBeVisible();
   if (e2eRecoveryEnabled) await drainRecovery();
+  const filenames = ["Agreement.pdf", "Schedule.pdf", "Agreement (2).pdf"];
+  const hashes = (
+    await sender.database.query(
+      "select signed_pdf_sha256 from envelope_documents where envelope_id=$1 order by display_order",
+      [packet.envelopeId],
+    )
+  ).rows.map((r) => r.signed_pdf_sha256);
+  async function checkDownloads() {
+    for (const [i, filename] of filenames.entries()) {
+      const link = page.getByRole("link", { name: filename, exact: true });
+      await expect(link).toBeVisible();
+      const response = await page.request.get(
+        (await link.getAttribute("href"))!,
+      );
+      expect(response.status()).toBe(200);
+      expect(
+        createHash("sha256")
+          .update(await response.body())
+          .digest("hex"),
+      ).toBe(hashes[i]);
+    }
+  }
+  await checkDownloads();
+  await page.goto(`/envelopes/${packet.envelopeId}`);
+  await checkDownloads();
+  const collection = await page.request.get(
+    `/api/envelopes/${packet.envelopeId}/download?type=signed`,
+  );
+  expect(collection.status()).toBe(200);
+  expect((await collection.json()).documents).toEqual(
+    filenames.map((filename, i) =>
+      expect.objectContaining({
+        id: packet.documentIds[i],
+        filename,
+        outputStatus: "available",
+      }),
+    ),
+  );
+  const signedCopies = await Promise.all(
+    filenames.map(async (name) => {
+      const url = await page
+        .getByRole("link", { name, exact: true })
+        .getAttribute("href");
+      return (await page.request.get(url!)).body();
+    }),
+  );
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const file = await pdfjs.getDocument({
+    data: new Uint8Array(signedCopies[1]),
+    verbosity: 0,
+  }).promise;
+  const annotations = await (
+    await file.getPage(file.numPages)
+  ).getAnnotations();
+  const verificationUrl = annotations.find((item: { url?: string }) =>
+    item.url?.includes("/verify/envelope/"),
+  )?.url;
+  await file.destroy();
+  expect(verificationUrl).toBeTruthy();
+  const wrongDocument = new URL(verificationUrl);
+  wrongDocument.pathname = "/api" + wrongDocument.pathname;
+  wrongDocument.searchParams.set("documentId", packet.documentIds[0]);
+  expect((await page.request.get(wrongDocument.toString())).status()).toBe(404);
+  await page.goto(verificationUrl);
+  await expect(page.getByText(hashes[1], { exact: true })).toBeVisible();
+  for (const index of [0, 1]) {
+    await page.getByLabel("PDF to verify").setInputFiles({
+      name: filenames[index],
+      mimeType: "application/pdf",
+      buffer: signedCopies[index],
+    });
+    await expect(
+      page.getByText(
+        index === 1
+          ? "Your PDF matches this document."
+          : "Your PDF does not match this document.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+  }
+  for (const to of [
+    "signer@example.test",
+    `reviewer-${sender.userId}@example.test`,
+    `watcher-${sender.userId}@example.test`,
+  ]) {
+    const mail = await waitForEmail({
+      to,
+      template: "completion_notification",
+    });
+    for (const [i, filename] of filenames.entries()) {
+      expect(mail.attachments).toContainEqual(
+        expect.objectContaining({ filename, sha256: hashes[i] }),
+      );
+      const url = extractLinks(mail.text).find(
+        (link) =>
+          new URL(link).searchParams.get("documentId") ===
+          packet.documentIds[i],
+      );
+      expect(url).toBeTruthy();
+      const response = await page.request.get(url!);
+      expect(
+        createHash("sha256")
+          .update(await response.body())
+          .digest("hex"),
+      ).toBe(hashes[i]);
+    }
+  }
   await page.goto(reviewUrl);
   await expect(
     page.getByRole("heading", {

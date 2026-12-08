@@ -4,7 +4,10 @@ import {
   applyPublicLinkRateLimit,
   buildRateLimitKey,
 } from "@/lib/security/route-controls";
-import { hashPublicVerificationToken, verifyEnvelopeToken } from "@/lib/public-verification";
+import {
+  hashPublicVerificationToken,
+  verifyEnvelopeToken,
+} from "@/lib/public-verification";
 
 type RouteContext = { params: Promise<{ token: string }> };
 
@@ -12,7 +15,10 @@ export async function GET(request: Request, { params }: RouteContext) {
   const { token } = await params;
   const limited = await applyPublicLinkRateLimit({
     category: "public_envelope_verification",
-    key: buildRateLimitKey(["envelope-verification", hashPublicVerificationToken(token)]),
+    key: buildRateLimitKey([
+      "envelope-verification",
+      hashPublicVerificationToken(token),
+    ]),
     limit: 30,
     request,
     windowMs: 10 * 60 * 1000,
@@ -20,7 +26,11 @@ export async function GET(request: Request, { params }: RouteContext) {
   if (limited) return limited;
 
   try {
-    const record = await verifyEnvelopeToken(token);
+    const query = new URL(request.url).searchParams;
+    const record = await verifyEnvelopeToken(token, undefined, {
+      envelopeId: query.get("envelopeId"),
+      documentId: query.get("documentId"),
+    });
     if (!record) {
       return NextResponse.json(
         { error: "Verification record not found." },
