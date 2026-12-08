@@ -60,7 +60,7 @@ const tokenStateCopy: Record<
   completed: {
     title: "This envelope has been completed",
     description:
-      "Everyone has signed this document. No further action is needed.",
+      "Everyone has completed their part. No further action is needed.",
   },
   voided: {
     title: "This envelope has been voided",

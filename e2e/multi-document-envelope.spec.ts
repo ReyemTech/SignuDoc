@@ -8,9 +8,14 @@ import { hashPassword } from "better-auth/crypto";
 import { PDFDocument } from "pdf-lib";
 import pg from "pg";
 
-import { extractLink, waitForEmail } from "./support/outbox";
+import { drainRecovery, extractLink, waitForEmail } from "./support/outbox";
 import { writeSamplePdf } from "./support/sample-pdf";
-import { e2eAppUrl, e2eDataDir, e2eDatabaseUrl } from "../playwright.config";
+import {
+  e2eAppUrl,
+  e2eDataDir,
+  e2eDatabaseUrl,
+  e2eRecoveryEnabled,
+} from "../playwright.config";
 
 const test = base.extend<{ sender: { database: pg.Pool; userId: string } }>({
   sender: async ({ page }, runWithSender) => {
@@ -334,7 +339,8 @@ test("signer reviews all PDFs but only completes assigned fields", async ({
     to: `reviewer-${sender.userId}@example.test`,
     template: "signing_invitation",
   });
-  await page.goto(extractLink(invitation.text, "/sign/"));
+  const reviewUrl = extractLink(invitation.text, "/sign/");
+  await page.goto(reviewUrl);
   await selector.selectOption(packet.documentIds[1]);
   await expect(
     page.getByRole("button", { name: "Finish", exact: true }),
@@ -347,4 +353,11 @@ test("signer reviews all PDFs but only completes assigned fields", async ({
     .getByRole("button", { name: "Complete review", exact: true })
     .click();
   await expect(page.getByText(/Your review has been recorded/)).toBeVisible();
+  if (e2eRecoveryEnabled) await drainRecovery();
+  await page.goto(reviewUrl);
+  await expect(
+    page.getByText(
+      "Everyone has completed their part. No further action is needed.",
+    ),
+  ).toBeVisible();
 });
