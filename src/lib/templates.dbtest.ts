@@ -1,3 +1,4 @@
+import { addDocumentArtifacts } from "./db/test-document-artifacts.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
@@ -595,7 +596,7 @@ test("the database refuses a template without signers", async () => {
   await insert('[{"id":"r1","name":"Client"}]');
 });
 
-test("a template whose document cannot be deleted is kept, to be deleted again", async () => {
+test("a deleted template queues its file until storage recovers", async () => {
   const userId = await createUser();
   const { envelopeId } = await createPreparedDraft(userId);
   const template = await saveEnvelopeAsTemplate(
@@ -612,23 +613,22 @@ test("a template whose document cannot be deleted is kept, to be deleted again",
     },
   };
 
-  await assert.rejects(
-    deleteTemplate(userId, template.id, {
-      database,
-      storageService: storageDown,
-    }),
-    assertTemplateError(503),
-  );
-
-  // Still listed, so the document is still known and can be asked for again.
+  await deleteTemplate(userId, template.id, {
+    database,
+    storageService: storageDown,
+  });
   assert.equal(await fileExists(key), true);
-  assert.deepEqual(
-    (await listTemplatesForUser(userId, database)).map((entry) => entry.id),
-    [template.id],
+  assert.deepEqual(await listTemplatesForUser(userId, database), []);
+  assert.equal(
+    (
+      await database.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [key],
+      )
+    ).rowCount,
+    1,
   );
-
-  await deleteTemplate(userId, template.id, { database, storageService });
-
+  await runRetentionSweep({ database, storageService });
   assert.equal(await fileExists(key), false);
   assert.deepEqual(await listTemplatesForUser(userId, database), []);
 });
@@ -790,4 +790,90 @@ test("a template saved while its account is being deleted leaves no document beh
       .rowCount,
     0,
   );
+});
+
+test("saving a multi-document envelope is refused before storing a template", async () => {
+  const userId = await createUser();
+  const { envelopeId } = await createPreparedDraft(userId);
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    userId,
+  );
+  const storage = {
+    ...storageService,
+    putObject: async () => {
+      assert.fail("A template object was written");
+    },
+  };
+  await assert.rejects(
+    saveEnvelopeAsTemplate(
+      userId,
+      envelopeId,
+      { name: "Packet" },
+      { database, storageService: storage },
+    ),
+    (error: unknown) =>
+      error instanceof TemplateError &&
+      /single.document|one document/i.test(error.message),
+  );
+  assert.equal(
+    (
+      await database.query("select id from templates where user_id=$1", [
+        userId,
+      ])
+    ).rowCount,
+    0,
+  );
+  assert.equal(await fileExists(extra.source), true);
+});
+
+test("deleting a template preserves a source still used by another envelope", async () => {
+  const userId = await createUser();
+  const { envelopeId } = await createPreparedDraft(userId);
+  const template = await saveEnvelopeAsTemplate(
+    userId,
+    envelopeId,
+    { name: "Lease" },
+    { database, storageService },
+  );
+  const { rows } = await database.query(
+    "select source_pdf_key from envelopes where id=$1",
+    [envelopeId],
+  );
+  const shared = String(rows[0].source_pdf_key);
+  await database.query("update templates set source_pdf_key=$2 where id=$1", [
+    template.id,
+    shared,
+  ]);
+  await deleteTemplate(userId, template.id, { database, storageService });
+  assert.equal(await fileExists(shared), true);
+});
+
+test("template file deletion starts after the template retirement commits", async () => {
+  const userId = await createUser();
+  const { envelopeId } = await createPreparedDraft(userId);
+  const template = await saveEnvelopeAsTemplate(
+    userId,
+    envelopeId,
+    { name: "Lease" },
+    { database, storageService },
+  );
+  let visible: number | null = null;
+  await deleteTemplate(userId, template.id, {
+    database,
+    storageService: {
+      ...storageService,
+      async deleteObject(key) {
+        visible = (
+          await database.query("select id from templates where id=$1", [
+            template.id,
+          ])
+        ).rowCount;
+        await storageService.deleteObject(key);
+      },
+    },
+  });
+  assert.equal(visible, 0);
 });

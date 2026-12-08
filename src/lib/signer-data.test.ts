@@ -131,6 +131,7 @@ function buildWebhookBody({
 }
 
 function createFakePool(state: FakeDbState): pg.Pool {
+  const pendingFiles = new Set<string>();
   let txSnapshot: Omit<
     FakeDbState,
     "failNextWebhookDelete" | "missingWebhookDeliveriesTable"
@@ -431,6 +432,32 @@ function createFakePool(state: FakeDbState): pg.Pool {
     }
 
     if (
+      normalized ===
+      "SELECT id FROM envelopes WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE"
+    ) {
+      const ids = new Set(values[0] as string[]);
+      const rows = state.envelopes.filter((row) => ids.has(row.id));
+      return { rowCount: rows.length, rows };
+    }
+    if (normalized.startsWith("SELECT pg_advisory_xact_lock(hashtextextended("))
+      return { rowCount: 0, rows: [] };
+    if (normalized.startsWith("INSERT INTO pending_file_deletions")) {
+      for (const key of values[0] as string[]) pendingFiles.add(key);
+      return { rowCount: 0, rows: [] };
+    }
+    if (
+      normalized ===
+      "SELECT 1 FROM pending_file_deletions WHERE storage_key=$1 FOR UPDATE"
+    ) {
+      const rows = pendingFiles.has(String(values[0])) ? [{}] : [];
+      return { rowCount: rows.length, rows };
+    }
+    if (normalized.startsWith("DELETE FROM pending_file_deletions")) {
+      pendingFiles.delete(String(values[0]));
+      return { rowCount: 0, rows: [] };
+    }
+
+    if (
       normalized.includes('source_pdf_key AS "sourcePdfKey"') &&
       normalized.includes("FROM envelopes WHERE id = ANY($1::text[])")
     ) {
@@ -456,7 +483,8 @@ function createFakePool(state: FakeDbState): pg.Pool {
         .filter((field) => ids.has(field.envelopeId) && field.imageKey !== null)
         .map((field) => ({
           envelopeId: field.envelopeId,
-          imageKey: field.imageKey,
+          storageKey: field.imageKey,
+          kind: "object",
         }));
 
       return { rowCount: rows.length, rows };

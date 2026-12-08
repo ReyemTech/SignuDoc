@@ -1,6 +1,27 @@
+import { senderDocumentViews } from "./document-delivery.ts";
 import { emailSubject } from "./services/email-subject.ts";
 import { randomUUID } from "node:crypto";
 
+import {
+  abandonDraftSources,
+  clearDraftStorageIntent,
+  lockDraftSources,
+  registerDraftSources,
+  queueClaimRelease,
+  type UploadReservation,
+} from "./draft-storage-recovery.ts";
+import {
+  deletePendingFile,
+  deleteRetiredFile,
+  listEnvelopeStorageKeys,
+  queueRetiredEnvelopeFiles,
+} from "./retention.ts";
+import { isMultiDocumentEnvelopesEnabled } from "./multi-document-config.ts";
+import {
+  listEnvelopeDocuments,
+  documentPreview,
+} from "./envelope-documents.ts";
+import type { EnvelopeDocumentRecord } from "./schemas/envelope-document.ts";
 import { isDurableJobsEnabled } from "./recovery/config.ts";
 import { enqueueEmail } from "./recovery/email.ts";
 import { tryDeliverWorkflowEmails } from "./recovery/workflow-email.ts";
@@ -23,6 +44,7 @@ import {
 } from "./envelope-deadline.ts";
 import {
   countAnswerableFields,
+  withRadioGroupsOnce,
   describeChoiceFieldProblem,
   findChoiceFieldProblem,
 } from "./field-choices.ts";
@@ -166,14 +188,28 @@ type CreateDraftEnvelopeOptions = {
   storageService?: StorageService;
 };
 
-type CreateDraftEnvelopeInput = {
-  sourcePdf: {
-    body: Uint8Array;
-    contentType?: string | null;
-    filename: string;
-  };
-  title: string;
+export type DraftPdfSource = {
+  /** The writer locks this intent before invoking a pending upload's lazy body. */
+  reservation?: UploadReservation;
+  body: Uint8Array | (() => Promise<Uint8Array>);
+  contentType?: string | null;
+  filename: string;
 };
+
+type CreateDraftEnvelopeInput = { title: string } & (
+  { sourcePdf: DraftPdfSource } | { documents: DraftPdfSource[] }
+);
+
+const MULTI_DOCUMENT_DISABLED =
+  "Multiple documents are disabled on this install.";
+
+function checkDraftDocumentCount(count: number) {
+  if (count === 0)
+    throw new EnvelopeMutationError("A PDF file is required.", 400);
+  if (count > 1 && !isMultiDocumentEnvelopesEnabled()) {
+    throw new EnvelopeMutationError(MULTI_DOCUMENT_DISABLED, 400);
+  }
+}
 
 type SendDraftEnvelopeInput = {
   /** The API key that sent it, recorded in the audit trail. */
@@ -301,6 +337,7 @@ type SignerRow = {
 };
 
 type FieldRow = {
+  documentId: string;
   checked: boolean | null;
   createdAt: number;
   dateFormat: DateFormat | null;
@@ -410,7 +447,10 @@ export type ReviewSignerSummary = {
   step: number;
 };
 
+type SenderDocumentPreview = ReturnType<typeof documentPreview>;
+
 export type ReviewEnvelopeData = {
+  documents: readonly (SenderDocumentPreview & { sizeLabel: string })[];
   canSend: boolean;
   /**
    * The install's signing provider, when the sender may choose signatures
@@ -457,6 +497,9 @@ export type DraftSignerStepData = {
 };
 
 export type PrepareEnvelopeData = {
+  documents: readonly (SenderDocumentPreview & {
+    pages: readonly EnvelopePageRecord[];
+  })[];
   envelopeId: string;
   fields: readonly FieldRecord[];
   /** Sent back with each save, so a save from an older page is refused. */
@@ -481,7 +524,7 @@ export type EnvelopeDetailSignerView = {
   order: number;
   /** An approver's "signed" is an approval and "declined" a rejection. */
   role: RecipientRole;
-  status: "declined" | "pending" | "signed" | "waiting";
+  status: "declined" | "pending" | "reviewed" | "signed" | "waiting";
   /** What last happened with this signer, such as "Signed", and when. */
   statusDetail?: { label: string; timestamp?: number };
   /** The step of the signing order; signers who share one sign together. */
@@ -546,6 +589,7 @@ export type EnvelopeDetailDeadline = {
 };
 
 export type EnvelopeDetailData = {
+  documents: ReturnType<typeof senderDocumentViews>;
   finalizationPending?: boolean;
   /** People who get a copy of the finished document without signing. */
   copyRecipients: readonly CopyRecipientRecord[];
@@ -625,6 +669,7 @@ export class EnvelopeDocumentAccessError extends Error {
 }
 
 export type DraftEnvelopeResult = {
+  documents: EnvelopeDocumentRecord[];
   envelope: EnvelopeRecord;
   pages: EnvelopePageRecord[];
 };
@@ -687,6 +732,8 @@ const TIMELINE_TONE_MAP: Record<
   sent: "neutral",
   signing_link_opened: "neutral",
   signed: "success",
+  provider_document_signed: "success",
+  review_completed: "success",
   verification_failed: "danger",
   verified: "neutral",
   viewed: "neutral",
@@ -700,6 +747,30 @@ const shortDateFormatter = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
 });
 
+async function insertAdditionalDocuments(
+  tx: DbExecutor,
+  documents: EnvelopeDocumentRecord[],
+) {
+  // The compatibility trigger creates document one from the envelope insert.
+  for (const doc of documents.slice(1)) {
+    await tx.query(
+      `INSERT INTO envelope_documents
+           (id,envelope_id,display_order,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [
+        doc.id,
+        doc.envelopeId,
+        doc.displayOrder,
+        doc.sourcePdfKey,
+        doc.sourcePdfFilename,
+        doc.sourcePdfSizeBytes,
+        doc.pageCount,
+        doc.sourcePdfHash,
+      ],
+    );
+  }
+}
+
 export async function createDraftEnvelope(
   userId: string,
   input: CreateDraftEnvelopeInput,
@@ -708,55 +779,90 @@ export async function createDraftEnvelope(
     storageService = createStorageService(),
   }: CreateDraftEnvelopeOptions = {},
 ): Promise<DraftEnvelopeResult> {
-  const importedPdf = await importPdfDocument({
-    body: input.sourcePdf.body,
-    contentType: input.sourcePdf.contentType,
-    filename: input.sourcePdf.filename,
-  });
+  const sources = "documents" in input ? input.documents : [input.sourcePdf];
+  checkDraftDocumentCount(sources.length);
   const envelopeId = randomUUID();
   const now = Math.floor(Date.now() / 1000);
-  const sourcePdfKey = buildEnvelopeOriginalPdfKey({
-    envelopeId,
-    userId,
-  });
-
-  await storageService.putObject({
-    body: input.sourcePdf.body,
-    contentType: "application/pdf",
-    key: sourcePdfKey,
-  });
-
-  try {
-    const envelope = envelopeRecordSchema.parse({
-      completedAt: null,
-      createdAt: now,
-      declinedAt: null,
-      evidenceKey: null,
-      id: envelopeId,
-      pageCount: importedPdf.pageCount,
-      sentAt: null,
-      signedPdfKey: null,
-      sourcePdfFilename: importedPdf.filename,
-      sourcePdfHash: importedPdf.sourceHash,
-      sourcePdfKey,
-      sourcePdfSizeBytes: importedPdf.sizeBytes,
-      status: "draft",
-      title: input.title,
-      updatedAt: now,
-      userId,
-      voidedAt: null,
-    });
-    const pages = importedPdf.pages.map((page) =>
-      envelopePageSchema.parse({
+  const documents: EnvelopeDocumentRecord[] = [];
+  const pages: EnvelopePageRecord[] = [];
+  const identities = sources.map((_, i) => {
+    const id = i === 0 ? envelopeId : randomUUID();
+    return {
+      id,
+      key: buildEnvelopeOriginalPdfKey({
         envelopeId,
-        heightPt: page.heightPt,
-        id: randomUUID(),
-        pageNumber: page.pageNumber,
-        widthPt: page.widthPt,
+        userId,
+        documentId: sources.length === 1 ? undefined : id,
       }),
-    );
-
-    await withTransaction(async (tx) => {
+    };
+  });
+  const reservations = sources.flatMap((source) =>
+    source.reservation ? [source.reservation] : [],
+  );
+  await registerDraftSources(
+    database,
+    envelopeId,
+    identities.map((doc) => doc.key),
+    reservations,
+  );
+  try {
+    return await withTransaction(async (tx) => {
+      await lockDraftSources(tx, envelopeId, reservations);
+      for (const [i, source] of sources.entries()) {
+        const body =
+          typeof source.body === "function" ? await source.body() : source.body;
+        const imported = await importPdfDocument({ ...source, body });
+        const { id, key } = identities[i];
+        documents.push({
+          id,
+          envelopeId,
+          displayOrder: i + 1,
+          sourcePdfKey: key,
+          sourcePdfFilename: imported.filename,
+          sourcePdfSizeBytes: imported.sizeBytes,
+          pageCount: imported.pageCount,
+          sourcePdfHash: imported.sourceHash,
+          signedPdfKey: null,
+          signedPdfSha256: null,
+          providerRevisionKey: null,
+          providerRevisionSha256: null,
+        });
+        for (const page of imported.pages) {
+          pages.push(
+            envelopePageSchema.parse({
+              ...page,
+              documentId: id,
+              envelopeId,
+              id: randomUUID(),
+            }),
+          );
+        }
+        await storageService.putObject({
+          key,
+          body,
+          contentType: "application/pdf",
+        });
+      }
+      const first = documents[0];
+      const envelope = envelopeRecordSchema.parse({
+        completedAt: null,
+        createdAt: now,
+        declinedAt: null,
+        evidenceKey: null,
+        id: envelopeId,
+        pageCount: first.pageCount,
+        sentAt: null,
+        signedPdfKey: null,
+        sourcePdfFilename: first.sourcePdfFilename,
+        sourcePdfHash: first.sourcePdfHash,
+        sourcePdfKey: first.sourcePdfKey,
+        sourcePdfSizeBytes: first.sourcePdfSizeBytes,
+        status: "draft",
+        title: input.title,
+        updatedAt: now,
+        userId,
+        voidedAt: null,
+      });
       await tx.query(
         `
           INSERT INTO envelopes (
@@ -802,6 +908,7 @@ export async function createDraftEnvelope(
         ],
       );
 
+      await insertAdditionalDocuments(tx, documents);
       for (const page of pages) {
         await tx.query(
           `
@@ -810,8 +917,8 @@ export async function createDraftEnvelope(
               envelope_id,
               page_number,
               width_pt,
-              height_pt
-            ) VALUES ($1, $2, $3, $4, $5)
+              height_pt, document_id
+            ) VALUES ($1, $2, $3, $4, $5, $6)
           `,
           [
             page.id,
@@ -819,6 +926,7 @@ export async function createDraftEnvelope(
             page.pageNumber,
             page.widthPt,
             page.heightPt,
+            page.documentId,
           ],
         );
       }
@@ -834,14 +942,13 @@ export async function createDraftEnvelope(
         },
         tx,
       );
+      await clearDraftStorageIntent(tx, envelopeId, reservations);
+      return { envelope, documents, pages };
     }, database);
-
-    return {
-      envelope,
-      pages,
-    };
   } catch (error) {
-    await storageService.deleteObject(sourcePdfKey).catch(() => undefined);
+    for (const key of await abandonDraftSources(database, envelopeId)) {
+      await deletePendingFile(key, database, storageService);
+    }
     throw error;
   }
 }
@@ -883,34 +990,44 @@ export async function copyEnvelopeToDraft(
     throw new EnvelopeMutationError("Draft envelopes cannot be copied.", 409);
   }
 
-  let sourcePdf: Uint8Array;
-
-  try {
-    sourcePdf = (await storageService.getObject(envelope.sourcePdfKey)).body;
-  } catch (error) {
-    if (error instanceof StorageObjectNotFoundError) {
-      throw new EnvelopeMutationError(
-        "This envelope's document is no longer available, so it cannot be copied.",
-        409,
-      );
-    }
-
-    throw error;
-  }
-
+  const sourceDocuments = await listEnvelopeDocuments(
+    database,
+    sourceEnvelopeId,
+  );
+  if (sourceDocuments.length) checkDraftDocumentCount(sourceDocuments.length);
   const newEnvelopeId = randomUUID();
   const now = Math.floor(Date.now() / 1000);
-  const sourcePdfKey = buildEnvelopeOriginalPdfKey({
-    envelopeId: newEnvelopeId,
-    userId,
+  const copies = sourceDocuments.map((doc, index) => {
+    const id = index === 0 ? newEnvelopeId : randomUUID();
+    return {
+      ...doc,
+      id,
+      envelopeId: newEnvelopeId,
+      displayOrder: index + 1,
+      sourcePdfKey: buildEnvelopeOriginalPdfKey({
+        userId,
+        envelopeId: newEnvelopeId,
+        documentId: sourceDocuments.length === 1 ? undefined : id,
+      }),
+      signedPdfKey: null,
+      signedPdfSha256: null,
+      providerRevisionKey: null,
+      providerRevisionSha256: null,
+    };
   });
-
-  await storageService.putObject({
-    body: sourcePdf,
-    contentType: "application/pdf",
-    key: sourcePdfKey,
-  });
-
+  if (!copies.length)
+    throw new EnvelopeMutationError(
+      "This envelope's document is no longer available, so it cannot be copied.",
+      409,
+    );
+  const documentIds = new Map(
+    sourceDocuments.map((doc, i) => [doc.id, copies[i].id]),
+  );
+  await registerDraftSources(
+    database,
+    newEnvelopeId,
+    copies.map((doc) => doc.sourcePdfKey),
+  );
   try {
     await withTransaction(async (tx) => {
       // Hold the source until this copy is stored. Without that lock a
@@ -938,6 +1055,28 @@ export async function copyEnvelopeToDraft(
         );
       }
 
+      await lockDraftSources(tx, newEnvelopeId);
+      // Source documents are immutable once sent. The envelope lock keeps a
+      // concurrent purge from removing their bytes while the copy is made.
+      for (const [index, doc] of sourceDocuments.entries()) {
+        let body: Uint8Array;
+        try {
+          body = (await storageService.getObject(doc.sourcePdfKey)).body;
+        } catch (error) {
+          if (error instanceof StorageObjectNotFoundError)
+            throw new EnvelopeMutationError(
+              "This envelope's document is no longer available, so it cannot be copied.",
+              409,
+            );
+          throw error;
+        }
+        await storageService.putObject({
+          body,
+          key: copies[index].sourcePdfKey,
+          contentType: "application/pdf",
+        });
+      }
+      const first = copies[0];
       const pages = await listEnvelopePagesForEnvelopeId(sourceEnvelopeId, tx);
       const signers = await listSignersForEnvelopeId(sourceEnvelopeId, tx);
       const copyRecipients = await listCopyRecipientsForEnvelopeId(
@@ -969,13 +1108,13 @@ export async function copyEnvelopeToDraft(
         declinedAt: null,
         evidenceKey: null,
         id: newEnvelopeId,
-        pageCount: source.pageCount,
+        pageCount: first.pageCount,
         sentAt: null,
         signedPdfKey: null,
-        sourcePdfFilename: source.sourcePdfFilename,
-        sourcePdfHash: source.sourcePdfHash,
-        sourcePdfKey,
-        sourcePdfSizeBytes: sourcePdf.length,
+        sourcePdfFilename: first.sourcePdfFilename,
+        sourcePdfHash: first.sourcePdfHash,
+        sourcePdfKey: first.sourcePdfKey,
+        sourcePdfSizeBytes: first.sourcePdfSizeBytes,
         status: "draft",
         title: source.title,
         updatedAt: now,
@@ -1028,6 +1167,7 @@ export async function copyEnvelopeToDraft(
         ],
       );
 
+      await insertAdditionalDocuments(tx, copies);
       for (const page of pages) {
         await tx.query(
           `
@@ -1036,8 +1176,8 @@ export async function copyEnvelopeToDraft(
               envelope_id,
               page_number,
               width_pt,
-              height_pt
-            ) VALUES ($1, $2, $3, $4, $5)
+              height_pt,document_id
+            ) VALUES ($1, $2, $3, $4, $5,$6)
           `,
           [
             randomUUID(),
@@ -1045,6 +1185,7 @@ export async function copyEnvelopeToDraft(
             page.pageNumber,
             page.widthPt,
             page.heightPt,
+            documentIds.get(page.documentId ?? sourceEnvelopeId),
           ],
         );
       }
@@ -1139,9 +1280,9 @@ export async function copyEnvelopeToDraft(
               updated_at,
               options,
               group_id,
-              date_format
+              date_format, document_id
             ) VALUES (
-              $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, NULL, NULL, NULL, NULL, $12, $13, $14::jsonb, $15, $16
+              $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, NULL, NULL, NULL, NULL, $12, $13, $14::jsonb, $15, $16, $17
             )
           `,
           [
@@ -1163,6 +1304,7 @@ export async function copyEnvelopeToDraft(
               : null,
             field.groupId ?? null,
             field.type === "date" ? (field.dateFormat ?? null) : null,
+            documentIds.get(field.documentId ?? sourceEnvelopeId),
           ],
         );
       }
@@ -1178,9 +1320,11 @@ export async function copyEnvelopeToDraft(
         },
         tx,
       );
+      await clearDraftStorageIntent(tx, newEnvelopeId);
     }, database);
   } catch (error) {
-    await storageService.deleteObject(sourcePdfKey).catch(() => undefined);
+    for (const key of await abandonDraftSources(database, newEnvelopeId))
+      await deletePendingFile(key, database, storageService);
     throw error;
   }
 
@@ -1191,6 +1335,7 @@ export function buildCreateEnvelopeResponse(
   result: DraftEnvelopeResult,
 ): CreateEnvelopeResponse {
   return envelopeCreateResponseSchema.parse({
+    documents: result.documents.map((doc) => documentPreview(doc, "browser")),
     envelopeId: result.envelope.id,
     pageCount: result.envelope.pageCount,
     redirectPath: `/envelopes/${result.envelope.id}/signers`,
@@ -1214,6 +1359,7 @@ function mapEnvelopePageRow(row: EnvelopePageRow): EnvelopePageRecord {
 
 function mapFieldRow(row: FieldRow): PersistedFieldRecord {
   return fieldRecordSchema.parse({
+    documentId: row.documentId,
     checked: row.checked,
     createdAt: row.createdAt,
     envelopeId: row.envelopeId,
@@ -1485,6 +1631,7 @@ async function listEnvelopePagesForEnvelopeId(
       SELECT
         id,
         envelope_id AS "envelopeId",
+        document_id AS "documentId",
         page_number AS "pageNumber",
         width_pt AS "widthPt",
         height_pt AS "heightPt"
@@ -1513,6 +1660,7 @@ async function listFieldsForEnvelopeIds(
       SELECT
         id,
         envelope_id AS "envelopeId",
+        document_id AS "documentId",
         signer_id AS "signerId",
         type,
         page,
@@ -1709,25 +1857,6 @@ export async function findUnreadableDropdown(
   return null;
 }
 
-/** The fields with each group of radio buttons counted once. */
-function withRadioGroupsOnce(fields: readonly FieldRecord[]): FieldRecord[] {
-  const seenGroups = new Set<string>();
-
-  return fields.filter((field) => {
-    if (field.type !== "radio" || !field.groupId) {
-      return true;
-    }
-
-    if (seenGroups.has(field.groupId)) {
-      return false;
-    }
-
-    seenGroups.add(field.groupId);
-
-    return true;
-  });
-}
-
 function getMissingSignatureSigner(
   signers: readonly PersistedSignerRecord[],
   fieldsBySigner: ReadonlyMap<string, readonly FieldRecord[]>,
@@ -1767,6 +1896,7 @@ function signersWithSteps(
 function describeSigningOrderProblem(
   signers: readonly PersistedSignerRecord[],
   fieldsBySigner: ReadonlyMap<string, readonly FieldRecord[]>,
+  packet: boolean,
 ): string | null {
   if (!signers.some((signer) => signer.role !== "approver")) {
     return "Add at least one signer. Approvers approve or reject, so someone else has to sign.";
@@ -1781,6 +1911,8 @@ function describeSigningOrderProblem(
   if (approverWithFields) {
     return `${approverWithFields.name} is an approver, and approvers have no fields. Remove their fields, or make them a signer.`;
   }
+
+  if (packet) return null;
 
   const missingSignatureSigner = getMissingSignatureSigner(
     signers,
@@ -1959,6 +2091,10 @@ export function buildTimelineDescription(event: AuditEventRecord): string {
       return declineReason
         ? `Declined by ${targetLabel} — ${declineReason}`
         : `Declined by ${targetLabel}`;
+    case "provider_document_signed":
+      return `Document signed by ${targetLabel}`;
+    case "review_completed":
+      return `Review completed by ${targetLabel}`;
     case "approved":
       return `Approved by ${targetLabel}`;
     case "rejected":
@@ -2014,6 +2150,8 @@ function buildDetailSignerStatusDetail(
   previousSignerName?: string,
 ): EnvelopeDetailSignerView["statusDetail"] {
   const approver = signer.role === "approver";
+
+  if (signer.status === "reviewed") return undefined;
 
   if (signer.status === "signed" && signer.signedAt) {
     return {
@@ -2348,13 +2486,19 @@ export async function getEnvelopeDetailDataForUser(
     return null;
   }
 
-  const [signersByEnvelope, fieldsByEnvelope, auditEvents, copyRecipients] =
-    await Promise.all([
-      listSignersForEnvelopeIds([envelopeId], database),
-      listFieldsForEnvelopeIds([envelopeId], database),
-      listAuditEventsForEnvelope(envelopeId, database),
-      listCopyRecipientsForEnvelopeId(envelopeId, database),
-    ]);
+  const [
+    signersByEnvelope,
+    fieldsByEnvelope,
+    auditEvents,
+    copyRecipients,
+    documents,
+  ] = await Promise.all([
+    listSignersForEnvelopeIds([envelopeId], database),
+    listFieldsForEnvelopeIds([envelopeId], database),
+    listAuditEventsForEnvelope(envelopeId, database),
+    listCopyRecipientsForEnvelopeId(envelopeId, database),
+    listEnvelopeDocuments(database, envelopeId),
+  ]);
   const signers = signersByEnvelope.get(envelopeId) ?? [];
   const fields = fieldsByEnvelope.get(envelopeId) ?? [];
   const fieldCountsBySigner = new Map(
@@ -2456,6 +2600,12 @@ export async function getEnvelopeDetailDataForUser(
   }
 
   return {
+    documents: senderDocumentViews(
+      documents,
+      envelopeId,
+      envelope.status === "completed",
+      "browser",
+    ),
     copyRecipients,
     createdAt: envelope.createdAt,
     finalizationPending: Boolean(envelope.finalizationPending),
@@ -2521,9 +2671,11 @@ export async function getDraftEnvelopeDocumentForUser(
   userId: string,
   envelopeId: string,
   {
+    documentId,
     database = getDb(),
     storageService = createStorageService(),
   }: {
+    documentId?: string;
     database?: DbExecutor;
     storageService?: StorageService;
   } = {},
@@ -2534,15 +2686,23 @@ export async function getDraftEnvelopeDocumentForUser(
     throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
   }
 
+  const source =
+    documentId === undefined
+      ? envelope
+      : (await listEnvelopeDocuments(database, envelopeId)).find(
+          (doc) => doc.id === documentId,
+        );
+  if (!source)
+    throw new EnvelopeDocumentAccessError("Document not found.", 404);
   try {
-    const object = await storageService.getObject(envelope.sourcePdfKey);
+    const object = await storageService.getObject(source.sourcePdfKey);
 
     return {
       body: object.body,
       contentLength: object.contentLength ?? object.body.length,
       contentType: object.contentType ?? "application/pdf",
-      fileName: envelope.sourcePdfFilename,
-      sourcePdfSha256: envelope.sourcePdfHash,
+      fileName: source.sourcePdfFilename,
+      sourcePdfSha256: source.sourcePdfHash,
     };
   } catch (error) {
     if (
@@ -2575,48 +2735,34 @@ export async function saveEnvelopeThumbnailForUser(
     database = getDb(),
     storageService = createStorageService(),
   }: {
-    database?: DbExecutor;
+    database?: DbPool;
     storageService?: StorageService;
   } = {},
 ): Promise<void> {
   assertThumbnailImage(body);
 
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  await withTransaction(async (tx) => {
+    const envelope = await getEnvelopeByIdForUser(userId, envelopeId, tx, {
+      lock: true,
+    });
 
-  if (!envelope) {
-    throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
-  }
+    if (!envelope) {
+      throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
+    }
 
-  const key = buildEnvelopeThumbnailKey({
-    envelopeId: envelope.id,
-    sourcePdfKey: envelope.sourcePdfKey,
-    userId,
-  });
+    const key = buildEnvelopeThumbnailKey({
+      envelopeId: envelope.id,
+      sourcePdfKey: envelope.sourcePdfKey,
+      userId,
+    });
 
-  await storageService.putObject({
-    body,
-    contentType: THUMBNAIL_CONTENT_TYPE,
-    keepExisting: true,
-    key,
-  });
-
-  // The envelope may have been deleted while the picture was being written:
-  // by its owner, by the cleanup job or with the whole account. Each of
-  // those removes the row first and the files after, so a row that is still
-  // here now will have this picture removed with it. A row that is gone has
-  // already had its files removed, and nothing would ever come back for this
-  // one.
-  const envelopeAfterWrite = await getEnvelopeByIdForUser(
-    userId,
-    envelopeId,
-    database,
-  );
-
-  if (!envelopeAfterWrite) {
-    await storageService.deleteObject(key);
-
-    throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
-  }
+    await storageService.putObject({
+      body,
+      contentType: THUMBNAIL_CONTENT_TYPE,
+      keepExisting: true,
+      key,
+    });
+  }, database);
 }
 
 export type EnvelopeThumbnail =
@@ -2697,7 +2843,8 @@ export async function getPrepareEnvelopeDataForUser(
   // refused and it asks for a reload, rather than an older list being
   // taken as the latest.
   const fieldsRevision = await readFieldsRevision(envelopeId, database);
-  const [fieldsByEnvelope, pages, signers] = await Promise.all([
+  const [documents, fieldsByEnvelope, pages, signers] = await Promise.all([
+    listEnvelopeDocuments(database, envelopeId),
     listFieldsForEnvelopeIds([envelopeId], database),
     listEnvelopePagesForEnvelopeId(envelopeId, database),
     listSignersForEnvelopeId(envelopeId, database),
@@ -2705,6 +2852,10 @@ export async function getPrepareEnvelopeDataForUser(
 
   return {
     envelopeId,
+    documents: documents.map((document) => ({
+      ...documentPreview(document, "browser"),
+      pages: pages.filter((page) => page.documentId === document.id),
+    })),
     fields: fieldsByEnvelope.get(envelopeId) ?? [],
     fieldsRevision,
     pageCount: envelope.pageCount,
@@ -2734,8 +2885,9 @@ export async function getReviewEnvelopeDataForUser(
     return null;
   }
 
-  const [signersByEnvelope, fieldsByEnvelope, copyRecipients] =
+  const [documents, signersByEnvelope, fieldsByEnvelope, copyRecipients] =
     await Promise.all([
+      listEnvelopeDocuments(database, envelopeId),
       listSignersForEnvelopeIds([envelopeId], database),
       listFieldsForEnvelopeIds([envelopeId], database),
       listCopyRecipientsForEnvelopeId(envelopeId, database),
@@ -2745,9 +2897,14 @@ export async function getReviewEnvelopeDataForUser(
   const fieldsBySigner = buildFieldsBySigner(fields);
   const signingOrderProblem =
     signers.length > 0
-      ? describeSigningOrderProblem(signers, fieldsBySigner)
+      ? describeSigningOrderProblem(
+          signers,
+          fieldsBySigner,
+          documents.length > 1,
+        )
       : null;
-  const isEmpty = signers.length === 0 || fields.length === 0;
+  const isEmpty =
+    signers.length === 0 || (documents.length === 1 && fields.length === 0);
   const choiceProblem = describeChoiceProblem(signers, fields);
   const provider = configuredSigningProvider();
   const part11Mode = (await readStoredSettings(database))?.part11Mode ?? false;
@@ -2759,6 +2916,9 @@ export async function getReviewEnvelopeDataForUser(
       ? PART11_SHARED_EMAIL_MESSAGE
       : describeSharedEmailSameStep(signersWithSteps(signers));
   const disabledReason =
+    (documents.length > 1 && !isMultiDocumentEnvelopesEnabled()
+      ? MULTI_DOCUMENT_DISABLED
+      : null) ??
     signingOrderProblem ??
     choiceProblem ??
     approverProblem ??
@@ -2772,6 +2932,10 @@ export async function getReviewEnvelopeDataForUser(
       provider && !part11Mode && !hasApprovers ? { name: provider.name } : null,
     copyRecipients,
     disabledReason,
+    documents: documents.map((doc) => ({
+      ...documentPreview(doc, "browser"),
+      sizeLabel: formatFileSize(doc.sourcePdfSizeBytes),
+    })),
     envelopeId,
     filename: envelope.sourcePdfFilename,
     isEmpty,
@@ -2917,6 +3081,12 @@ export async function sendDraftEnvelope(
     throw new EnvelopeMutationError("Only draft envelopes can be sent.", 409);
   }
 
+  const documentCount = await queryOne<{ count: number }>(
+    database,
+    "SELECT count(*)::int AS count FROM envelope_documents WHERE envelope_id = $1",
+    [envelopeId],
+  );
+  checkDraftDocumentCount(documentCount?.count ?? 0);
   const checkedParties = await readDraftParties(envelopeId, database);
   const { fields, signers } = checkedParties;
 
@@ -2929,7 +3099,10 @@ export async function sendDraftEnvelope(
     throw new EnvelopeMutationError(draftRecipientsChangedMessage, 409);
   }
 
-  if (signers.length === 0 || fields.length === 0) {
+  if (
+    signers.length === 0 ||
+    (documentCount?.count === 1 && fields.length === 0)
+  ) {
     throw new EnvelopeMutationError(
       "Add signers and place fields before sending this envelope.",
       400,
@@ -2948,6 +3121,7 @@ export async function sendDraftEnvelope(
   const signingOrderProblem = describeSigningOrderProblem(
     signers,
     buildFieldsBySigner(fields),
+    (documentCount?.count ?? 0) > 1,
   );
 
   if (signingOrderProblem) {
@@ -3886,6 +4060,7 @@ export async function correctSentEnvelopeSigner(
     }
 
     const signer = await queryOne<{
+      hasSignedDocument: boolean;
       consentedAt: number | null;
       email: string;
       emailCodeAttempts: number;
@@ -3905,6 +4080,7 @@ export async function correctSentEnvelopeSigner(
       tx,
       `
         SELECT
+          exists(select 1 from provider_signing_sessions sessions where sessions.signer_id=signers.id and sessions.envelope_id=signers.envelope_id and sessions.state='completed') AS "hasSignedDocument",
           consented_at AS "consentedAt",
           email,
           email_code_attempts AS "emailCodeAttempts",
@@ -3931,7 +4107,12 @@ export async function correctSentEnvelopeSigner(
       throw new EnvelopeMutationError("Envelope not found.", 404);
     }
 
-    if (signer.status === "signed") {
+    if (signer.status === "reviewed")
+      throw new EnvelopeMutationError(
+        "This person has completed their review and cannot be corrected.",
+        409,
+      );
+    if (signer.status === "signed" || signer.hasSignedDocument) {
       throw new EnvelopeMutationError(
         "This person has already signed and cannot be corrected.",
         409,
@@ -4703,13 +4884,27 @@ export async function replaceDraftEnvelopeFields(
   }
 
   const pages = await listEnvelopePagesForEnvelopeId(envelopeId, database);
-  const pageNumbers = new Set(pages.map((page) => page.pageNumber));
+  const pagesByDocument = new Map<string, Set<number>>();
+  for (const page of pages) {
+    const id = page.documentId ?? envelopeId;
+    const numbers = pagesByDocument.get(id) ?? new Set<number>();
+    numbers.add(page.pageNumber);
+    pagesByDocument.set(id, numbers);
+  }
+  const soleDocumentId =
+    pagesByDocument.size === 1
+      ? pagesByDocument.keys().next().value
+      : undefined;
   const usedFieldIds = new Set<string>();
   const updatedAt = Math.floor(Date.now() / 1000);
   const preparedFields = parsedInput.fields.map((field) => {
     const parsedField = fieldPlacementSchema.parse(field);
 
-    if (!pageNumbers.has(parsedField.page)) {
+    const documentId = parsedField.documentId ?? soleDocumentId;
+    if (
+      !documentId ||
+      !pagesByDocument.get(documentId)?.has(parsedField.page)
+    ) {
       throw new EnvelopeMutationError(
         "Each field must be placed on an existing page in this document.",
         400,
@@ -4726,6 +4921,7 @@ export async function replaceDraftEnvelopeFields(
 
     return {
       ...parsedField,
+      documentId,
       id: fieldId,
       updatedAt,
     };
@@ -4811,9 +5007,9 @@ export async function replaceDraftEnvelopeFields(
             updated_at,
             options,
             group_id,
-            date_format
+            date_format, document_id
           ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, NULL, NULL, NULL, NULL, $12, $13, $14::jsonb, $15, $16
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, NULL, NULL, NULL, NULL, $12, $13, $14::jsonb, $15, $16, $17
           )
         `,
         [
@@ -4835,6 +5031,7 @@ export async function replaceDraftEnvelopeFields(
             : null,
           field.groupId ?? null,
           field.type === "date" ? (field.dateFormat ?? null) : null,
+          field.documentId,
         ],
       );
     }
@@ -5228,61 +5425,58 @@ export async function deleteDraftEnvelope(
   userId: string,
   envelopeId: string,
   {
+    releaseReservations = [],
     database = getDb(),
     storageService = createStorageService(),
   }: {
-    database?: DbExecutor;
+    releaseReservations?: UploadReservation[];
+    database?: DbPool;
     storageService?: StorageService;
   } = {},
 ): Promise<EnvelopeRecord> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const { envelope, keys } = await withTransaction(async (tx) => {
+    const envelope = await getEnvelopeByIdForUser(userId, envelopeId, tx);
 
-  if (!envelope) {
-    throw new EnvelopeMutationError("Envelope not found.", 404);
-  }
+    if (!envelope) {
+      throw new EnvelopeMutationError("Envelope not found.", 404);
+    }
 
-  if (envelope.status !== "draft") {
-    throw new EnvelopeMutationError(
-      "Only draft envelopes can be deleted.",
-      409,
-    );
-  }
+    if (envelope.status !== "draft") {
+      throw new EnvelopeMutationError(
+        "Only draft envelopes can be deleted.",
+        409,
+      );
+    }
 
-  const deleteResult = await database.query(
-    `
+    await lockDraftEnvelope(userId, envelopeId, tx);
+    const artifacts = await listEnvelopeStorageKeys(envelopeId, tx);
+    const deleteResult = await tx.query(
+      `
       DELETE FROM envelopes
       WHERE id = $1 AND user_id = $2 AND status = 'draft'
     `,
-    [envelopeId, userId],
-  );
-
-  if (deleteResult.rowCount !== 1) {
-    throw new EnvelopeMutationError(
-      "This draft envelope can no longer be deleted.",
-      409,
+      [envelopeId, userId],
     );
-  }
 
-  await storageService.deleteObject(envelope.sourcePdfKey).catch((error) => {
-    console.error(
-      `Failed to delete source PDF for draft envelope ${envelopeId}:`,
-      error,
-    );
-  });
-  await storageService
-    .deleteObject(
-      buildEnvelopeThumbnailKey({
-        envelopeId,
-        sourcePdfKey: envelope.sourcePdfKey,
-        userId,
-      }),
-    )
-    .catch((error) => {
-      console.error(
-        `Failed to delete the thumbnail for draft envelope ${envelopeId}:`,
-        error,
+    if (deleteResult.rowCount !== 1) {
+      throw new EnvelopeMutationError(
+        "This draft envelope can no longer be deleted.",
+        409,
       );
-    });
+    }
+
+    const keys = await queueRetiredEnvelopeFiles(
+      envelopeId,
+      artifacts,
+      Math.floor(Date.now() / 1000),
+      tx,
+    );
+    for (const { marker, generation } of releaseReservations)
+      await queueClaimRelease(tx, generation, marker);
+    return { envelope, keys };
+  }, database);
+  for (const key of keys)
+    await deleteRetiredFile(key, database, storageService);
 
   return envelope;
 }

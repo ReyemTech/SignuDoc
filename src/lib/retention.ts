@@ -12,6 +12,7 @@ import { tryDeliverWorkflowEmails } from "./recovery/workflow-email.ts";
 import { describeFilesToKeep, keepPronoun } from "./files-to-keep.ts";
 import {
   type DbExecutor,
+  type DbPool,
   getDb,
   queryMany,
   queryOne,
@@ -22,6 +23,7 @@ import {
   buildEnvelopeThumbnailKey,
   getRecipientCertificateKey,
   parseFinalizationAttemptKey,
+  parseFixedFinalizationKey,
 } from "./services/storage-keys.ts";
 import {
   createStorageService,
@@ -56,9 +58,11 @@ type EnvelopeArtifactRow = {
   userId: string;
 };
 
-type FieldImageRow = {
+type ArtifactKeyRow = {
+  kind: "source" | "evidence" | "object";
+  userId: string | null;
   envelopeId: string;
-  imageKey: string;
+  storageKey: string;
 };
 
 export type ScheduledAccountClosure = {
@@ -179,7 +183,7 @@ async function listEnvelopeArtifactsForUser(
   );
 }
 
-async function listFieldImagesForEnvelopeIds(
+async function listRelatedStorageKeys(
   envelopeIds: readonly string[],
   database: DbExecutor,
 ): Promise<Map<string, string[]>> {
@@ -190,38 +194,50 @@ async function listFieldImagesForEnvelopeIds(
   const placeholders = envelopeIds
     .map((_, index) => `$${String(index + 1)}`)
     .join(", ");
-  // Drawn signatures, and the PDF revisions of signers who signed through a
-  // signing provider (see provider-signing.ts): files named in rows rather
-  // than kept at a fixed key.
-  const rows = await queryMany<FieldImageRow>(
+  const rows = await queryMany<ArtifactKeyRow>(
     database,
     `
-      SELECT
-        envelope_id AS "envelopeId",
-        image_key AS "imageKey"
-      FROM fields
-      WHERE envelope_id IN (${placeholders})
-        AND image_key IS NOT NULL
-      UNION
-      SELECT id, revision_key
-      FROM envelopes
-      WHERE id IN (${placeholders})
-        AND revision_key IS NOT NULL
-      UNION
-      SELECT envelope_id, revision_key
-      FROM provider_signing_sessions
-      WHERE envelope_id IN (${placeholders})
-        AND revision_key <> ''
+      SELECT envelope_id AS "envelopeId", image_key AS "storageKey", 'object' AS kind, NULL::text AS "userId"
+      FROM fields WHERE envelope_id IN (${placeholders}) AND image_key IS NOT NULL
+      UNION ALL
+      SELECT id, revision_key, 'object', NULL FROM envelopes
+      WHERE id IN (${placeholders}) AND revision_key IS NOT NULL
+      UNION ALL
+      SELECT envelope_id, revision_key, 'object', NULL FROM provider_signing_sessions
+      WHERE envelope_id IN (${placeholders}) AND revision_key <> ''
+      UNION ALL
+      SELECT d.envelope_id, artifact.key, artifact.kind, e.user_id
+      FROM envelope_documents d JOIN envelopes e ON e.id=d.envelope_id
+      CROSS JOIN LATERAL (VALUES (d.source_pdf_key, 'source'), (d.signed_pdf_key, 'object'),
+        (d.provider_revision_key, 'object'), (d.evidence_key, 'evidence')) AS artifact(key, kind)
+      WHERE d.envelope_id IN (${placeholders}) AND artifact.key IS NOT NULL
+      UNION ALL
+      SELECT j.envelope_id, unnest(a.storage_keys), 'object', NULL
+      FROM finalization_attempts a JOIN recovery_jobs j ON j.id=a.job_id
+      WHERE j.envelope_id IN (${placeholders})
+      UNION ALL
+      SELECT j.envelope_id, unnest(c.storage_keys), 'object', NULL
+      FROM finalization_document_checkpoints c JOIN recovery_jobs j ON j.id=c.job_id
+      WHERE j.envelope_id IN (${placeholders})
     `,
     envelopeIds,
   );
 
   const keysByEnvelopeId = new Map<string, string[]>();
-
   for (const row of rows) {
-    const currentKeys = keysByEnvelopeId.get(row.envelopeId) ?? [];
-    currentKeys.push(row.imageKey);
-    keysByEnvelopeId.set(row.envelopeId, currentKeys);
+    const keys = keysByEnvelopeId.get(row.envelopeId) ?? [];
+    keys.push(row.storageKey);
+    if (row.kind === "source" && row.userId)
+      keys.push(
+        buildEnvelopeThumbnailKey({
+          envelopeId: row.envelopeId,
+          sourcePdfKey: row.storageKey,
+          userId: row.userId,
+        }),
+      );
+    if (row.kind === "evidence")
+      keys.push(getRecipientCertificateKey(row.storageKey));
+    keysByEnvelopeId.set(row.envelopeId, keys);
   }
 
   return keysByEnvelopeId;
@@ -237,33 +253,14 @@ function thumbnailKeyOf(
   });
 }
 
-/**
- * The sender's browser can store a first-page picture while its envelope is
- * being deleted. The upload keeps the picture when the envelope's row is
- * still there, so anything that deletes files before the row has to look
- * once more after the row has gone. An upload that finishes later than this
- * finds no row and removes its own picture.
- */
-async function deleteThumbnailStoredMeanwhile(
-  envelope: Pick<EnvelopeArtifactRow, "id" | "sourcePdfKey" | "userId">,
-  storageService: StorageService,
-) {
-  await storageService.deleteObject(thumbnailKeyOf(envelope)).catch((error) => {
-    console.error(
-      `Failed to delete a late thumbnail for deleted envelope ${envelope.id}:`,
-      error,
-    );
-  });
-}
-
 function buildEnvelopeStorageKeys(
   envelope: Pick<
     EnvelopeArtifactRow,
     "evidenceKey" | "id" | "signedPdfKey" | "sourcePdfKey" | "status" | "userId"
   >,
-  fieldImageKeys: readonly string[],
+  relatedKeys: readonly string[],
 ): string[] {
-  const keys = new Set<string>(fieldImageKeys);
+  const keys = new Set<string>(relatedKeys);
 
   keys.add(envelope.sourcePdfKey);
   // A picture of the first page is as private as the document itself.
@@ -279,15 +276,6 @@ function buildEnvelopeStorageKeys(
   }
 
   return [...keys];
-}
-
-async function deleteStorageKeys(
-  keys: readonly string[],
-  storageService: StorageService,
-) {
-  for (const key of keys) {
-    await storageService.deleteObject(key);
-  }
 }
 
 // An expired download link is kept for a year so the signer can still use
@@ -343,23 +331,40 @@ async function endAbandonedProviderSessions(
   return ended.rowCount ?? 0;
 }
 
-/**
- * Deletes the signer revisions nothing needs any more: those of sessions
- * that failed, and those a later signer's revision replaced (it contains
- * them). Each is deleted when that happens, and again here in case that
- * delete failed. A session's key is cleared only once its file is gone, so a
- * delete that fails now is tried again at the next cleanup. The envelope's
- * current revision is never one of them: only a completed session sets it,
- * in the same transaction that completes the session.
- */
+/** Retire session pointers and persist the last owner's storage ticket together. */
+export async function retireProviderRevision(
+  tx: DbExecutor,
+  envelopeId: string,
+  key: string,
+): Promise<string | null> {
+  if (!key) return null;
+  await tx.query(
+    `UPDATE provider_signing_sessions SET revision_key=''
+    WHERE envelope_id=$1 AND revision_key=$2 AND (state='failed' OR (state='completed'
+      AND NOT EXISTS (SELECT 1 FROM envelopes WHERE id=$1 AND revision_key=$2)
+      AND NOT EXISTS (SELECT 1 FROM envelope_documents WHERE envelope_id=$1 AND provider_revision_key=$2)))`,
+    [envelopeId, key],
+  );
+  const keys = await queueRetiredEnvelopeFiles(
+    envelopeId,
+    [key],
+    getCurrentUnixTimestamp(),
+    tx,
+  );
+  return keys[0] ?? null;
+}
+
 async function deleteUnusedProviderRevisions(
   database: DbExecutor,
   storageService: StorageService,
 ) {
-  const unused = await queryMany<{ id: string; revisionKey: string }>(
+  const unused = await queryMany<{
+    envelopeId: string;
+    revisionKey: string;
+  }>(
     database,
     `
-      SELECT sessions.id, sessions.revision_key AS "revisionKey"
+      SELECT sessions.envelope_id AS "envelopeId", sessions.revision_key AS "revisionKey"
       FROM provider_signing_sessions sessions
       JOIN envelopes ON envelopes.id = sessions.envelope_id
       WHERE sessions.revision_key <> ''
@@ -368,6 +373,7 @@ async function deleteUnusedProviderRevisions(
           OR (
             sessions.state = 'completed'
             AND envelopes.revision_key IS DISTINCT FROM sessions.revision_key
+            AND NOT EXISTS (SELECT 1 FROM envelope_documents d WHERE d.envelope_id=sessions.envelope_id AND d.provider_revision_key=sessions.revision_key)
           )
         )
       ORDER BY sessions.created_at
@@ -377,24 +383,13 @@ async function deleteUnusedProviderRevisions(
   );
 
   for (const session of unused) {
-    try {
-      await storageService.deleteObject(session.revisionKey);
-    } catch (error) {
-      console.error(
-        `Failed to delete the unused signer revision of session ${session.id}:`,
-        error,
-      );
-      continue;
-    }
-
-    await database.query(
-      `
-        UPDATE provider_signing_sessions
-        SET revision_key = ''
-        WHERE id = $1 AND revision_key = $2
-      `,
-      [session.id, session.revisionKey],
-    );
+    const retire = (tx: DbExecutor) =>
+      retireProviderRevision(tx, session.envelopeId, session.revisionKey);
+    const key = isPool(database)
+      ? await withTransaction(retire, database)
+      : await retire(database);
+    if (key && isPool(database))
+      await deleteRetiredFile(key, database, storageService);
   }
 }
 
@@ -616,7 +611,7 @@ async function deleteAccountRows(
   }
 
   const envelopes = await listEnvelopeArtifactsForUser(userId, database);
-  const fieldImagesByEnvelopeId = await listFieldImagesForEnvelopeIds(
+  const relatedKeysByEnvelope = await listRelatedStorageKeys(
     envelopes.map((envelope) => envelope.id),
     database,
   );
@@ -625,7 +620,7 @@ async function deleteAccountRows(
   for (const envelope of envelopes) {
     const keys = buildEnvelopeStorageKeys(
       envelope,
-      fieldImagesByEnvelopeId.get(envelope.id) ?? [],
+      relatedKeysByEnvelope.get(envelope.id) ?? [],
     );
     for (const key of keys) {
       if (!storageKeys.has(key)) {
@@ -709,15 +704,6 @@ async function deleteAccountRows(
     );
   }
 
-  await queuePendingFileDeletions(
-    [...storageKeys.entries()].map(([storageKey, envelopeId]) => ({
-      envelopeId,
-      storageKey,
-    })),
-    now,
-    database,
-  );
-
   await database.query(
     `
       DELETE FROM "user"
@@ -726,7 +712,7 @@ async function deleteAccountRows(
     [userId],
   );
 
-  return [...storageKeys.keys()];
+  return queueRetiredFiles(storageKeys, now, database);
 }
 
 async function purgeQueuedAccount(
@@ -767,7 +753,7 @@ async function purgeQueuedAccount(
   let filesLeft = false;
 
   for (const key of storageKeys) {
-    if (!(await deletePendingFile(key, database, storageService))) {
+    if (!(await deleteRetiredFile(key, database, storageService))) {
       filesLeft = true;
     }
   }
@@ -781,10 +767,9 @@ async function purgeQueuedAccount(
  */
 async function deleteStaleDraftRow(
   envelope: EnvelopeArtifactRow,
-  keys: readonly string[],
   now: number,
   tx: DbExecutor,
-): Promise<boolean> {
+): Promise<string[] | null> {
   const locked = await tx.query(
     `
       SELECT 1
@@ -799,10 +784,10 @@ async function deleteStaleDraftRow(
   );
 
   if (locked.rowCount !== 1) {
-    return false;
+    return null;
   }
 
-  await queueFileDeletions(envelope.id, keys, now, tx);
+  const keys = await listEnvelopeStorageKeys(envelope.id, tx);
   await tx.query(
     `
       DELETE FROM envelopes
@@ -814,7 +799,7 @@ async function deleteStaleDraftRow(
     [envelope.id, envelope.userId, envelope.updatedAt],
   );
 
-  return true;
+  return queueRetiredEnvelopeFiles(envelope.id, keys, now, tx);
 }
 
 async function purgeStaleDraftEnvelope(
@@ -822,29 +807,23 @@ async function purgeStaleDraftEnvelope(
   now: number,
   database: DbExecutor,
   storageService: StorageService,
-  fieldImagesByEnvelopeId: ReadonlyMap<string, readonly string[]>,
 ): Promise<{ deleted: boolean; filesLeft: boolean }> {
-  const keys = buildEnvelopeStorageKeys(
-    envelope,
-    fieldImagesByEnvelopeId.get(envelope.id) ?? [],
-  );
   // The row goes first, in one transaction with its files on the queue,
   // then the files. A storage failure or crash after commit leaves the
   // keys queued for the next sweep.
-  const removeRow = (tx: DbExecutor) =>
-    deleteStaleDraftRow(envelope, keys, now, tx);
-  const deleted = isPool(database)
+  const removeRow = (tx: DbExecutor) => deleteStaleDraftRow(envelope, now, tx);
+  const keys = isPool(database)
     ? await withTransaction(removeRow, database)
     : await removeRow(database);
 
-  if (!deleted) {
+  if (!keys) {
     return { deleted: false, filesLeft: false };
   }
 
   let filesLeft = false;
 
   for (const key of keys) {
-    if (!(await deletePendingFile(key, database, storageService))) {
+    if (!(await deleteRetiredFile(key, database, storageService))) {
       filesLeft = true;
     }
   }
@@ -868,18 +847,17 @@ type FinishedEnvelopeRow = EnvelopeArtifactRow & {
  */
 async function deleteFinishedEnvelopeRow(
   envelope: FinishedEnvelopeRow,
-  keys: readonly string[],
   now: number,
   scheduledDeletionsExist: boolean,
   tx: DbExecutor,
-): Promise<boolean> {
+): Promise<string[] | null> {
   const locked = await tx.query(
     `SELECT 1 FROM envelopes WHERE id = $1 AND status = $2 FOR UPDATE`,
     [envelope.id, envelope.status],
   );
 
   if (locked.rowCount !== 1) {
-    return false;
+    return null;
   }
 
   if (scheduledDeletionsExist) {
@@ -893,14 +871,14 @@ async function deleteFinishedEnvelopeRow(
     );
 
     if (scheduled.rowCount === 1) {
-      return false;
+      return null;
     }
   }
 
-  await queueFileDeletions(envelope.id, keys, now, tx);
+  const keys = await listEnvelopeStorageKeys(envelope.id, tx);
   await tx.query(`DELETE FROM envelopes WHERE id = $1`, [envelope.id]);
 
-  return true;
+  return queueRetiredEnvelopeFiles(envelope.id, keys, now, tx);
 }
 
 async function hasScheduledDeletionsTable(
@@ -1158,9 +1136,8 @@ async function deleteUnderRetentionPolicy(
       return null;
 
     const keys = await listEnvelopeStorageKeys(envelopeId, tx);
-    await queueFileDeletions(envelopeId, keys, now, tx);
     await tx.query("DELETE FROM envelopes WHERE id = $1", [envelopeId]);
-    return keys;
+    return queueRetiredEnvelopeFiles(envelopeId, keys, now, tx);
   };
 
   const keys = isPool(database)
@@ -1169,7 +1146,7 @@ async function deleteUnderRetentionPolicy(
   if (!keys) return false;
   if (isPool(database)) {
     for (const key of keys)
-      await deletePendingFile(key, database, storageService);
+      await deleteRetiredFile(key, database, storageService);
   }
   return true;
 }
@@ -1204,13 +1181,6 @@ async function applyRetentionPeriod(
     },
     database,
   );
-  const fieldImagesByEnvelopeId = policy
-    ? null
-    : await listFieldImagesForEnvelopeIds(
-        candidates.map((envelope) => envelope.id),
-        database,
-      );
-
   const jobs: string[] = [];
   for (const envelope of candidates) {
     const deleteOn = envelope.finishedAt + retentionDays * DAY_IN_SECONDS;
@@ -1259,27 +1229,17 @@ async function applyRetentionPeriod(
         }
         continue;
       }
-      const keys = buildEnvelopeStorageKeys(
-        envelope,
-        fieldImagesByEnvelopeId?.get(envelope.id) ?? [],
-      );
       // The row goes first, in one transaction with the files' place on
       // the queue, then the files. An administrator scheduling the
       // envelope's deletion holds the same lock, so one of the two sees
       // the other: a request made since the list was read keeps it.
       const removeRow = (tx: DbExecutor) =>
-        deleteFinishedEnvelopeRow(
-          envelope,
-          keys,
-          now,
-          scheduledDeletionsExist,
-          tx,
-        );
-      const deleted = isPool(database)
+        deleteFinishedEnvelopeRow(envelope, now, scheduledDeletionsExist, tx);
+      const keys = isPool(database)
         ? await withTransaction(removeRow, database)
         : await removeRow(database);
 
-      if (deleted) {
+      if (keys) {
         summary.finishedEnvelopesDeleted += 1;
 
         // A file that cannot be deleted stays queued for the next sweep,
@@ -1287,7 +1247,7 @@ async function applyRetentionPeriod(
         let filesLeft = false;
 
         for (const key of keys) {
-          if (!(await deletePendingFile(key, database, storageService))) {
+          if (!(await deleteRetiredFile(key, database, storageService))) {
             filesLeft = true;
           }
         }
@@ -1295,8 +1255,6 @@ async function applyRetentionPeriod(
         if (filesLeft) {
           summary.finishedEnvelopeDeletionFailures.push(envelope.id);
         }
-
-        await deleteThumbnailStoredMeanwhile(envelope, storageService);
       }
     } catch (error) {
       summary.finishedEnvelopeDeletionFailures.push(envelope.id);
@@ -1352,24 +1310,34 @@ export async function listEnvelopeStorageKeys(
     return [];
   }
 
-  const fieldImagesByEnvelopeId = await listFieldImagesForEnvelopeIds(
+  const relatedKeysByEnvelope = await listRelatedStorageKeys(
     [envelope.id],
     database,
   );
 
   return buildEnvelopeStorageKeys(
     envelope,
-    fieldImagesByEnvelopeId.get(envelope.id) ?? [],
+    relatedKeysByEnvelope.get(envelope.id) ?? [],
   );
 }
 
 /** How many queued file deletions one cleanup tries, at most. */
 const PENDING_FILE_DELETIONS_PER_SWEEP = 500;
 
+type DeletionQueue =
+  "pending_file_deletions" | "pending_finalization_output_deletions";
+
+function retiredFileQueue(key: string): DeletionQueue {
+  return parseFixedFinalizationKey(key)
+    ? "pending_finalization_output_deletions"
+    : "pending_file_deletions";
+}
+
 async function queuePendingFileDeletions(
   entries: readonly { envelopeId: string; storageKey: string }[],
   now: number,
   database: DbExecutor,
+  queue: DeletionQueue,
 ): Promise<void> {
   if (entries.length === 0) {
     return;
@@ -1377,7 +1345,7 @@ async function queuePendingFileDeletions(
 
   await database.query(
     `
-      INSERT INTO pending_file_deletions (storage_key, envelope_id, queued_at)
+      INSERT INTO ${queue} (storage_key, envelope_id, queued_at)
       SELECT storage_key, envelope_id, $3
       FROM unnest($1::text[], $2::text[]) AS pending(storage_key, envelope_id)
       ON CONFLICT (storage_key) DO NOTHING
@@ -1387,6 +1355,87 @@ async function queuePendingFileDeletions(
       entries.map((entry) => entry.envelopeId),
       now,
     ],
+  );
+}
+
+async function referencedStorageKeys(
+  tx: DbExecutor,
+  keys: readonly string[],
+): Promise<Set<string>> {
+  const shared = await queryMany<{ key: string }>(
+    tx,
+    `
+    SELECT key FROM unnest($1::text[]) AS key
+    WHERE EXISTS (SELECT 1 FROM templates WHERE source_pdf_key=key)
+      OR EXISTS (SELECT 1 FROM envelopes WHERE key IN (source_pdf_key,signed_pdf_key,revision_key,evidence_key)
+        OR evidence_key=regexp_replace(key,'/recipient[.](pdf|json)$','/internal.\\1'))
+      OR EXISTS (SELECT 1 FROM envelope_documents WHERE key IN (source_pdf_key,signed_pdf_key,provider_revision_key,evidence_key)
+        OR evidence_key=regexp_replace(key,'/recipient[.](pdf|json)$','/internal.\\1'))
+      OR EXISTS (SELECT 1 FROM fields WHERE image_key=key)
+      OR EXISTS (SELECT 1 FROM provider_signing_sessions WHERE revision_key=key)
+      OR EXISTS (SELECT 1 FROM finalization_attempts WHERE key=ANY(storage_keys))
+      OR EXISTS (SELECT 1 FROM finalization_document_checkpoints WHERE key=ANY(storage_keys))
+    `,
+    [keys],
+  );
+  return new Set(shared.map((row) => row.key));
+}
+
+/** Acquire these locks after removing the owning rows. When two purges
+ * overlap, the last owner to commit is responsible for their shared files. */
+async function unreferencedRetiredKeys(
+  tx: DbExecutor,
+  candidates: readonly string[],
+) {
+  if (!candidates.length) return [];
+  const keys = [...candidates].sort();
+  await tx.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended(key, 37)) FROM unnest($1::text[]) AS key ORDER BY key",
+    [keys],
+  );
+  const held = await referencedStorageKeys(tx, keys);
+  return keys.filter((key) => !held.has(key));
+}
+
+async function queueRetiredFiles(
+  files: ReadonlyMap<string, string>,
+  now: number,
+  tx: DbExecutor,
+): Promise<string[]> {
+  const retired = await unreferencedRetiredKeys(tx, [...files.keys()]);
+  for (const queue of [
+    "pending_file_deletions",
+    "pending_finalization_output_deletions",
+  ] as const) {
+    const entries = retired
+      .filter((key) => retiredFileQueue(key) === queue)
+      .map((storageKey) => ({
+        storageKey,
+        envelopeId: files.get(storageKey)!,
+      }));
+    await queuePendingFileDeletions(entries, now, tx, queue);
+  }
+  return retired;
+}
+
+export function deleteRetiredFile(
+  key: string,
+  db: DbExecutor,
+  storage: StorageService,
+) {
+  return deletePendingFile(key, db, storage, retiredFileQueue(key));
+}
+
+export function queueRetiredEnvelopeFiles(
+  envelopeId: string,
+  keys: readonly string[],
+  now: number,
+  tx: DbExecutor,
+) {
+  return queueRetiredFiles(
+    new Map(keys.map((key) => [key, envelopeId])),
+    now,
+    tx,
   );
 }
 
@@ -1415,6 +1464,69 @@ export async function queueFileDeletions(
   );
 }
 
+type PublishedOutputKeys = {
+  signed_pdf_key: string | null;
+  evidence_key: string | null;
+};
+
+function lockOutputEnvelope(tx: DbExecutor, envelopeId: string) {
+  return queryOne<PublishedOutputKeys>(
+    tx,
+    "SELECT signed_pdf_key,evidence_key FROM envelopes WHERE id=$1 FOR NO KEY UPDATE",
+    [envelopeId],
+  );
+}
+
+async function isPublishedOutput(
+  tx: DbExecutor,
+  envelope: PublishedOutputKeys | null,
+  key: string,
+  fixed: NonNullable<ReturnType<typeof parseFixedFinalizationKey>>,
+) {
+  if (
+    envelope?.signed_pdf_key === key ||
+    envelope?.evidence_key === fixed.internalKey
+  )
+    return true;
+  return (await referencedStorageKeys(tx, [key])).has(key);
+}
+
+/** An ambiguous COMMIT may already have published some or all of these names. */
+export async function discardUnpublishedFinalizationOutputs(
+  envelopeId: string,
+  keys: readonly string[],
+  database: DbPool,
+  storageService: StorageService,
+) {
+  if (!keys.length) return;
+  const queued = await withTransaction(async (tx) => {
+    const envelope = await lockOutputEnvelope(tx, envelopeId);
+    const abandoned: string[] = [];
+    for (const key of keys) {
+      const fixed = parseFixedFinalizationKey(key);
+      if (!fixed || fixed.envelopeId !== envelopeId)
+        throw new Error("Unrecognized synchronous finalization output");
+      if (!(await isPublishedOutput(tx, envelope, key, fixed)))
+        abandoned.push(key);
+    }
+    if (abandoned.length)
+      await tx.query(
+        `INSERT INTO pending_finalization_output_deletions (storage_key,envelope_id,queued_at)
+          SELECT key,$2,$3 FROM unnest($1::text[]) AS key
+          ON CONFLICT (storage_key) DO NOTHING`,
+        [abandoned, envelopeId, getCurrentUnixTimestamp()],
+      );
+    return abandoned;
+  }, database);
+  for (const key of queued)
+    await deletePendingFile(
+      key,
+      database,
+      storageService,
+      "pending_finalization_output_deletions",
+    );
+}
+
 /**
  * Deletes one queued file and takes it off the queue. Returns false, after
  * logging, when it could not, so it stays queued for the next cleanup.
@@ -1423,38 +1535,42 @@ export async function deletePendingFile(
   key: string,
   database: DbExecutor,
   storageService: StorageService,
+  queue:
+    | "pending_file_deletions"
+    | "pending_finalization_output_deletions" = "pending_file_deletions",
 ): Promise<boolean> {
   try {
-    const attempt = parseFinalizationAttemptKey(key);
-    if (attempt) {
-      // The manifest is removed in the same commit that publishes pointers.
-      // A single snapshot sees the active manifest or the published result.
-      // An abandoned lease can never re-acquire its immutable names.
-      const held = await queryOne(
-        database,
-        `SELECT 1 FROM envelopes WHERE id = $1
-          AND (signed_pdf_key = $2 OR evidence_key = $3)
-        UNION ALL
-        SELECT 1 FROM finalization_attempts WHERE lease_token = $4 AND $2 = ANY(storage_keys)
-        LIMIT 1`,
-        [attempt.envelopeId, key, attempt.internalKey, attempt.leaseToken],
+    const fixed = parseFixedFinalizationKey(key);
+    if (!fixed && queue === "pending_finalization_output_deletions")
+      throw new Error("Unexpected key in finalization output cleanup queue");
+    const remove = async (tx: DbExecutor) => {
+      // Match publication's envelope-before-storage lock order. Other owners
+      // (including templates and restored rows) attach through the key lock.
+      if (fixed) await lockOutputEnvelope(tx, fixed.envelopeId);
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 37))", [
+        key,
+      ]);
+      const ticket = await queryOne(
+        tx,
+        `SELECT 1 FROM ${queue} WHERE storage_key=$1 FOR UPDATE`,
+        [key],
       );
-      if (held) {
-        await database.query(
-          "UPDATE pending_file_deletions SET last_tried_at = $2 WHERE storage_key = $1",
+      if (!ticket) return true;
+      const held = (await referencedStorageKeys(tx, [key])).has(key);
+      if (held && parseFinalizationAttemptKey(key)) {
+        await tx.query(
+          `UPDATE ${queue} SET last_tried_at = $2 WHERE storage_key = $1`,
           [key, getCurrentUnixTimestamp()],
         );
         return false;
       }
-    }
-    // Deleting a file that is already gone succeeds.
-    await storageService.deleteObject(key);
-    await database.query(
-      `DELETE FROM pending_file_deletions WHERE storage_key = $1`,
-      [key],
-    );
-
-    return true;
+      if (!held) await storageService.deleteObject(key);
+      await tx.query(`DELETE FROM ${queue} WHERE storage_key = $1`, [key]);
+      return true;
+    };
+    return isPool(database)
+      ? await withTransaction(remove, database)
+      : await remove(database);
   } catch (error) {
     console.error(
       `Failed to delete stored file ${key}; it stays queued for the next cleanup:`,
@@ -1463,10 +1579,10 @@ export async function deletePendingFile(
     // To the back of the queue, so that files which keep failing do not
     // stop the cleanup from reaching the others.
     await database
-      .query(
-        `UPDATE pending_file_deletions SET last_tried_at = $2 WHERE storage_key = $1`,
-        [key, getCurrentUnixTimestamp()],
-      )
+      .query(`UPDATE ${queue} SET last_tried_at = $2 WHERE storage_key = $1`, [
+        key,
+        getCurrentUnixTimestamp(),
+      ])
       .catch((updateError: unknown) => {
         console.error(
           `Failed to note the failed deletion of stored file ${key}:`,
@@ -1483,11 +1599,18 @@ async function retryPendingFiles(
   storageService: StorageService,
   limit = PENDING_FILE_DELETIONS_PER_SWEEP,
 ): Promise<{ done: number; failures: string[] }> {
-  const pending = await queryMany<{ storageKey: string }>(
+  const pending = await queryMany<{
+    storageKey: string;
+    guarded: boolean;
+  }>(
     database,
     `
-      SELECT storage_key AS "storageKey"
-      FROM pending_file_deletions
+      SELECT storage_key AS "storageKey", guarded
+      FROM (
+        SELECT storage_key, queued_at, last_tried_at, false AS guarded FROM pending_file_deletions
+        UNION ALL
+        SELECT storage_key, queued_at, last_tried_at, true AS guarded FROM pending_finalization_output_deletions
+      ) AS pending
       ORDER BY last_tried_at ASC NULLS FIRST, queued_at ASC, storage_key ASC
       LIMIT $1
     `,
@@ -1496,8 +1619,11 @@ async function retryPendingFiles(
   let done = 0;
   const failures: string[] = [];
 
-  for (const { storageKey } of pending) {
-    if (await deletePendingFile(storageKey, database, storageService)) {
+  for (const { storageKey, guarded } of pending) {
+    const queue = guarded
+      ? "pending_finalization_output_deletions"
+      : "pending_file_deletions";
+    if (await deletePendingFile(storageKey, database, storageService, queue)) {
       done += 1;
     } else {
       failures.push(storageKey);
@@ -1535,48 +1661,35 @@ export async function deleteEnvelopesAndFiles(
     return 0;
   }
 
-  const envelopes = await listEnvelopeArtifacts(envelopeIds, database);
-  const fieldImagesByEnvelopeId = await listFieldImagesForEnvelopeIds(
-    envelopes.map((envelope) => envelope.id),
-    database,
-  );
-  // Files first, then rows: if a file cannot be deleted, the row (and the
-  // list of its files) is still there for the next attempt. Deleting a
-  // file that is already gone succeeds.
-  for (const envelope of envelopes) {
-    await deleteStorageKeys(
-      buildEnvelopeStorageKeys(
-        envelope,
-        fieldImagesByEnvelopeId.get(envelope.id) ?? [],
-      ),
-      storageService,
-    );
-  }
-
   const deleteRows = async (tx: DbExecutor) => {
-    const deleted =
-      envelopes.length > 0
-        ? await tx.query(`DELETE FROM envelopes WHERE id = ANY($1::text[])`, [
-            envelopes.map((envelope) => envelope.id),
-          ])
-        : { rowCount: 0 };
-
-    if (options?.afterDeleteRows) {
-      await options.afterDeleteRows(tx);
+    const envelopes = await queryMany<{ id: string }>(
+      tx,
+      "SELECT id FROM envelopes WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE",
+      [envelopeIds],
+    );
+    const files = new Map<string, string>();
+    for (const { id } of envelopes) {
+      for (const key of await listEnvelopeStorageKeys(id, tx))
+        files.set(key, id);
     }
-
-    return deleted.rowCount ?? 0;
+    const deleted = await tx.query(
+      "DELETE FROM envelopes WHERE id = ANY($1::text[])",
+      [envelopeIds],
+    );
+    if (options?.afterDeleteRows) await options.afterDeleteRows(tx);
+    return {
+      count: deleted.rowCount ?? 0,
+      keys: await queueRetiredFiles(files, getCurrentUnixTimestamp(), tx),
+    };
   };
-  const deletedCount =
-    options?.afterDeleteRows && isPool(database)
-      ? await withTransaction(deleteRows, database)
-      : await deleteRows(database);
-
-  for (const envelope of envelopes) {
-    await deleteThumbnailStoredMeanwhile(envelope, storageService);
-  }
-
-  return deletedCount;
+  const { count, keys } = isPool(database)
+    ? await withTransaction(deleteRows, database)
+    : await deleteRows(database);
+  // An external transaction owns its commit. Its durable queue is drained by the sweeper.
+  if (isPool(database))
+    for (const key of keys)
+      await deleteRetiredFile(key, database, storageService);
+  return count;
 }
 
 export async function runRetentionSweep({
@@ -1592,10 +1705,6 @@ export async function runRetentionSweep({
 } = {}): Promise<RetentionSweepSummary> {
   const staleBefore = now - STALE_DRAFT_RETENTION_DAYS * DAY_IN_SECONDS;
   const staleDrafts = await listStaleDraftEnvelopes(staleBefore, database);
-  const staleDraftFieldImagesByEnvelopeId = await listFieldImagesForEnvelopeIds(
-    staleDrafts.map((envelope) => envelope.id),
-    database,
-  );
   const dueAccountClosures = await listDueAccountClosureRequests(now, database);
   const summary: RetentionSweepSummary = {
     accountPurgeFailures: [],
@@ -1632,7 +1741,6 @@ export async function runRetentionSweep({
         now,
         database,
         storageService,
-        staleDraftFieldImagesByEnvelopeId,
       );
 
       if (result.deleted) {

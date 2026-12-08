@@ -262,3 +262,34 @@ test("radio buttons are judged a group at a time", () => {
   // Too many wins over missing: it is the one that cannot be a mistake.
   assert.equal(judge("b1", "b2"), "too_many");
 });
+
+test("radio questions with the same group ID are counted and validated per document", () => {
+  const button = {
+    type: "radio",
+    groupId: "decision",
+    signerId: "signer",
+    required: true,
+  };
+  const fields = ["agreement", "appendix"].flatMap((documentId) =>
+    ["yes", "no"].map((label) => ({ ...button, documentId, label })),
+  );
+  assert.equal(
+    countAnswerableFields(fields, () => true),
+    2,
+  );
+  assert.deepEqual(findChoiceFieldProblem([fields[0], fields[2]]), {
+    kind: "radio_group_size",
+    signerId: "signer",
+  });
+  assert.equal(
+    judgeRadioGroups(
+      fields,
+      (field) => field.documentId === "agreement" && field.label === "yes",
+    ),
+    "missing",
+  );
+  assert.equal(
+    judgeRadioGroups(fields, (field) => field.label === "yes"),
+    "ok",
+  );
+});

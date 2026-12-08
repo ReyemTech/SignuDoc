@@ -601,3 +601,18 @@ for (const operation of ["getObject", "putObject"] as const) {
     );
   });
 }
+
+test("S3 releases the matching reservation with an ETag precondition", async (t) => {
+  const deletes: unknown[] = [];
+  const service = await createTestService(t, (req, res) => {
+    if (req.method === "GET")
+      res.writeHead(200, { etag: '"current"' }).end("generation");
+    else {
+      deletes.push(req.headers["if-match"]);
+      respondWithError(res, 412, "PreconditionFailed");
+    }
+  });
+  await service.releaseClaim!("uploads/u/marker", "retired");
+  await service.releaseClaim!("uploads/u/marker", "generation");
+  assert.deepEqual(deletes, ['"current"']);
+});

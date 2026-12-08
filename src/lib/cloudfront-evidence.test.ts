@@ -408,7 +408,7 @@ test("the sender-authorized envelope timeline exposes expandable request evidenc
   );
   assert.match(
     signer,
-    /event: "document_requested"[\s\S]*?sourceDocumentSha256: context\.envelope\.sourcePdfHash/,
+    /event: "document_requested"[\s\S]*?sourceDocumentSha256: selected\.sourcePdfHash/,
   );
 });
 
@@ -457,6 +457,7 @@ test("attaches server evidence to existing signing events and successful file ro
     "app/api/signing/[token]/verify/email-code/route.ts",
     "app/api/signing/[token]/submit/route.ts",
     "app/api/signing/[token]/approve/route.ts",
+    "app/api/signing/[token]/review/route.ts",
     "app/api/signing/[token]/decline/route.ts",
   ];
 
@@ -486,6 +487,9 @@ test("attaches server evidence to existing signing events and successful file ro
   for (const path of successfulDownloadRoutes) {
     const source = await readFile(resolve(sourceRoot, path), "utf8");
     assert.match(source, /recordRequestEvidence/, path);
-    assert.match(source, /response\.ok/, path);
+    const evidenceGuard = path.includes("api/v1/envelopes/")
+      ? /beforeSend:\s*\(\) =>\s*recordRequestEvidence/
+      : /response\.ok/;
+    assert.match(source, evidenceGuard, path);
   }
 });

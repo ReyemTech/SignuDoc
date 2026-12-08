@@ -19,6 +19,12 @@ A retained envelope keeps its accepted signature and its signer and copy-recipie
 
 A retention warning starts deletion grace only for the acknowledged mailbox, keeper and policy period. Each change creates a fresh notice identity. Logical restores preserve these identities when present. Restoring a backup from before the UUID migration requires a fresh warning and grace period. The logical exporter reads ciphertext-bearing recovery jobs individually and cleared jobs in bulk, and the importer bounds its batches by row count and serialized bytes.
 
+## Upgrade existing storage cleanup workers
+
+1. Before the multi-document migrations, pause retention scheduling on the running release (Helm `cron.retention.enabled=false`) and suspend any external scheduler or manual calls to `/api/internal/retention`. Pause signing, deletion, restores and other storage writers. Let in-flight requests and jobs finish. Keep writers paused through the worker replacement.
+2. Apply migrations through `20261207172000_storage_reference_locks.sql`. Both guarded-queue migrations take the retention job's PostgreSQL advisory lock `746108323`. That lock lets an active legacy sweep finish its external deletes before the migration moves the remaining tickets. It cannot recall a delete the old worker already selected. If tickets already existed for objects shared or reused under the legacy version, verify those objects against their recorded hashes and recover missing or changed bytes from backup before reopening traffic.
+3. Replace every application replica and worker with the version that checks ownership under the per-key lock. The database routes fixed finalization names away from the legacy queue, but an old sweeper could still delete ordinary source or revision keys without checking their owners. Confirm the migrations committed and every old worker exited, then resume traffic and retention scheduling.
+
 ## Check status
 
 From the trusted deployment network, send `Authorization: Bearer <CRON_SECRET>` to `/api/internal/recovery`. **GET** reads queue state. **POST** drains up to **20** jobs with a **200-second** worker budget, then reads health with a separate **5-second** database budget. Store the token through the operator's secret tooling and keep authorization headers out of request logs.

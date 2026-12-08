@@ -16,12 +16,14 @@ type PdfRenderTask = ReturnType<PdfPageProxy["render"]>;
 export type PdfPageRenderState = "error" | "loading" | "ready";
 
 type PdfPageCanvasProps = {
+  documentLabel?: string;
   documentUrl: string | null;
   onRenderStateChange?: (state: PdfPageRenderState) => void;
   pageNumber: number;
 };
 
 export function PdfPageCanvas({
+  documentLabel,
   documentUrl,
   onRenderStateChange,
   pageNumber,
@@ -234,7 +236,11 @@ export function PdfPageCanvas({
 
   return (
     <div
-      aria-label={`Rendered PDF page ${pageNumber}`}
+      aria-label={
+        documentLabel
+          ? `${documentLabel}, page ${pageNumber}`
+          : `Rendered PDF page ${pageNumber}`
+      }
       className="absolute inset-0 flex items-center justify-center"
       role="img"
     >

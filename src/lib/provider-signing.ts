@@ -1,6 +1,23 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
-import { getDb, queryOne, type DbPool } from "./db/connection.ts";
+import {
+  deletePendingFile,
+  deleteRetiredFile,
+  retireProviderRevision,
+} from "./retention.ts";
+import {
+  registerDraftSources,
+  lockDraftSources,
+  clearDraftStorageIntent,
+  abandonDraftSources,
+} from "./draft-storage-recovery.ts";
+import {
+  getDb,
+  queryOne,
+  withTransaction,
+  type DbExecutor,
+  type DbPool,
+} from "./db/connection.ts";
 import { findSignatures, fillSignature } from "./services/pdf-incremental.ts";
 import {
   prepareRevisionZero,
@@ -66,6 +83,9 @@ type SessionSecret = {
 type EnvelopeStatus = "completed" | "declined" | "draft" | "sent" | "voided";
 
 type SessionRow = {
+  userId: string;
+  sourcePdfKey: string;
+  documentId: string;
   baseSha256: string | null;
   contentDigest: string;
   envelopeId: string;
@@ -79,6 +99,7 @@ type SessionRow = {
   secretData: string;
   /** The name the document was sent to this signer under. */
   signerName: string;
+  signerStillActive: boolean;
   state: "completed" | "failed" | "pending" | "signing";
   submittedAt: number;
 };
@@ -160,7 +181,7 @@ export async function startProviderSigning(
     database,
     verifiedMethods,
   });
-  const { context, submittedAt } = prepared;
+  const { context, document, submittedAt } = prepared;
   const level = context.envelope.signatureLevel as SignatureLevel;
   const provider = signingProviderById(
     context.envelope.signatureProvider ?? "",
@@ -177,21 +198,19 @@ export async function startProviderSigning(
   const returnUrl = returnUrlFor(env);
   let base: Uint8Array;
 
-  if (context.envelope.revisionKey) {
-    base = (await storageService.getObject(context.envelope.revisionKey)).body;
+  if (document.providerRevisionKey) {
+    base = (await storageService.getObject(document.providerRevisionKey)).body;
 
-    if (sha256Hex(base) !== context.envelope.revisionSha256) {
+    if (sha256Hex(base) !== document.providerRevisionSha256) {
       throw new SigningMutationError(
         "The signed document stored for this envelope has changed. Ask the sender for help.",
         500,
       );
     }
   } else {
-    const source = (
-      await storageService.getObject(context.envelope.sourcePdfKey)
-    ).body;
+    const source = (await storageService.getObject(document.sourcePdfKey)).body;
 
-    if (sha256Hex(source) !== context.envelope.sourcePdfHash) {
+    if (sha256Hex(source) !== document.sourcePdfHash) {
       throw new SigningMutationError(
         "The stored document no longer matches the one that was sent for signing.",
         500,
@@ -205,7 +224,7 @@ export async function startProviderSigning(
   const revision = await prepareSignerRevision(base, {
     fields: prepared.signerFields,
     images: prepared.images,
-    pages: context.pages,
+    pages: context.pages.filter((page) => page.documentId === document.id),
     signature: {
       fieldName: signatureFieldName(signer.name, prepared.signerIndex),
       name: signer.name,
@@ -220,14 +239,8 @@ export async function startProviderSigning(
   const revisionKey = buildSignerRevisionKey({
     envelopeId: context.envelope.id,
     sessionId,
-    sourcePdfKey: context.envelope.sourcePdfKey,
+    sourcePdfKey: document.sourcePdfKey,
     userId: context.envelope.userId,
-  });
-
-  await storageService.putObject({
-    body: revision.bytes,
-    contentType: "application/pdf",
-    key: revisionKey,
   });
 
   let step;
@@ -235,7 +248,10 @@ export async function startProviderSigning(
   try {
     step = await provider.start({
       contentDigest: revision.digest,
-      documentName: context.envelope.title,
+      documentName:
+        context.documents.length === 1
+          ? context.envelope.title
+          : document.sourcePdfFilename,
       language,
       level,
       returnUrl,
@@ -243,7 +259,6 @@ export async function startProviderSigning(
       state: sessionId,
     });
   } catch (error) {
-    await storageService.deleteObject(revisionKey).catch(() => undefined);
     console.error(`[signing] ${provider.name} refused to start:`, error);
     throw new SigningMutationError(
       `${provider.name} could not start the signature. Try again in a moment.`,
@@ -252,48 +267,94 @@ export async function startProviderSigning(
   }
 
   const now = Math.floor(Date.now() / 1000);
-  const earlier = await database.query<{ revisionKey: string }>(
-    `
+  // The provider only needs the digest. Register the local key before the
+  // first PUT so a crash or an uncertain acknowledgement always has an owner.
+  await registerDraftSources(database, sessionId, [revisionKey]);
+  let retired: string[];
+  try {
+    retired = await withTransaction(async (tx) => {
+      await lockProviderEnvelope(tx, context.envelope.id);
+      await lockDraftSources(tx, sessionId);
+      const earlier = await tx.query<{ revisionKey: string }>(
+        `
       UPDATE provider_signing_sessions
       SET state = 'failed', secret_data = ''
       WHERE signer_id = $1 AND state = 'pending'
       RETURNING revision_key AS "revisionKey"
     `,
-    [signer.id],
-  );
+        [signer.id],
+      );
 
-  await database.query(
-    `
+      await tx.query(
+        `
       INSERT INTO provider_signing_sessions (
         id, envelope_id, signer_id, provider, level, state, base_sha256,
         revision_key, content_digest, secret_data, submitted_at, created_at,
-        expires_at
+        expires_at, document_id
       )
-      VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10, $11, $12)
+      VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10, $11, $12, $13)
     `,
-    [
-      sessionId,
-      context.envelope.id,
-      signer.id,
-      provider.id,
-      level,
-      context.envelope.revisionSha256 ?? null,
-      revisionKey,
-      revision.digest.toString("hex"),
-      sealSecret({ providerData: step.data, submission: input, token }, env),
-      submittedAt,
-      now,
-      now + SESSION_SECONDS,
-    ],
-  );
+        [
+          sessionId,
+          context.envelope.id,
+          signer.id,
+          provider.id,
+          level,
+          document.providerRevisionSha256 ?? null,
+          revisionKey,
+          revision.digest.toString("hex"),
+          sealSecret(
+            { providerData: step.data, submission: input, token },
+            env,
+          ),
+          submittedAt,
+          now,
+          now + SESSION_SECONDS,
+          document.id,
+        ],
+      );
 
+      await storageService.putObject({
+        body: revision.bytes,
+        contentType: "application/pdf",
+        key: revisionKey,
+      });
+
+      await clearDraftStorageIntent(tx, sessionId);
+      const retiredKeys: string[] = [];
+      for (const row of earlier.rows) {
+        const key = await retireProviderRevision(
+          tx,
+          context.envelope.id,
+          row.revisionKey,
+        );
+        if (key) retiredKeys.push(key);
+      }
+      return retiredKeys;
+    }, database);
+  } catch (error) {
+    for (const key of await abandonDraftSources(database, sessionId))
+      await deletePendingFile(key, database, storageService);
+    throw error;
+  }
   // Only one trip to the provider at a time: an earlier one, in another tab,
   // can no longer finish.
-  for (const row of earlier.rows) {
-    await storageService.deleteObject(row.revisionKey).catch(() => undefined);
-  }
+  for (const key of retired)
+    await deleteRetiredFile(key, database, storageService);
 
   return { redirectUrl: step.redirectUrl };
+}
+
+async function lockProviderEnvelope(tx: DbExecutor, envelopeId: string) {
+  const row = await tx.query(
+    "SELECT id FROM envelopes WHERE id=$1 AND status='sent' FOR NO KEY UPDATE",
+    [envelopeId],
+  );
+  if (!row.rowCount)
+    throw new SigningMutationError(
+      "This envelope is no longer available for signing.",
+      409,
+    );
 }
 
 /** A signature by a certificate in someone else's name. */
@@ -319,6 +380,7 @@ function alreadyClaimed(token: string): ProviderSigningError {
  * current state if it was later voided or declined.
  */
 export function completedProviderReturnRedirectPath(session: {
+  signerStillActive?: boolean;
   envelopeStatus: EnvelopeStatus;
   envelopeTitle: string;
 }): string {
@@ -329,6 +391,8 @@ export function completedProviderReturnRedirectPath(session: {
     session.envelopeStatus === "declined"
   ) {
     searchParams.set("status", session.envelopeStatus);
+  } else if (session.envelopeStatus === "sent" && session.signerStillActive) {
+    searchParams.set("status", "document-signed");
   } else {
     searchParams.set("title", session.envelopeTitle);
   }
@@ -347,20 +411,21 @@ async function failSession(
   storageService: StorageService,
   from: "pending" | "signing",
 ) {
-  const failed = await database.query(
-    `
+  const retired = await withTransaction(async (tx) => {
+    const failed = await tx.query(
+      `
       UPDATE provider_signing_sessions
       SET state = 'failed', secret_data = ''
       WHERE id = $1 AND state = $2
     `,
-    [session.id, from],
-  );
+      [session.id, from],
+    );
 
-  if (failed.rowCount === 1) {
-    await storageService
-      .deleteObject(session.revisionKey)
-      .catch(() => undefined);
-  }
+    return failed.rowCount
+      ? retireProviderRevision(tx, session.envelopeId, session.revisionKey)
+      : null;
+  }, database);
+  if (retired) await deleteRetiredFile(retired, database, storageService);
 }
 
 function signedContentDigest(bytes: Uint8Array): Buffer {
@@ -402,6 +467,9 @@ export async function resumeProviderSigning(
       SELECT
         sessions.id,
         sessions.envelope_id AS "envelopeId",
+        sessions.document_id AS "documentId",
+        d.source_pdf_key AS "sourcePdfKey",
+        envelopes.user_id AS "userId",
         envelopes.status AS "envelopeStatus",
         envelopes.title AS "envelopeTitle",
         sessions.provider,
@@ -413,8 +481,10 @@ export async function resumeProviderSigning(
         sessions.secret_data AS "secretData",
         sessions.submitted_at AS "submittedAt",
         sessions.expires_at AS "expiresAt",
+        signers.status='notified' AS "signerStillActive",
         signers.name AS "signerName"
       FROM provider_signing_sessions AS sessions
+      JOIN envelope_documents d ON d.id=sessions.document_id AND d.envelope_id=sessions.envelope_id
       JOIN signers ON signers.id = sessions.signer_id
       JOIN envelopes ON envelopes.id = sessions.envelope_id
       WHERE sessions.id = $1
@@ -484,14 +554,17 @@ export async function resumeProviderSigning(
       envelopeStatus: EnvelopeStatus;
       envelopeTitle: string;
       state: SessionRow["state"];
+      signerStillActive: boolean;
     }>(
       database,
       `
         SELECT
           sessions.state,
+          signers.status='notified' AS "signerStillActive",
           envelopes.status AS "envelopeStatus",
           envelopes.title AS "envelopeTitle"
         FROM provider_signing_sessions AS sessions
+        JOIN signers ON signers.id = sessions.signer_id
         JOIN envelopes ON envelopes.id = sessions.envelope_id
         WHERE sessions.id = $1
       `,
@@ -554,6 +627,7 @@ export async function resumeProviderSigning(
     return { redirectUrl: step.redirectUrl };
   }
 
+  let signedIntentId: string | undefined;
   try {
     const checked = checkSignerSignature(step.cms, contentDigest, {
       level: session.level,
@@ -595,11 +669,14 @@ export async function resumeProviderSigning(
     const signed = fillSignature(prepared, cms);
     const signedSha256 = sha256Hex(signed);
 
-    await storageService.putObject({
-      body: signed,
-      contentType: "application/pdf",
-      key: session.revisionKey,
+    signedIntentId = randomUUID();
+    const signedKey = buildSignerRevisionKey({
+      envelopeId: session.envelopeId,
+      userId: session.userId,
+      sourcePdfKey: session.sourcePdfKey,
+      sessionId: signedIntentId,
     });
+    await registerDraftSources(database, signedIntentId, [signedKey]);
 
     const result = await submitSigningForToken(
       secret.token,
@@ -608,6 +685,9 @@ export async function resumeProviderSigning(
         database,
         providerSignature: {
           baseSha256: session.baseSha256,
+          preparedKey: session.revisionKey,
+          signedIntentId,
+          documentId: session.documentId,
           evidence: {
             certificateIssuer: checked.issuer,
             certificateSerialNumber: checked.serialNumber,
@@ -621,7 +701,7 @@ export async function resumeProviderSigning(
           },
           revision: {
             bytes: signed,
-            key: session.revisionKey,
+            key: signedKey,
             sha256: signedSha256,
           },
           sessionId: session.id,
@@ -633,10 +713,13 @@ export async function resumeProviderSigning(
       },
     );
 
-    // The revision this one was built on is inside it now. Saving the
-    // submission deleted it (see commitProviderRevision in signing.ts).
     return { redirectPath: result.redirectPath };
   } catch (error) {
+    if (signedIntentId) {
+      const abandoned = await abandonDraftSources(database, signedIntentId);
+      for (const key of abandoned)
+        await deletePendingFile(key, database, storageService);
+    }
     await failSession(session, database, storageService, "signing");
 
     if (error instanceof SignerSignatureError) {

@@ -199,3 +199,10 @@ test("non-file upload, direct-upload, rate-limit, and server errors keep the sel
     },
   );
 });
+
+test("a multi-file selection on a single-PDF install is refused in full", async () => {
+  const { getSelectionLimitError } = await import("./upload-validation.ts");
+  assert.match(getSelectionLimitError(3, false)!, /one PDF/i);
+  assert.equal(getSelectionLimitError(1, false), null);
+  assert.equal(getSelectionLimitError(3, true), null);
+});

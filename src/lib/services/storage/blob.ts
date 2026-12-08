@@ -1,4 +1,11 @@
-import { BlobNotFoundError, del, get, head, put } from "@vercel/blob";
+import {
+  BlobNotFoundError,
+  BlobPreconditionFailedError,
+  del,
+  get,
+  head,
+  put,
+} from "@vercel/blob";
 
 import { type EnvSource } from "../../utils/env.ts";
 import { ServiceConfigurationError } from "../service-config.ts";
@@ -91,6 +98,42 @@ export function createBlobStorageService({
   }
 
   return {
+    async claimObject(key, generation = "1") {
+      const pathname = normalizeStorageKey(key);
+      try {
+        await client.put(pathname, generation, {
+          access: BLOB_ACCESS,
+          addRandomSuffix: false,
+          allowOverwrite: false,
+          contentType: "application/octet-stream",
+          ttlDays: 1,
+          abortSignal: signal,
+        });
+        return true;
+      } catch (error) {
+        if ((await headObject(pathname)).exists) return false;
+        throw error;
+      }
+    },
+    async releaseClaim(key, generation) {
+      try {
+        const { normalizedKey, result } = await fetchObject(key);
+        if ((await new Response(result.stream).text()) !== generation) return;
+        if (!result.blob.etag)
+          throw new Error("Missing upload reservation ETag.");
+        await client.del(normalizedKey, {
+          ifMatch: result.blob.etag,
+          abortSignal: signal,
+        });
+      } catch (error) {
+        if (!(
+          error instanceof StorageObjectNotFoundError ||
+          error instanceof BlobNotFoundError ||
+          error instanceof BlobPreconditionFailedError
+        ))
+          throw error;
+      }
+    },
     async deleteObject(key) {
       await client.del(
         normalizeStorageKey(key),

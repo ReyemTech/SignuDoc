@@ -74,6 +74,7 @@ type FakePendingDeletionRow = {
   lastTriedAt: number | null;
   queuedAt: number;
   storageKey: string;
+  guarded?: boolean;
 };
 
 type FakeFieldImageRow = {
@@ -145,6 +146,8 @@ function createFakeRetentionPool(
     const sql = text.replace(/\s+/g, " ").trim();
 
     hooks.beforeQuery?.(sql, values, state);
+    if (sql.startsWith("SELECT id FROM draft_storage_cleanup"))
+      return queryResult([]);
 
     if (sql.toLowerCase().startsWith("select pg_try_advisory_xact_lock")) {
       return queryResult([{ locked: true }]);
@@ -163,6 +166,22 @@ function createFakeRetentionPool(
       "SELECT to_regclass('public.recovery_jobs') IS NOT NULL AS present"
     ) {
       return queryResult([{ present: false }]);
+    }
+
+    if (
+      sql ===
+        "SELECT 1 FROM pending_finalization_output_deletions WHERE storage_key=$1 FOR UPDATE" ||
+      sql ===
+        "SELECT 1 FROM pending_file_deletions WHERE storage_key=$1 FOR UPDATE"
+    ) {
+      return queryResult(
+        state.pendingFileDeletions.filter(
+          (row) =>
+            row.storageKey === values[0] &&
+            Boolean(row.guarded) ===
+              sql.includes("pending_finalization_output_deletions"),
+        ),
+      );
     }
 
     if (
@@ -195,12 +214,15 @@ function createFakeRetentionPool(
           return a.storageKey.localeCompare(b.storageKey);
         })
         .slice(0, limit)
-        .map((row) => ({ storageKey: row.storageKey }));
+        .map((row) => ({ storageKey: row.storageKey, guarded: row.guarded }));
 
       return queryResult(ordered);
     }
 
-    if (sql.startsWith("INSERT INTO pending_file_deletions")) {
+    if (
+      sql.startsWith("INSERT INTO pending_file_deletions") ||
+      sql.startsWith("INSERT INTO pending_finalization_output_deletions")
+    ) {
       if (sql.includes("unnest($1::text[], $2::text[])")) {
         const keys = values[0] as string[];
         const envelopeIds = values[1] as string[];
@@ -217,6 +239,9 @@ function createFakeRetentionPool(
           ) {
             state.pendingFileDeletions.push({
               envelopeId,
+              ...(sql.includes("pending_finalization_output_deletions")
+                ? { guarded: true }
+                : {}),
               lastTriedAt: null,
               queuedAt,
               storageKey,
@@ -249,7 +274,10 @@ function createFakeRetentionPool(
       return queryResult([], keys.length);
     }
 
-    if (sql.startsWith("DELETE FROM pending_file_deletions")) {
+    if (
+      sql.startsWith("DELETE FROM pending_file_deletions") ||
+      sql.startsWith("DELETE FROM pending_finalization_output_deletions")
+    ) {
       const storageKey = String(values[0]);
       const before = state.pendingFileDeletions.length;
 
@@ -260,7 +288,12 @@ function createFakeRetentionPool(
       return queryResult([], before - state.pendingFileDeletions.length);
     }
 
-    if (sql.startsWith("UPDATE pending_file_deletions SET last_tried_at")) {
+    if (
+      sql.startsWith("UPDATE pending_file_deletions SET last_tried_at") ||
+      sql.startsWith(
+        "UPDATE pending_finalization_output_deletions SET last_tried_at",
+      )
+    ) {
       const storageKey = String(values[0]);
       const triedAt = Number(values[1]);
       let updated = 0;
@@ -286,11 +319,22 @@ function createFakeRetentionPool(
       return queryResult(rows);
     }
 
+    if (sql.includes("FROM envelopes WHERE id = ANY($1::text[])")) {
+      const ids = new Set(values[0] as string[]);
+      return queryResult(
+        state.envelopes.filter((envelope) => ids.has(envelope.id)),
+      );
+    }
+
     if (sql.includes("FROM fields WHERE envelope_id IN")) {
       const ids = new Set(values.map(String));
       const rows = state.fieldImages
         .filter((row) => ids.has(row.envelopeId))
-        .map((row) => ({ ...row }));
+        .map((row) => ({
+          envelopeId: row.envelopeId,
+          storageKey: row.imageKey,
+          kind: "object",
+        }));
 
       return queryResult(rows);
     }
@@ -391,6 +435,23 @@ function createFakeRetentionPool(
       const user = state.users.find((row) => row.id === values[0]);
 
       return queryResult(user ? [{ id: user.id }] : []);
+    }
+
+    if (
+      sql ===
+      "SELECT signed_pdf_key,evidence_key FROM envelopes WHERE id=$1 FOR NO KEY UPDATE"
+    ) {
+      const row = state.envelopes.find((envelope) => envelope.id === values[0]);
+      return queryResult(
+        row
+          ? [
+              {
+                signed_pdf_key: row.signedPdfKey,
+                evidence_key: row.evidenceKey,
+              },
+            ]
+          : [],
+      );
     }
 
     if (

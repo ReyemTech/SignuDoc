@@ -1,3 +1,5 @@
+import { storedOutputHash } from "./public-verification.ts";
+import { getRecipientCertificateKey } from "./services/storage-keys.ts";
 import { z } from "zod";
 
 import { getDb, queryOne, type DbExecutor } from "./db/connection.ts";
@@ -32,6 +34,10 @@ export const verifyRequestSchema = z.object({
 });
 
 type VerifyRow = {
+  signedKey?: string | null;
+  certificateKey?: string | null;
+  documentId?: string | null;
+  filename?: string | null;
   approverCount: number;
   completedAt: number | null;
   declinedAt: number | null;
@@ -104,24 +110,61 @@ export async function verifyDocumentHash(
         e.completed_at AS "completedAt",
         e.declined_at AS "declinedAt",
         e.voided_at AS "voidedAt",
-        e.signed_pdf_sha256 AS "signedPdfSha256",
-        e.evidence_sha256 AS "evidenceSha256",
-        e.recipient_evidence_sha256 AS "recipientEvidenceSha256",
+        d.id AS "documentId",
+        d.source_pdf_filename as filename,d.signed_pdf_key as "signedKey",d.evidence_key as "certificateKey",
+        CASE WHEN d.id IS NULL THEN e.signed_pdf_sha256 ELSE d.signed_pdf_sha256 END AS "signedPdfSha256",
+        CASE WHEN d.id IS NULL THEN e.evidence_sha256 ELSE d.evidence_sha256 END AS "evidenceSha256",
+        CASE WHEN d.id IS NULL THEN e.recipient_evidence_sha256 ELSE d.recipient_evidence_sha256 END AS "recipientEvidenceSha256",
         (SELECT count(*)::int FROM signers s WHERE s.envelope_id = e.id AND s.role = 'signer') AS "signerCount",
         (SELECT count(*)::int FROM signers s WHERE s.envelope_id = e.id AND s.role = 'approver') AS "approverCount"
-      FROM envelopes e
-      WHERE e.signed_pdf_sha256 = $1
-         OR e.evidence_sha256 = $1
-         OR e.recipient_evidence_sha256 = $1
+      FROM (
+        SELECT d.envelope_id,d.id as document_id
+        FROM envelope_documents d JOIN envelopes owner ON owner.id=d.envelope_id
+        WHERE owner.status IN ('completed', 'declined', 'voided')
+          AND ((owner.status='completed' AND d.signed_pdf_sha256=$1)
+            OR d.evidence_sha256=$1 OR d.recipient_evidence_sha256=$1)
+        UNION ALL
+        SELECT e.id,NULL FROM envelopes e
+        WHERE (e.signed_pdf_sha256=$1 OR e.evidence_sha256=$1 OR e.recipient_evidence_sha256=$1)
+        AND NOT EXISTS (SELECT 1 FROM envelope_documents WHERE envelope_id=e.id)
+      ) candidate
+      JOIN envelopes e ON e.id=candidate.envelope_id
+      LEFT JOIN envelope_documents d ON d.id=candidate.document_id AND d.envelope_id=e.id
+      ORDER BY candidate.document_id IS NULL
       LIMIT 1
     `,
     [normalizedSha256],
   );
 
   if (row) {
+    if (row.documentId) {
+      if (
+        row.status === "completed" &&
+        (!row.signedKey ||
+          !row.signedPdfSha256 ||
+          (await storedOutputHash(row.signedKey)) !== row.signedPdfSha256)
+      )
+        return { match: false };
+      if (normalizedSha256 !== row.signedPdfSha256) {
+        if (!row.certificateKey) return { match: false };
+        const key =
+          row.evidenceSha256 === normalizedSha256
+            ? row.certificateKey
+            : getRecipientCertificateKey(row.certificateKey);
+        if ((await storedOutputHash(key)) !== normalizedSha256)
+          return { match: false };
+      }
+    }
     return {
       approverCount: row.approverCount,
       envelopeDeleted: false,
+      ...(row.documentId
+        ? {
+            documentId: row.documentId,
+            filename: row.filename!,
+            sha256: normalizedSha256,
+          }
+        : {}),
       envelopeId: row.envelopeId,
       fileKind:
         row.signedPdfSha256 === normalizedSha256
@@ -147,13 +190,17 @@ export async function verifyDocumentHash(
         metadata->>'title' AS "title",
         metadata->>'status' AS "status",
         metadata->'finishedAt' AS "finishedAt",
-        COALESCE(metadata->>'signedPdfSha256' = $1, false) AS "isSignedDocument"
+        COALESCE(metadata->'documentFingerprints'->>$1 = 'signed-document',
+          metadata->>'signedPdfSha256' = $1, false) AS "isSignedDocument"
       FROM system_audit_events
       WHERE event = 'envelope_deleted'
         AND (
-          metadata->>'signedPdfSha256' = $1
-          OR metadata->>'evidenceSha256' = $1
-          OR metadata->>'recipientEvidenceSha256' = $1
+          (metadata->'documentFingerprints') ? $1
+          OR (NOT metadata ? 'documentFingerprints' AND (
+            metadata->>'signedPdfSha256' = $1
+            OR metadata->>'evidenceSha256' = $1
+            OR metadata->>'recipientEvidenceSha256' = $1
+          ))
         )
       ORDER BY sequence DESC
       LIMIT 1

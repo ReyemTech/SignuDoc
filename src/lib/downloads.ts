@@ -12,7 +12,13 @@ import {
   envelopeRecordSchema,
   type EnvelopeRecord,
 } from "./schemas/envelope.ts";
-import { truncateToWholeCharacters } from "./text-truncate.ts";
+import {
+  namedOutputDocuments,
+  recipientDocumentLinks,
+  sanitizeFileNameSegment,
+} from "./document-delivery.ts";
+import { listEnvelopeDocuments } from "./envelope-documents.ts";
+export { sanitizeFileNameSegment } from "./document-delivery.ts";
 import { fieldRecordSchema, type FieldRecord } from "./schemas/field.ts";
 import { signerRecordSchema, type SignerRecord } from "./schemas/signer.ts";
 import { listAuditEventsForEnvelope } from "./services/audit.ts";
@@ -121,6 +127,7 @@ type FieldRow = {
 
 export type ResolvedDownload = {
   contentType: string;
+  documentId?: string;
   envelopeId: string;
   fileSha256?: string | null;
   fileName: string;
@@ -533,21 +540,6 @@ async function listPageSizesForEnvelope(
   );
 }
 
-const MAX_FILE_NAME_SEGMENT_LENGTH = 120;
-
-export function sanitizeFileNameSegment(value: string): string {
-  const cleaned = value
-    .toWellFormed()
-    .trim()
-    .replace(/[<>:"/\\|?*\u0000-\u001F]+/g, " ")
-    .replace(/\s+/g, " ")
-    .replace(/\.+$/g, "");
-
-  return truncateToWholeCharacters(cleaned, MAX_FILE_NAME_SEGMENT_LENGTH)
-    .trimEnd()
-    .replace(/\.+$/g, "");
-}
-
 function buildDownloadFileName(
   envelope: EnvelopeRecord,
   fileType: DownloadFileType,
@@ -801,14 +793,119 @@ async function isRecipientAuthorizedForEnvelope(
   return (await getSignerForEnvelope(signerId, envelopeId, database)) !== null;
 }
 
+export class DocumentSelectionRequired extends DownloadAccessError {
+  readonly documents: {
+    id: string;
+    filename: string;
+    sourceFilename: string;
+    sourceStatus: "available";
+    outputStatus: "available" | "pending";
+  }[];
+  constructor(
+    documents: {
+      id: string;
+      filename: string;
+      certificateFilename: string;
+      sourcePdfFilename: string;
+      signedPdfKey: string | null;
+    }[],
+    type: DownloadFileType,
+  ) {
+    super("Choose a document to download.", 409);
+    this.documents = documents.map((doc) => ({
+      id: doc.id,
+      sourceFilename: doc.sourcePdfFilename,
+      sourceStatus: "available",
+      outputStatus: doc.signedPdfKey ? "available" : "pending",
+      filename: type === "signed" ? doc.filename : doc.certificateFilename,
+    }));
+  }
+}
+
+async function resolveOutput(
+  envelope: EnvelopeRecord,
+  type: DownloadFileType,
+  documentId: string | null | undefined,
+  database: DbExecutor,
+  storage: StorageService,
+  recipient = false,
+) {
+  const documents = namedOutputDocuments(
+    await listEnvelopeDocuments(database, envelope.id),
+  );
+  const doc = documents.find((d) => d.id === documentId);
+  if (documentId != null && !doc)
+    throw new DownloadAccessError("Document not found.", 404);
+  if (
+    documents.length > 1 &&
+    documentId != null &&
+    envelope.status !== "completed"
+  )
+    throw new DownloadAccessError(
+      "Document downloads are available after completion.",
+      409,
+    );
+  if (envelope.status === "completed" && (documents.length > 1 || doc)) {
+    if (!doc) throw new DocumentSelectionRequired(documents, type);
+    let key = doc.signedPdfKey;
+    let sha256 = doc.signedPdfSha256;
+    if (type === "evidence") {
+      const evidence = await queryOne<{
+        key: string | null;
+        sha256: string | null;
+        recipientSha256: string | null;
+      }>(
+        database,
+        'select evidence_key as key, evidence_sha256 as sha256, recipient_evidence_sha256 as "recipientSha256" from envelope_documents where envelope_id=$1 and id=$2',
+        [envelope.id, doc.id],
+      );
+      key = evidence?.key ?? null;
+      if (key && recipient) key = getRecipientCertificateKey(key);
+      sha256 =
+        (recipient ? evidence?.recipientSha256 : evidence?.sha256) ?? null;
+    }
+    if (key && sha256) {
+      return {
+        contentType: "application/pdf",
+        documentId: doc.id,
+        envelopeId: envelope.id,
+        fileSha256: sha256,
+        fileName: type === "signed" ? doc.filename : doc.certificateFilename,
+        fileType: type,
+        key,
+        signedDocumentSha256: doc.signedPdfSha256,
+        sourceDocumentSha256: doc.sourcePdfHash,
+      };
+    }
+    if (documents.length > 1 || sha256)
+      throw new DownloadAccessError("This file is no longer available.", 404);
+  }
+  // Single-envelope rebuild rules apply per file. A signed PDF can have a
+  // recorded fingerprint while its internal or recipient certificate has none.
+  const legacy =
+    type === "signed"
+      ? await buildSignedPdfDownload(envelope, database, storage)
+      : await buildCertificateDownload(envelope, database, storage, {
+          redactForRecipients: recipient,
+        });
+  return doc
+    ? {
+        ...legacy,
+        documentId: doc.id,
+        fileName: type === "signed" ? doc.filename : doc.certificateFilename,
+      }
+    : legacy;
+}
 export async function getSenderEnvelopeDownload(
   userId: string,
   envelopeId: string,
   fileType: unknown,
   {
     database = getDb(),
+    documentId,
   }: {
     database?: DbExecutor;
+    documentId?: string | null;
   } = {},
 ): Promise<EnvelopeDownloadResult> {
   const parsedFileType = downloadFileTypeSchema.parse(fileType);
@@ -825,19 +922,73 @@ export async function getSenderEnvelopeDownload(
       409,
     );
 
-  if (parsedFileType === "signed") {
-    return buildSignedPdfDownload(envelope, database, storageService);
-  }
+  return resolveOutput(
+    envelope,
+    parsedFileType,
+    documentId,
+    database,
+    storageService,
+  );
+}
 
-  return buildCertificateDownload(envelope, database, storageService);
+async function completionRecipient(
+  token: string,
+  database: DbExecutor,
+  signingToken?: string,
+) {
+  return queryOne<{ envelopeId: string; signerId: string; pending: boolean }>(
+    database,
+    `select e.finalization_pending as pending, s.envelope_id as "envelopeId", s.id as "signerId" from signers s join envelopes e on e.id=s.envelope_id
+      where s.completion_download_token_hash=$1 and s.completion_download_expires_at > $2 and (e.status='completed' or ($3::text is not null and e.status='sent' and e.finalization_pending))
+      and s.status in ('signed','reviewed') and ($3::text is null or s.spent_signing_token_hash=$3)`,
+    [
+      hashOpaqueToken(token),
+      Math.floor(Date.now() / 1000),
+      signingToken ? hashOpaqueToken(signingToken) : null,
+    ],
+  );
+}
+
+export async function signerCompletionState(
+  signingToken: string,
+  receipt: string | undefined,
+  database?: DbExecutor,
+) {
+  if (!receipt || !/^[a-zA-Z0-9_-]{43}$/.test(receipt))
+    return { documents: [], preparing: false };
+  const db = database ?? getDb();
+  const signer = await completionRecipient(receipt, db, signingToken);
+  if (!signer) return { documents: [], preparing: false };
+  if (signer.pending) return { documents: [], preparing: true };
+  const docs = namedOutputDocuments(
+    await listEnvelopeDocuments(db, signer.envelopeId),
+  );
+  return {
+    preparing: false,
+    documents: docs
+      .filter((doc) => doc.signedPdfKey)
+      .map((doc) => ({
+        id: doc.id,
+        filename: doc.filename,
+        sourceStatus: "available" as const,
+        outputStatus: "available" as const,
+        signedUrl:
+          "/api/download/" +
+          encodeURIComponent(receipt) +
+          "?documentId=" +
+          encodeURIComponent(doc.id),
+      })),
+  };
 }
 
 export async function getPublicEnvelopeDownloadForToken(
   token: string,
   {
     database = getDb(),
+    documentId,
   }: {
     database?: DbExecutor;
+    documentId?: string | null;
   } = {},
 ): Promise<EnvelopeDownloadResult> {
   const storageService = createStorageService();
@@ -848,6 +999,24 @@ export async function getPublicEnvelopeDownloadForToken(
   const now = Math.floor(Date.now() / 1000);
 
   if (!tokenRow) {
+    const signer = documentId
+      ? await completionRecipient(token, database)
+      : null;
+    const completed = signer
+      ? await getEnvelopeById(signer.envelopeId, database)
+      : null;
+    if (signer && completed)
+      return {
+        ...(await resolveOutput(
+          completed,
+          "signed",
+          documentId,
+          database,
+          storageService,
+          true,
+        )),
+        signerId: signer.signerId,
+      };
     throw new DownloadAccessError(
       "This download link is invalid or has expired.",
       410,
@@ -881,12 +1050,14 @@ export async function getPublicEnvelopeDownloadForToken(
   }
 
   const fileType = downloadFileTypeSchema.parse(tokenRow.fileType);
-  const download =
-    fileType === "signed"
-      ? await buildSignedPdfDownload(envelope, database, storageService)
-      : await buildCertificateDownload(envelope, database, storageService, {
-          redactForRecipients: true,
-        });
+  const download = await resolveOutput(
+    envelope,
+    fileType,
+    documentId,
+    database,
+    storageService,
+    true,
+  );
 
   return { ...download, signerId: tokenRow.signerId };
 }
@@ -988,6 +1159,7 @@ async function replaceRecipientDownloadLinks(
 }
 
 export type RenewalEmailData = {
+  documents: ReturnType<typeof recipientDocumentLinks>;
   envelope: EnvelopeRecord;
   evidenceUrl: string;
   signedUrl: string | null;
@@ -1051,6 +1223,16 @@ export async function renewRecipientDownloadLinks(
   }
 
   const signerId = signer.id;
+  const documents = namedOutputDocuments(
+    await listEnvelopeDocuments(database, envelope.id),
+  );
+  const renewalDocuments = (
+    signed: IssuedDownloadLink | null,
+    evidence: IssuedDownloadLink,
+  ) =>
+    signed && documents.length > 1
+      ? recipientDocumentLinks(documents, signed.url, evidence.url)
+      : [];
   const replaceLinks = (tx: DbExecutor) =>
     replaceRecipientDownloadLinks(
       { envelope, presentedTokenHash, signerId },
@@ -1080,6 +1262,7 @@ export async function renewRecipientDownloadLinks(
         envelope: { ...envelope, userId: current.userId },
         evidenceLink,
         evidenceUrl: evidenceLink.url,
+        documents: renewalDocuments(signedLink, evidenceLink),
         presentedTokenHash,
         signedLink,
         signedUrl: signedLink?.url ?? null,
@@ -1102,6 +1285,7 @@ export async function renewRecipientDownloadLinks(
     await sendLinks({
       envelope,
       evidenceUrl: evidenceLink.url,
+      documents: renewalDocuments(signedLink, evidenceLink),
       signedUrl: signedLink?.url ?? null,
       signer,
     });

@@ -1,5 +1,6 @@
 "use client";
 
+import { DocumentSwitcher } from "@/components/envelopes/document-switcher";
 import { DownloadIcon } from "lucide-react";
 import Image from "next/image";
 import {
@@ -62,6 +63,7 @@ import { type SigningSubmission } from "@/lib/schemas/field";
 import { MAX_DECLINE_REASON_LENGTH } from "@/lib/schemas/signer";
 import {
   countAnswerableFields,
+  withRadioGroupsOnce,
   isNumberEntry,
   NUMBER_ENTRY_MESSAGE,
 } from "@/lib/field-choices";
@@ -227,7 +229,9 @@ function getRadioGroup(
     (other) =>
       other.type === "radio" &&
       (other.id === field.id ||
-        (field.groupId !== undefined && other.groupId === field.groupId)),
+        (field.groupId !== undefined &&
+          other.groupId === field.groupId &&
+          other.documentId === field.documentId)),
   );
 }
 
@@ -517,11 +521,21 @@ export function SigningLiveShell({
   signatureProblem?: ProviderSignatureProblem | null;
 }) {
   const [hasDeclined, setHasDeclined] = useState(false);
+  const documents = record.documents ?? [];
+  const [activeDocumentId, setActiveDocumentId] = useState(
+    record.providerSignature?.documentId ?? documents[0]?.id,
+  );
+  const activeDocument = documents.find((doc) => doc.id === activeDocumentId);
+  const activePages = activeDocument?.pages ?? record.pages;
+  const pageCount = activeDocument?.pageCount ?? record.pageCount;
+  const documentUrl = activeDocument?.documentUrl ?? record.documentUrl;
   const [activePage, setActivePage] = useState(
-    record.currentSignerFields[0]?.page ??
-      record.visibleFields[0]?.page ??
-      record.pages[0]?.pageNumber ??
-      1,
+    documents.length > 1
+      ? 1
+      : (record.currentSignerFields[0]?.page ??
+          record.visibleFields[0]?.page ??
+          record.pages[0]?.pageNumber ??
+          1),
   );
   const [checkboxValues, setCheckboxValues] = useState<Record<string, boolean>>(
     {},
@@ -546,10 +560,16 @@ export function SigningLiveShell({
   // Signed with a certificate in the signer's own name: Finish goes to the
   // signing provider, which signs, then sends the signer back.
   const providerSignature = record.providerSignature ?? null;
+  const signatureTitle =
+    providerSignature && documents.length > 1
+      ? (documents.find((doc) => doc.id === providerSignature.documentId)
+          ?.filename ?? record.envelopeTitle)
+      : record.envelopeTitle;
   // An approver reviews the document and approves or rejects it. They have
   // no fields, and Finish and Decline become Approve and Reject.
   const isApprover = record.signer.role === "approver";
-  const needsConsent = consentedAt === null;
+  const isReview = Boolean(record.reviewUrl);
+  const needsConsent = !isReview && consentedAt === null;
   // The install chose to ask in the Finish dialog. Approvers, Part 11 and
   // certificate signatures still agree before the document opens.
   const consentAtFinish =
@@ -620,13 +640,17 @@ export function SigningLiveShell({
   const documentPanGestureRef = useRef<DocumentPanGesture | null>(null);
 
   const activePageRecord =
-    record.pages.find((page) => page.pageNumber === activePage) ??
-    record.pages[0];
+    activePages.find((page) => page.pageNumber === activePage) ??
+    activePages[0];
   const pageCurrentFields = record.currentSignerFields.filter(
-    (field) => field.page === activePage,
+    (field) =>
+      field.page === activePage &&
+      (!field.documentId || field.documentId === activeDocumentId),
   );
   const pageVisibleFields = record.visibleFields.filter(
-    (field) => field.page === activePage,
+    (field) =>
+      field.page === activePage &&
+      (!field.documentId || field.documentId === activeDocumentId),
   );
   const enteredValues: EnteredValues = {
     checkboxValues,
@@ -675,28 +699,16 @@ export function SigningLiveShell({
       window.removeEventListener("pageshow", askAgainOnReturn);
     };
   }, [hasUnsubmittedEntries]);
-  // A group of radio buttons is one question: it is listed and counted once.
-  const seenRadioGroups = new Set<string>();
-  const actionSummaryFields = record.currentSignerFields.filter((field) => {
-    if (!isActionSummaryField(field)) {
-      return false;
-    }
-
-    if (field.type !== "radio" || field.groupId === undefined) {
-      return true;
-    }
-
-    if (seenRadioGroups.has(field.groupId)) {
-      return false;
-    }
-
-    seenRadioGroups.add(field.groupId);
-
-    return true;
-  });
+  const actionSummaryFields = withRadioGroupsOnce(
+    record.currentSignerFields.filter(isActionSummaryField),
+  );
   const orderedActionFields = [...actionSummaryFields].sort(
     (left, right) =>
-      left.page - right.page || left.y - right.y || left.x - right.x,
+      documents.findIndex((d) => d.id === left.documentId) -
+        documents.findIndex((d) => d.id === right.documentId) ||
+      left.page - right.page ||
+      left.y - right.y ||
+      left.x - right.x,
   );
   const isFieldBlockingFinish = (field: SigningCurrentField) =>
     (field.required &&
@@ -869,7 +881,14 @@ export function SigningLiveShell({
   function navigateToField(fieldId: string, page: number) {
     rememberFocusedField(fieldId);
     setNextFieldTarget({ fieldId, page });
-    if (page !== activePage) {
+    const fieldDocumentId = record.currentSignerFields.find(
+      (f) => f.id === fieldId,
+    )?.documentId;
+    if (fieldDocumentId) setActiveDocumentId(fieldDocumentId);
+    if (
+      page !== activePage ||
+      (fieldDocumentId && fieldDocumentId !== activeDocumentId)
+    ) {
       setPdfRenderState("loading");
       setActivePage(page);
     }
@@ -943,17 +962,22 @@ export function SigningLiveShell({
       }
 
       const response = await fetch(
-        isApprover && record.approveUrl
-          ? record.approveUrl
-          : (providerSignature?.startUrl ?? record.submitUrl),
+        record.reviewUrl ??
+          (isApprover && record.approveUrl
+            ? record.approveUrl
+            : (providerSignature?.startUrl ?? record.submitUrl)),
         {
           body: JSON.stringify(
-            isApprover
+            isReview || isApprover
               ? {
+                  ...(isReview ? { acknowledged: true } : {}),
                   clientTimezoneOffsetMinutes: new Date().getTimezoneOffset(),
                 }
               : {
                   ...buildSigningSubmissionPayload(record, enteredValues),
+                  ...(providerSignature
+                    ? { documentId: providerSignature.documentId }
+                    : {}),
                   ...(part11
                     ? {
                         reauthentication: {
@@ -1009,7 +1033,7 @@ export function SigningLiveShell({
         postToEmbedParent(embedOrigin, {
           envelopeId: record.envelopeId,
           signerId: record.signer.id,
-          type: "signudoc:signed",
+          type: isReview ? "signudoc:reviewed" : "signudoc:signed",
         });
       }
 
@@ -1213,8 +1237,8 @@ export function SigningLiveShell({
           <div className="flex items-center gap-3">
             <a
               className="btn-quiet min-h-11 px-3 sm:px-4"
-              download="document.pdf"
-              href={`${record.documentUrl}?download=1`}
+              download={activeDocument?.filename ?? "document.pdf"}
+              href={`${documentUrl}${documentUrl.includes("?") ? "&" : "?"}download=1`}
             >
               <DownloadIcon aria-hidden="true" className="size-4" />
               <span className="sr-only sm:not-sr-only">Download PDF</span>
@@ -1235,6 +1259,27 @@ export function SigningLiveShell({
       </header>
 
       <main className="mx-auto flex w-full max-w-[1320px] flex-1 flex-col gap-5 px-4 pb-8 pt-1 sm:px-6">
+        {documents.length > 1 && activeDocumentId ? (
+          <DocumentSwitcher
+            documents={documents}
+            activeDocumentId={activeDocumentId}
+            onChange={(id) => {
+              if (id !== activeDocumentId) {
+                setPdfRenderState("loading");
+                setActiveDocumentId(id);
+                setActivePage(1);
+                setCurrentFieldId(null);
+                setNextFieldTarget(null);
+              }
+            }}
+          />
+        ) : null}
+        {isReview ? (
+          <div className="notice notice-accent" role="status">
+            Review the documents, then select Complete review to record your
+            acknowledgment.
+          </div>
+        ) : null}
         {isApprover ? (
           <div className="notice notice-accent" role="status">
             {record.senderName} asks you to review &ldquo;{record.envelopeTitle}
@@ -1273,6 +1318,7 @@ export function SigningLiveShell({
 
                 <div className="flex flex-wrap items-center justify-center gap-3">
                   <button
+                    hidden={isReview}
                     aria-label={`Go to next required field. ${String(nextFieldTargets.length)} remaining.`}
                     className="btn-quiet min-h-10 px-3 text-sm font-semibold"
                     disabled={nextFieldTargets.length === 0}
@@ -1295,17 +1341,15 @@ export function SigningLiveShell({
                   <div className="min-w-[7.5rem] text-center">
                     <p className="sr-only">Document page</p>
                     <p className="text-sm font-bold text-(--fg)">
-                      {`Page ${activePage} of ${record.pageCount}`}
+                      {`Page ${activePage} of ${pageCount}`}
                     </p>
                   </div>
                   <button
                     aria-label="Next page"
                     className="btn-quiet size-10 px-0"
-                    disabled={activePage === record.pageCount}
+                    disabled={activePage === pageCount}
                     onClick={() =>
-                      setActivePage((page) =>
-                        Math.min(record.pageCount, page + 1),
-                      )
+                      setActivePage((page) => Math.min(pageCount, page + 1))
                     }
                     type="button"
                   >
@@ -1371,7 +1415,8 @@ export function SigningLiveShell({
                       }}
                     >
                       <PdfPageCanvas
-                        documentUrl={record.documentUrl}
+                        key={documentUrl}
+                        documentUrl={documentUrl}
                         onRenderStateChange={setPdfRenderState}
                         pageNumber={activePage}
                       />
@@ -1447,7 +1492,11 @@ export function SigningLiveShell({
           <aside className="min-w-0 space-y-4 xl:sticky xl:top-[5.25rem] xl:self-start">
             <section className="panel rounded-[1.25rem] p-5">
               <p className="section-eyebrow">
-                {isApprover ? "Approver" : "Current signer"}
+                {isReview
+                  ? "Reviewer"
+                  : isApprover
+                    ? "Approver"
+                    : "Current signer"}
               </p>
               <div className="mt-3 flex items-center gap-3">
                 <span className="inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-(--accent-soft) text-[0.9375rem] font-bold text-(--accent-ink)">
@@ -1463,7 +1512,7 @@ export function SigningLiveShell({
                 </div>
               </div>
 
-              <div className="well mt-5 p-4" hidden={isApprover}>
+              <div className="well mt-5 p-4" hidden={isApprover || isReview}>
                 <p className="section-eyebrow">Ready to finish</p>
                 <p className="mt-1.5 text-[0.9375rem] font-bold text-(--fg)">
                   {remainingFields === 0
@@ -1517,14 +1566,18 @@ export function SigningLiveShell({
                     setIsFinishDialogOpen(true);
                   }}
                 >
-                  {isApprover ? "Approve" : "Finish"}
+                  {isReview
+                    ? "Complete review"
+                    : isApprover
+                      ? "Approve"
+                      : "Finish"}
                 </ShellButton>
               </div>
             </section>
 
             <section
               className="panel rounded-[1.25rem] p-5"
-              hidden={isApprover}
+              hidden={isApprover || isReview}
             >
               <div className="flex items-center justify-between gap-3">
                 <p className="section-eyebrow">Assigned fields</p>
@@ -1611,11 +1664,19 @@ export function SigningLiveShell({
       {isFinishDialogOpen ? (
         <DialogFrame
           description={
-            isApprover
-              ? `You are approving "${record.envelopeTitle}" from ${record.senderName}.`
-              : `You are signing "${record.envelopeTitle}" from ${record.senderName}.`
+            isReview
+              ? `Your acknowledgment will be recorded for "${record.envelopeTitle}".`
+              : isApprover
+                ? `You are approving "${record.envelopeTitle}" from ${record.senderName}.`
+                : `You are signing "${signatureTitle}" from ${record.senderName}.`
           }
-          title={isApprover ? "Approve this document?" : "Finish signing?"}
+          title={
+            isReview
+              ? "Complete your review?"
+              : isApprover
+                ? "Approve this document?"
+                : "Finish signing?"
+          }
           onClose={() => {
             if (isSubmitting) {
               return;
@@ -1625,7 +1686,12 @@ export function SigningLiveShell({
             setSubmitError(null);
           }}
         >
-          {isApprover ? (
+          {isReview ? (
+            <p>
+              By selecting Complete review, you acknowledge that you have
+              reviewed the documents.
+            </p>
+          ) : isApprover ? (
             <p className="text-sm leading-6 text-(--secondary)">
               By clicking Approve, you confirm that you reviewed this document
               and approve it. Your approval is recorded in its audit trail and
@@ -1727,17 +1793,19 @@ export function SigningLiveShell({
               loading={isSubmitting}
               onClick={handleFinishSigning}
             >
-              {isApprover
-                ? isSubmitting
-                  ? "Approving..."
-                  : "Approve"
-                : providerSignature
+              {isReview
+                ? "Complete review"
+                : isApprover
                   ? isSubmitting
-                    ? "Preparing..."
-                    : `Continue to ${providerSignature.providerName}`
-                  : isSubmitting
-                    ? "Finishing..."
-                    : "Finish signing"}
+                    ? "Approving..."
+                    : "Approve"
+                  : providerSignature
+                    ? isSubmitting
+                      ? "Preparing..."
+                      : `Continue to ${providerSignature.providerName}`
+                    : isSubmitting
+                      ? "Finishing..."
+                      : "Finish signing"}
             </ShellButton>
           </div>
         </DialogFrame>

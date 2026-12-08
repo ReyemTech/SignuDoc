@@ -1,3 +1,9 @@
+import { collectCompletionFiles } from "../completion-files.ts";
+import {
+  listEnvelopeDocuments,
+  publishDocumentOutput,
+  type DocumentOutput,
+} from "../envelope-documents.ts";
 import {
   queryOne,
   withTransaction,
@@ -11,7 +17,9 @@ import {
 } from "../public-verification.ts";
 import { getBranding } from "../settings.ts";
 import {
-  finalizeEnvelope,
+  finalizeEnvelopeDocument,
+  readVerifiedDocumentOutput,
+  StoredPdfMismatchError,
   loadInstallSealer,
 } from "../services/pdf-finalize.ts";
 import { sha256Hex } from "../services/pdf-seal.ts";
@@ -27,7 +35,17 @@ import {
   RecoveryJobError,
   type ClaimedRecoveryJob,
 } from "./jobs.ts";
-import { finalizationPayload } from "./finalization-payload.ts";
+import {
+  finalizationDocuments,
+  finalizationPayload,
+} from "./finalization-payload.ts";
+
+type Checkpoint = {
+  lease_token: string;
+  signed_sha: string;
+  evidence_sha: string;
+  recipient_sha: string;
+};
 
 export async function processFinalizationJob(
   job: ClaimedRecoveryJob,
@@ -55,11 +73,27 @@ export async function processFinalizationJob(
     payload.publicVerificationToken ?? createPublicVerificationToken().token;
   const storageService =
     injectedStorage ?? createStorageService({ env, signal });
-  const keys = buildFinalizationAttemptKeys({
+  // A v1 job predates document IDs. Its one document can have an ID
+  // different from the envelope after a restore or migration.
+  const legacyDocuments =
+    payload.version === 1
+      ? await listEnvelopeDocuments(database, payload.envelope.id)
+      : null;
+  if (legacyDocuments && legacyDocuments.length !== 1)
+    throw new RecoveryJobError("finalization_artifact_mismatch", true);
+  const documents = finalizationDocuments(payload, legacyDocuments?.[0].id);
+  const identity = {
     envelopeId: payload.envelope.id,
     userId: payload.envelope.userId,
-    attemptId: job.leaseToken,
-  });
+  };
+  const plans = documents.map((document) => ({
+    document,
+    keys: buildFinalizationAttemptKeys({
+      ...identity,
+      attemptId: job.leaseToken,
+      documentId: payload.version === 2 ? document.id : undefined,
+    }),
+  }));
   const registered = await database.query(
     `WITH owned AS (
        SELECT id FROM recovery_jobs WHERE id = $1 AND state = 'running'
@@ -67,16 +101,18 @@ export async function processFinalizationJob(
      )
      INSERT INTO finalization_attempts (job_id, lease_token, storage_keys)
      SELECT id, $2, $3 FROM owned`,
-    [job.id, job.leaseToken, Object.values(keys)],
+    [job.id, job.leaseToken, plans.flatMap((p) => Object.values(p.keys))],
   );
   if (!registered.rowCount) return;
 
   const hashes = new Map(
     payload.images.map((image) => [image.key, image.sha256]),
   );
-  hashes.set(payload.envelope.sourcePdfKey, payload.envelope.sourcePdfHash);
-  if (payload.revision)
-    hashes.set(payload.revision.key, payload.revision.sha256);
+  for (const doc of documents) {
+    hashes.set(doc.sourcePdfKey, doc.sourcePdfHash);
+    if (doc.providerRevisionKey && doc.providerRevisionSha256)
+      hashes.set(doc.providerRevisionKey, doc.providerRevisionSha256);
+  }
   const storage: StorageService = {
     ...storageService,
     async getObject(key) {
@@ -106,35 +142,159 @@ export async function processFinalizationJob(
       }, database);
     },
   };
-  const seal = await loadInstallSealer({ database, env, signal });
-  let signedRevision: Uint8Array | undefined;
-  if (payload.revision) {
-    await storage.getObject(payload.envelope.sourcePdfKey);
-    signedRevision = (await storage.getObject(payload.revision.key)).body;
-    // Provider PDFs already contain the appearances, so their renderer does
-    // not load the original drawn fields itself.
-    for (const image of payload.images) await storage.getObject(image.key);
+  const branding =
+    payload.version === 2 ? payload.branding : await getBranding(env, database);
+  const brandLogo =
+    payload.version === 2
+      ? payload.brandLogo && {
+          ...payload.brandLogo,
+          bytes: Buffer.from(payload.brandLogo.base64, "base64"),
+        }
+      : branding.hosted
+        ? null
+        : await readBrandLogo(database);
+  const pdfEnv =
+    payload.version === 2
+      ? { ...env, APP_URL: payload.verificationOrigin }
+      : env;
+  const seal = await loadInstallSealer({
+    database,
+    env: pdfEnv,
+    signal,
+    branding,
+  });
+  const outputs: DocumentOutput[] = [];
+  const files = collectCompletionFiles(documents, payload.envelope);
+  for (const { document, keys } of plans) {
+    signal.throwIfAborted();
+    const checkpoint =
+      payload.version === 2
+        ? await queryOne<Checkpoint>(
+            database,
+            `SELECT lease_token, signed_sha, evidence_sha, recipient_sha
+       FROM finalization_document_checkpoints WHERE job_id=$1 AND document_id=$2`,
+            [job.id, document.id],
+          )
+        : null;
+    let output: DocumentOutput;
+    if (checkpoint) {
+      const savedKeys = buildFinalizationAttemptKeys({
+        ...identity,
+        documentId: document.id,
+        attemptId: checkpoint.lease_token,
+      });
+      output = {
+        signedPdf: {
+          key: savedKeys.signedPdf,
+          sha256: checkpoint.signed_sha,
+        },
+        certificate: {
+          key: savedKeys.certificate,
+          sha256: checkpoint.evidence_sha,
+        },
+        recipientCertificate: {
+          key: savedKeys.recipientCertificate,
+          sha256: checkpoint.recipient_sha,
+        },
+      };
+    } else {
+      // Provider PDFs already contain their drawn appearances.
+      if (document.providerRevisionKey) {
+        for (const field of payload.fields) {
+          if (
+            field.imageKey &&
+            (payload.version === 1 || field.documentId === document.id)
+          )
+            await storage.getObject(field.imageKey);
+        }
+      }
+      const artifacts = await finalizeEnvelopeDocument(
+        document,
+        {
+          ...payload,
+          publicVerificationToken: verificationToken,
+        },
+        {
+          generatedAt: payload.generatedAt,
+          keys,
+          seal,
+          branding,
+          brandLogo,
+          storageService: storage,
+          env: pdfEnv,
+          signal,
+        },
+        payload.version === 1,
+      );
+      output = {
+        signedPdf: {
+          key: artifacts.signedPdf.key,
+          sha256: artifacts.signedPdf.sha256,
+        },
+        certificate: {
+          key: artifacts.certificate.key,
+          sha256: artifacts.certificate.sha256,
+        },
+        recipientCertificate: {
+          key: artifacts.recipientCertificate.key,
+          sha256: artifacts.recipientCertificate.sha256,
+        },
+      };
+    }
+    // Compare the stored bytes even on restart. A cached key alone is not proof
+    // of the contents that will be published on the verification record.
+    try {
+      const verified = await readVerifiedDocumentOutput(storageService, output);
+      files.add(document.id, verified);
+    } catch (error) {
+      if (error instanceof StoredPdfMismatchError)
+        throw new RecoveryJobError("finalization_artifact_mismatch", true);
+      throw error;
+    }
+    if (payload.version === 2 && !checkpoint) {
+      const saved = await database.query(
+        `WITH owned AS (SELECT id FROM recovery_jobs WHERE id=$1 AND state='running'
+             AND lease_token=$2 AND lease_expires_at>clock_timestamp() FOR UPDATE)
+         INSERT INTO finalization_document_checkpoints(job_id,document_id,lease_token,storage_keys,signed_sha,evidence_sha,recipient_sha)
+           SELECT id,$3,$2,$4,$5,$6,$7 FROM owned`,
+        [
+          job.id,
+          job.leaseToken,
+          document.id,
+          Object.values(keys),
+          output.signedPdf.sha256,
+          output.certificate.sha256,
+          output.recipientCertificate.sha256,
+        ],
+      );
+      if (!saved.rowCount) return;
+    }
+    outputs.push(output);
   }
-  const sourcePdf = await storage.headObject(payload.envelope.sourcePdfKey);
-  const branding = await getBranding(env, database);
-  const brandLogo = branding.hosted ? null : await readBrandLogo(database);
-  const artifacts = await finalizeEnvelope(
-    { ...payload, sourcePdf, publicVerificationToken: verificationToken },
-    {
-      generatedAt: payload.generatedAt,
-      keys,
-      seal,
-      signedRevision,
-      branding,
-      brandLogo,
-      storageService: storage,
-      env,
-      signal,
-    },
-  );
+  const first = outputs[0];
   await completeRecoveryJob(job, {
     database,
     onCommit: async (tx) => {
+      const current = await listEnvelopeDocuments(tx, payload.envelope.id);
+      if (current.length !== documents.length)
+        throw new RecoveryJobError("finalization_artifact_mismatch", true);
+      for (const [index, doc] of documents.entries()) {
+        const accepted = current[index];
+        if (
+          accepted.id !== doc.id ||
+          accepted.sourcePdfKey !== doc.sourcePdfKey ||
+          accepted.sourcePdfHash !== doc.sourcePdfHash ||
+          accepted.providerRevisionKey !== doc.providerRevisionKey ||
+          accepted.providerRevisionSha256 !== doc.providerRevisionSha256
+        )
+          throw new RecoveryJobError("finalization_artifact_mismatch", true);
+        await publishDocumentOutput(
+          tx,
+          payload.envelope.id,
+          accepted.id,
+          outputs[index],
+        );
+      }
       const published = await tx.query(
         `UPDATE envelopes SET status = 'completed', finalization_pending = false,
            signed_pdf_key = $2, evidence_key = $3, completed_at = $4, updated_at = $4,
@@ -143,12 +303,12 @@ export async function processFinalizationJob(
          WHERE id = $1 AND status = 'sent' AND finalization_pending`,
         [
           job.envelopeId,
-          keys.signedPdf,
-          keys.certificate,
+          first.signedPdf.key,
+          first.certificate.key,
           payload.generatedAt,
-          artifacts.signedPdf.sha256,
-          artifacts.certificate.sha256,
-          artifacts.recipientCertificate.sha256,
+          first.signedPdf.sha256,
+          first.certificate.sha256,
+          first.recipientCertificate.sha256,
           hashPublicVerificationToken(verificationToken),
         ],
       );
@@ -171,10 +331,7 @@ export async function processFinalizationJob(
         signers: payload.signers,
         copyRecipients: payload.copyRecipients,
         sender: payload.sender,
-        attachments: {
-          signedPdf: artifacts.signedPdf.body,
-          recipientCertificate: artifacts.recipientCertificate.body,
-        },
+        files: files.files,
       });
     },
   });

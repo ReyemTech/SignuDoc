@@ -10,7 +10,11 @@ export type EmbedMessage = {
   envelopeId?: string;
   signerId?: string;
   state?: string;
-  type: "signudoc:declined" | "signudoc:error" | "signudoc:signed";
+  type:
+    | "signudoc:declined"
+    | "signudoc:error"
+    | "signudoc:reviewed"
+    | "signudoc:signed";
 };
 
 export function postToEmbedParent(origin: string, message: EmbedMessage) {

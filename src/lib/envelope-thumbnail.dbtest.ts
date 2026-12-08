@@ -1,3 +1,4 @@
+import { addDocumentArtifacts } from "./db/test-document-artifacts.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -251,34 +252,45 @@ test("nobody else can store a picture for the envelope", async () => {
   );
 });
 
-test("a picture written while its draft is being deleted does not stay behind", async () => {
+test("a purge waits for an in-flight thumbnail write and removes its bytes", async () => {
   const draft = await insertDraft();
-  // The upload passes its first check, and the draft is deleted, files and
-  // all, before the picture reaches storage.
-  const storageWithSlowWrite: StorageService = {
-    ...storageService,
-    deleteObject: (key) => storageService.deleteObject(key),
-    getObject: (key) => storageService.getObject(key),
-    getObjectStream: (key) => storageService.getObjectStream(key),
-    headObject: (key) => storageService.headObject(key),
-    async putObject(input) {
-      await database.query("delete from public.envelopes where id = $1", [
-        draft.envelopeId,
-      ]);
-      await storageService.deleteObject(input.key);
-
-      return storageService.putObject(input);
-    },
-  };
-
-  await assert.rejects(
-    saveEnvelopeThumbnailForUser(draft.userId, draft.envelopeId, THUMBNAIL, {
+  const inPut = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const upload = saveEnvelopeThumbnailForUser(
+    draft.userId,
+    draft.envelopeId,
+    THUMBNAIL,
+    {
       database,
-      storageService: storageWithSlowWrite,
-    }),
-    assertNotFound,
+      storageService: {
+        ...storageService,
+        async putObject(input) {
+          inPut.resolve();
+          await resume.promise;
+          return storageService.putObject(input);
+        },
+      },
+    },
   );
-
+  await inPut.promise;
+  let purge: Promise<number> | undefined;
+  try {
+    await assert.rejects(
+      database.query("select id from envelopes where id=$1 for update nowait", [
+        draft.envelopeId,
+      ]),
+      { code: "55P03" },
+    );
+    purge = deleteEnvelopesAndFiles(
+      [draft.envelopeId],
+      database,
+      storageService,
+    );
+  } finally {
+    resume.resolve();
+    await upload;
+  }
+  assert.equal(await purge, 1);
   assert.equal(await thumbnailExists(draft), false);
 });
 
@@ -369,8 +381,7 @@ test("a picture stored while a finished envelope is being deleted does not stay 
     [draft.envelopeId],
   );
 
-  // Finished envelopes lose their files first and their row after. The
-  // upload lands between the two: it finds the row and keeps its picture.
+  // The row is already gone when the last picture upload is attempted.
   let stored = false;
   const storageWithLateUpload: StorageService = {
     ...storageService,
@@ -379,11 +390,14 @@ test("a picture stored while a finished envelope is being deleted does not stay 
 
       if (!stored && key === thumbnailKey(draft)) {
         stored = true;
-        await saveEnvelopeThumbnailForUser(
-          draft.userId,
-          draft.envelopeId,
-          THUMBNAIL,
-          { database, storageService },
+        await assert.rejects(
+          saveEnvelopeThumbnailForUser(
+            draft.userId,
+            draft.envelopeId,
+            THUMBNAIL,
+            { database, storageService },
+          ),
+          assertNotFound,
         );
       }
     },
@@ -404,4 +418,24 @@ test("a picture stored while a finished envelope is being deleted does not stay 
 
   assert.equal(stored, true);
   assert.equal(await thumbnailExists(draft), false);
+});
+
+test("deleting a draft removes each document's thumbnail", async () => {
+  const { envelopeId, userId } = await insertDraft();
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    userId,
+  );
+  await saveEnvelopeThumbnailForUser(userId, envelopeId, THUMBNAIL, {
+    database,
+    storageService,
+  });
+  await deleteDraftEnvelope(userId, envelopeId, { database, storageService });
+  assert.equal(
+    (await storageService.headObject(extra.thumbnail)).exists,
+    false,
+  );
+  assert.equal(await thumbnailExists({ envelopeId, userId }), false);
 });

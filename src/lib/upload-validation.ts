@@ -180,3 +180,9 @@ export function classifyEnvelopeCreateFailure(input: {
     target: "upload",
   };
 }
+
+export function getSelectionLimitError(count: number, multiple: boolean) {
+  return !multiple && count > 1
+    ? "Choose one PDF. Multiple documents are disabled on this install."
+    : null;
+}

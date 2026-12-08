@@ -1,5 +1,6 @@
+import { addDocumentArtifacts } from "./db/test-document-artifacts.ts";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -18,9 +19,12 @@ import {
   SCHEDULED_DELETIONS_PER_RUN,
   scheduleEnvelopeDeletion,
 } from "./envelope-deletion.ts";
+import { verifyDocumentHash } from "./verify.ts";
 import { EnvelopeMutationError } from "./envelopes.ts";
 import {
+  deletePendingFile,
   deletePendingFiles,
+  listEnvelopeStorageKeys,
   queueFileDeletions,
   runRetentionSweep,
 } from "./retention.ts";
@@ -28,7 +32,10 @@ import type {
   EmailService,
   TransactionalEmailMessage,
 } from "./services/email.ts";
-import { getRecipientCertificateKey } from "./services/storage-keys.ts";
+import {
+  buildFinalizationAttemptKeys,
+  getRecipientCertificateKey,
+} from "./services/storage-keys.ts";
 import {
   createStorageService,
   type StorageService,
@@ -1204,4 +1211,199 @@ test("a file that keeps failing goes to the back of the queue, so the others are
 
   await deletePendingFiles(database, storageService);
   assert.deepEqual(await pendingFileDeletions(envelopeId), []);
+});
+
+test("deleting an envelope removes all document sources and outputs", async () => {
+  const admin = await createUser("admin");
+  const { envelopeId, stored } = await createEnvelope(admin.userId, {
+    status: "completed",
+  });
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    admin.userId,
+  );
+  const now = Math.floor(Date.now() / 1000);
+  await scheduleAs(admin, envelopeId, "Finished", { now });
+  assert.equal(await deleteWhenDue(envelopeId, now + WAIT), true);
+  const keys = [...stored, ...extra.keys];
+  assert.deepEqual(
+    await filesExist(keys),
+    keys.map(() => false),
+  );
+});
+
+test("deletion enumerates both live attempts and earlier document checkpoints", async () => {
+  const admin = await createUser("admin");
+  const { envelopeId } = await createEnvelope(admin.userId, {
+    status: "completed",
+  });
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    admin.userId,
+  );
+  const jobId = randomUUID(),
+    lease = randomUUID(),
+    retiredLease = randomUUID();
+  const attemptKeys = (attemptId: string) =>
+    Object.values(
+      buildFinalizationAttemptKeys({
+        envelopeId,
+        userId: admin.userId,
+        documentId: extra.id,
+        attemptId,
+      }),
+    );
+  const active = attemptKeys(lease),
+    checkpoint = attemptKeys(retiredLease);
+  await database.query(
+    `insert into recovery_jobs(id,kind,dedupe_key,envelope_id,state,payload_digest,payload_ciphertext,lease_token,lease_expires_at)
+    values($1,'finalize_envelope',$2,$3,'running','x','x',$4,now()+interval '1 hour')`,
+    [jobId, jobId, envelopeId, lease],
+  );
+  await database.query("insert into finalization_attempts values ($1,$2,$3)", [
+    jobId,
+    lease,
+    active,
+  ]);
+  await database.query(
+    "insert into finalization_document_checkpoints values ($1,$2,$3,$4,'a','b','c')",
+    [jobId, extra.id, retiredLease, checkpoint],
+  );
+  const keys = [...active, ...checkpoint];
+  const listed = await listEnvelopeStorageKeys(envelopeId, database);
+  for (const key of keys) {
+    assert.ok(listed.includes(key), key);
+    await storageService.putObject({
+      key,
+      body: new Uint8Array([3]),
+      contentType: "application/pdf",
+    });
+  }
+  // The earlier lease has gone. A queued retry must retain its completed checkpoint.
+  await queueFileDeletions(envelopeId, [checkpoint[0]], 1, database);
+  assert.equal(
+    await deletePendingFile(checkpoint[0], database, storageService),
+    false,
+  );
+  assert.equal((await storageService.headObject(checkpoint[0])).exists, true);
+  const now = Math.floor(Date.now() / 1000);
+  await scheduleAs(admin, envelopeId, undefined, { now });
+  assert.equal(await deleteWhenDue(envelopeId, now + WAIT), true);
+  assert.deepEqual(
+    await filesExist(keys),
+    keys.map(() => false),
+  );
+});
+
+test("storage outages keep packet outputs on the guarded queue", async () => {
+  const admin = await createUser("admin");
+  const { envelopeId } = await createEnvelope(admin.userId, {
+    status: "completed",
+  });
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    admin.userId,
+  );
+  const now = Math.floor(Date.now() / 1000);
+  await scheduleAs(admin, envelopeId, undefined, { now });
+  const offline = {
+    ...storageService,
+    async deleteObject() {
+      throw new Error("storage offline");
+    },
+  };
+  await quietly(() => deleteWhenDue(envelopeId, now + WAIT, offline));
+  const fixed = [
+    extra.signed,
+    extra.evidence,
+    getRecipientCertificateKey(extra.evidence),
+  ].sort();
+  const guarded = await database.query(
+    "select storage_key from pending_finalization_output_deletions where envelope_id=$1",
+    [envelopeId],
+  );
+  assert.deepEqual(guarded.rows.map((r) => r.storage_key).sort(), fixed);
+  assert.ok(
+    (await pendingFileDeletions(envelopeId)).every(
+      (key) => !fixed.includes(key),
+    ),
+  );
+  await runRetentionSweep({ database, storageService });
+  assert.deepEqual(
+    await filesExist(extra.keys),
+    extra.keys.map(() => false),
+  );
+});
+
+test("scheduled deletion keeps the finished fingerprints of every document", async () => {
+  const admin = await createUser("admin");
+  const { envelopeId } = await createEnvelope(admin.userId, {
+    status: "completed",
+  });
+  const extra = await addDocumentArtifacts(
+    database,
+    storageService,
+    envelopeId,
+    admin.userId,
+  );
+  const fingerprints = Array.from({ length: 4 }, () =>
+    createHash("sha256").update(randomUUID()).digest("hex"),
+  );
+  const [signed, internal, recipient, source] = fingerprints;
+  await database.query(
+    `update envelope_documents set signed_pdf_sha256=$2,evidence_sha256=$3,recipient_evidence_sha256=$4,source_pdf_hash=$5 where id=$1`,
+    [extra.id, ...fingerprints],
+  );
+  const now = Math.floor(Date.now() / 1000);
+  await scheduleAs(admin, envelopeId, undefined, { now });
+  await deleteWhenDue(envelopeId, now + WAIT);
+  for (const hash of [signed, internal, recipient]) {
+    const result = await verifyDocumentHash(hash, database);
+    assert.ok(result.match && result.envelopeDeleted);
+    assert.equal(
+      result.fileKind,
+      hash === signed ? "signed-document" : "certificate",
+    );
+    assert.equal(result.envelopeId, envelopeId);
+  }
+  assert.deepEqual(await verifyDocumentHash(source, database), {
+    match: false,
+  });
+});
+
+test("legacy inserts cannot expose fixed outputs after their original envelope is gone", async () => {
+  const owner = await createUser("admin");
+  const retired = randomUUID();
+  const key = `users/${owner.userId}/envelopes/${retired}/documents/retired-doc/final.pdf`;
+  await database.query(
+    "insert into pending_file_deletions(storage_key,envelope_id,queued_at) values($1,$2,1)",
+    [key, retired],
+  );
+  try {
+    assert.deepEqual(await pendingFileDeletions(retired), []);
+    assert.equal(
+      (
+        await database.query(
+          "select 1 from pending_finalization_output_deletions where storage_key=$1",
+          [key],
+        )
+      ).rowCount,
+      1,
+    );
+  } finally {
+    await database.query(
+      "delete from pending_file_deletions where storage_key=$1",
+      [key],
+    );
+    await database.query(
+      "delete from pending_finalization_output_deletions where storage_key=$1",
+      [key],
+    );
+  }
 });

@@ -6,8 +6,12 @@ import { McpServer } from "@modelcontextprotocol/server";
 
 import type { ApiContext } from "../api/route.ts";
 import type { ApiEnvelope } from "../api/envelopes.ts";
-import { DocumentImportError } from "../services/document-import.ts";
-import { claimAndReadPendingUpload } from "../services/pending-uploads.ts";
+import { PDFDocument } from "pdf-lib";
+import {
+  importPdfDocument,
+  DocumentImportError,
+} from "../services/document-import.ts";
+import { claimPendingUpload } from "../services/pending-uploads.ts";
 import {
   createDraftToolHandlers,
   decodeInlinePdf,
@@ -59,6 +63,7 @@ function fixtureEnvelope(): ApiEnvelope {
     copyRecipients: [
       { email: "copy@example.test", id: "copy-1", name: "Copy" },
     ],
+    documents: [],
     createdAt: "2026-11-23T00:00:00.000Z",
     declinedAt: null,
     delivery: "email",
@@ -96,12 +101,21 @@ function fixtureEnvelope(): ApiEnvelope {
 function fakeDependencies(overrides: Record<string, unknown> = {}) {
   const envelope = fixtureEnvelope();
   const pending = new Map<string, Uint8Array>();
-  const claimed = new Set<string>();
+  const claimed = new Map<string, string>();
   const created: unknown[] = [];
   const completed = new Map<string, { body: unknown; status: number }>();
 
   return {
     applyUploadLimit: async () => null,
+    releaseUnownedUpload: async ({
+      generation,
+      marker,
+    }: {
+      generation: string;
+      marker: string;
+    }) => {
+      if (claimed.get(marker) === generation) claimed.delete(marker);
+    },
     completed,
     createEnvelopeForApi: async (
       _actor: unknown,
@@ -110,19 +124,25 @@ function fakeDependencies(overrides: Record<string, unknown> = {}) {
       _database: unknown,
       options?: { onCreated?: (id: string) => Promise<void> },
     ) => {
+      for (const doc of Array.isArray(sourcePdf) ? sourcePdf : [sourcePdf]) {
+        if (typeof doc.body === "function") await doc.body();
+      }
       created.push({ input, sourcePdf });
       await options?.onCreated?.(envelope.id);
       return envelope;
     },
     created,
     createStorageService: () => ({
-      claimObject: async (key: string) => {
+      claimObject: async (key: string, generation = "1") => {
         if (claimed.has(key)) return false;
-        claimed.add(key);
+        claimed.set(key, generation);
         return true;
       },
+      releaseClaim: async (key: string, generation: string) => {
+        if (claimed.get(key) === generation) claimed.delete(key);
+      },
       deleteObject: async (key: string) => {
-        claimed.delete(key);
+        pending.delete(key);
       },
       getObject: async () => ({
         bucketName: "test",
@@ -386,31 +406,22 @@ test("an MCP-consumed upload is rejected by the REST uploadId claim", async () =
     }),
   );
   const createdBeforeRest = dependencies.created.length;
-  let restDraftCreations = 0;
-  await assert.rejects(
-    async () => {
-      await claimAndReadPendingUpload({
-        key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
-        storageService: dependencies.createStorageService(),
-        userId: context.actor.userId,
-      });
-      restDraftCreations += 1;
-    },
-    /already been used/i,
-  );
-
+  const competing = await claimPendingUpload({
+    key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
+    storageService: dependencies.createStorageService(),
+    userId: context.actor.userId,
+  });
+  assert.equal(competing.allowed, false);
   assert.equal(result.isError, undefined);
   assert.equal(dependencies.created.length, createdBeforeRest);
-  assert.equal(restDraftCreations, 0);
 });
 
 test("a REST-consumed upload is rejected by MCP draft creation", async () => {
   const dependencies = fakeDependencies();
   const uploadId = "00000000-0000-4000-8000-000000000004";
   dependencies.pending.set(uploadId, Buffer.from("%PDF-1.4\nfixture"));
-  const restClaimed = await claimAndReadPendingUpload({
+  const restClaimed = await claimPendingUpload({
     key: `uploads/${context.actor.userId}/${uploadId}.pdf`,
-    read: async () => Buffer.from("%PDF-1.4\nfixture"),
     storageService: dependencies.createStorageService(),
     userId: context.actor.userId,
   });
@@ -425,7 +436,7 @@ test("a REST-consumed upload is rejected by MCP draft creation", async () => {
   );
 
   assert.deepEqual(restClaimed, {
-    body: Buffer.from("%PDF-1.4\nfixture"),
+    allowed: true,
     claimed: true,
   });
   assert.equal(result.isError, true);
@@ -459,4 +470,70 @@ test("draft tools are registered on the MCP server", async () => {
   } finally {
     await client.close();
   }
+});
+
+const packet = [1, 2, 3].map((n) => ({
+  filename: `part-${n}.pdf`,
+  uploadId: `00000000-0000-4000-8000-00000000000${n}`,
+}));
+function packetInput() {
+  return draftInput({
+    pdfBase64: undefined,
+    filename: undefined,
+    documents: packet,
+    fields: [{ ...draftInput().fields[0], documentId: packet[1].uploadId }],
+  });
+}
+
+test("creates a draft from three upload IDs", async () => {
+  const deps = fakeDependencies();
+  for (const doc of packet)
+    deps.pending.set(doc.uploadId, Buffer.from(doc.filename));
+  const handlers = createDraftToolHandlers(context, deps);
+  const result = await handlers.createEnvelopeDraft(packetInput());
+  assert.equal(result.isError, undefined, result.content[0].text);
+  assert.deepEqual(
+    (deps.created[0] as { sourcePdf: { filename: string }[] }).sourcePdf.map(
+      (doc) => doc.filename,
+    ),
+    packet.map((doc) => doc.filename),
+  );
+  assert.equal(deps.pending.size, 0);
+  assert.equal(
+    (await handlers.createEnvelopeDraft(packetInput())).isError,
+    undefined,
+  );
+  assert.equal(deps.created.length, 1);
+});
+
+test("releases every claimed upload when one PDF is invalid", async () => {
+  const deps = fakeDependencies();
+  const pdf = await PDFDocument.create();
+  pdf.addPage();
+  const valid = await pdf.save();
+  for (const doc of packet) deps.pending.set(doc.uploadId, valid);
+  deps.pending.set(packet[2].uploadId, new Uint8Array([1]));
+  const create = deps.createEnvelopeForApi;
+  deps.createEnvelopeForApi = async (...args: Parameters<typeof create>) => {
+    const sources = args[2] as {
+      filename: string;
+      body: () => Promise<Uint8Array>;
+    }[];
+    const documents = [];
+    for (const doc of sources) {
+      const body = await doc.body();
+      await importPdfDocument({ filename: doc.filename, body });
+      documents.push({ ...doc, body });
+    }
+    return create(args[0], args[1], documents, args[3], args[4]);
+  };
+  const handlers = createDraftToolHandlers(context, deps);
+  const rejected = await handlers.createEnvelopeDraft(packetInput());
+  assert.match(rejected.content[0].text, /Only PDF files/);
+  assert.equal(deps.pending.size, 3);
+  deps.pending.set(packet[2].uploadId, valid);
+  assert.equal(
+    (await handlers.createEnvelopeDraft(packetInput())).isError,
+    undefined,
+  );
 });

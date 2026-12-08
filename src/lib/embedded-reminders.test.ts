@@ -286,10 +286,19 @@ async function createFakeDb(initial: {
       return queryResult(values.includes(envelopeId) ? [{ ...signer }] : []);
     }
 
+    if (sql.includes("from envelope_documents where envelope_id"))
+      return queryResult([]);
+
     if (sql.includes("FROM fields WHERE envelope_id IN")) {
       return queryResult(values.includes(envelopeId) ? [{ ...field }] : []);
     }
 
+    if (
+      sql ===
+      "SELECT count(*)::int AS count FROM envelope_documents WHERE envelope_id = $1"
+    ) {
+      return queryResult([{ count: 1 }]);
+    }
     if (sql.includes("FROM envelope_pages WHERE envelope_id = $1")) {
       return queryResult([
         {

@@ -137,12 +137,24 @@ export function labelTextToShow(
 }
 
 type ChoiceField = {
+  documentId?: string | null;
   groupId?: string | null;
   options?: readonly string[] | null;
   required: boolean;
   signerId: string;
   type: string;
 };
+
+/** Group names are local to a document. An older one-PDF placement can omit its ID. */
+export function radioGroupKey(
+  field: Pick<ChoiceField, "documentId" | "groupId">,
+  legacyDocumentId?: string | null,
+): string {
+  return JSON.stringify([
+    field.documentId ?? legacyDocumentId ?? null,
+    field.groupId,
+  ]);
+}
 
 export type ChoiceFieldProblem = {
   kind: "dropdown_options" | "radio_group_size";
@@ -168,12 +180,13 @@ export function findChoiceFieldProblem(
     }
 
     if (field.type === "radio" && field.groupId) {
-      const group = groupSizes.get(field.groupId);
+      const key = radioGroupKey(field);
+      const group = groupSizes.get(key);
 
       if (group) {
         group.count += 1;
       } else {
-        groupSizes.set(field.groupId, { count: 1, signerId: field.signerId });
+        groupSizes.set(key, { count: 1, signerId: field.signerId });
       }
     }
   }
@@ -201,28 +214,23 @@ export function describeChoiceFieldProblem(
  * buttons as one.
  */
 export function countAnswerableFields<
-  Field extends Pick<ChoiceField, "groupId" | "type">,
+  Field extends Pick<ChoiceField, "documentId" | "groupId" | "type">,
 >(fields: readonly Field[], counts: (field: Field) => boolean): number {
+  return withRadioGroupsOnce(fields.filter(counts)).length;
+}
+
+/** The first option represents a radio question in field summaries and navigation. */
+export function withRadioGroupsOnce<
+  Field extends Pick<ChoiceField, "documentId" | "groupId" | "type">,
+>(fields: readonly Field[]): Field[] {
   const seenGroups = new Set<string>();
-  let total = 0;
-
-  for (const field of fields) {
-    if (!counts(field)) {
-      continue;
-    }
-
-    if (field.type === "radio" && field.groupId) {
-      if (seenGroups.has(field.groupId)) {
-        continue;
-      }
-
-      seenGroups.add(field.groupId);
-    }
-
-    total += 1;
-  }
-
-  return total;
+  return fields.filter((field) => {
+    if (field.type !== "radio" || !field.groupId) return true;
+    const key = radioGroupKey(field);
+    if (seenGroups.has(key)) return false;
+    seenGroups.add(key);
+    return true;
+  });
 }
 
 export const DROPDOWN_ENTRY_MESSAGE =
@@ -264,7 +272,8 @@ export function judgeRadioGroups<Field extends ChoiceField>(
       continue;
     }
 
-    const group = groups.get(field.groupId) ?? { chosen: 0, required: false };
+    const key = radioGroupKey(field);
+    const group = groups.get(key) ?? { chosen: 0, required: false };
 
     group.required ||= field.required;
 
@@ -272,7 +281,7 @@ export function judgeRadioGroups<Field extends ChoiceField>(
       group.chosen += 1;
     }
 
-    groups.set(field.groupId, group);
+    groups.set(key, group);
   }
 
   let verdict: RadioGroupVerdict = "ok";

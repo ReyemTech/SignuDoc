@@ -115,7 +115,7 @@ required headers (PUT) or form fields (POST). Upload the PDF directly to that
 URL, then call `create_envelope_draft` with the returned `uploadId` instead of
 `pdfBase64`. SignuDoc checks the size and PDF data on the server, binds the
 upload to its requesting user, allows it to create one draft, then deletes the
-pending object. Local-disk storage does not support direct upload URLs.
+pending object. Local-disk installs with multi-document envelopes enabled also issue upload targets. A target with `requiresApiKey: true` accepts an authenticated PUT to SignuDoc with the same prepare key. Send the PDF bytes with `Content-Type: application/pdf`.
 
 Blob uses a single-use PUT URL:
 
@@ -163,6 +163,10 @@ If bucket versioning is enabled, also expire noncurrent versions and expired
 delete markers under `uploads/` so cleanup remains bounded.
 
 If direct upload is unavailable, use inline PDF data up to 3 MiB.
+
+### Create a draft with multiple PDFs
+
+On an install with `MULTI_DOCUMENT_ENVELOPES_ENABLED=true` and direct upload targets, request a separate upload target for each PDF. Pass an ordered `documents` array to `create_envelope_draft`. Each item has a `filename` and its own `uploadId`. Set each field's `documentId` to the corresponding `uploadId` and number its pages from 1. Supply file names inside the collection and omit the top-level file arguments. The draft response lists stable document IDs and authenticated source preview URLs in the same order.
 
 ## Inspect envelopes and files
 

@@ -4,6 +4,7 @@ import { getDb } from "@/lib/db/connection";
 import { createDownloadResponse } from "@/lib/download-response";
 import {
   DownloadAccessError,
+  DocumentSelectionRequired,
   ExpiredDownloadLinkError,
   getPublicEnvelopeDownloadForToken,
 } from "@/lib/downloads";
@@ -55,6 +56,7 @@ export async function GET(
   try {
     const download = await getPublicEnvelopeDownloadForToken(token, {
       database: getDb(),
+      documentId: new URL(request.url).searchParams.get("documentId"),
     });
     const response = await createDownloadResponse(download);
 
@@ -66,6 +68,7 @@ export async function GET(
         headers: request.headers,
         ipAddress: getClientIpAddress(request.headers),
         metadata: {
+          documentId: download.documentId,
           fileSha256: download.fileSha256 ?? null,
           fileType: download.fileType,
           signedDocumentSha256: download.signedDocumentSha256 ?? null,
@@ -78,6 +81,16 @@ export async function GET(
 
     return response;
   } catch (error) {
+    if (error instanceof DocumentSelectionRequired)
+      return NextResponse.json(
+        {
+          documents: error.documents.map((doc) => ({
+            ...doc,
+            url: `/api/download/${encodeURIComponent(token)}?documentId=${encodeURIComponent(doc.id)}`,
+          })),
+        },
+        { headers: { "cache-control": "private, no-store" } },
+      );
     // The page there offers to email fresh links to the signer.
     if (error instanceof ExpiredDownloadLinkError) {
       return NextResponse.redirect(

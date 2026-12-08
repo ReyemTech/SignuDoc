@@ -57,6 +57,7 @@ export default async function EmbedSignPage({
   }
 
   let initialState:
+    | "already-reviewed"
     | "already-signed"
     | "completed"
     | "declined"

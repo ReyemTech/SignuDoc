@@ -704,6 +704,13 @@ export async function restoreDatabase({
         }
 
         backupMigrations = new Set(entry.header.migrations);
+        if (entry.header.tables.includes("envelope_documents")) {
+          // The backup supplies the ordered documents for these envelopes.
+          // Let those rows land before the legacy insert trigger runs.
+          await client.query(
+            "SET CONSTRAINTS mirror_legacy_document_insert DEFERRED",
+          );
+        }
 
         // A new install can already have a row or two of its own (a seal
         // key, its settings). The backup's take their place.

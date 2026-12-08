@@ -215,6 +215,48 @@ test("a backup restores into an empty database exactly as it was", async () => {
   );
 });
 
+test("restore preserves document IDs and orders when the first display order is 2", async () => {
+  const userId = await addUser("pat@acme.com");
+  const envelopeId = randomUUID();
+  const firstDocument = randomUUID();
+  const secondDocument = randomUUID();
+  await database.query(
+    `insert into envelopes (id, user_id, title, source_pdf_key, source_pdf_filename,
+      source_pdf_size_bytes, page_count, source_pdf_hash)
+     values ($1, $2, 'Packet', 'source-a', 'a.pdf', 68, 1, repeat('a', 64))`,
+    [envelopeId, userId],
+  );
+  await database.query(
+    "update envelope_documents set id = $1, display_order = 2 where envelope_id = $2",
+    [firstDocument, envelopeId],
+  );
+  await database.query(
+    `insert into envelope_documents (id, envelope_id, display_order, source_pdf_key,
+      source_pdf_filename, source_pdf_size_bytes, page_count, source_pdf_hash)
+     values ($1, $2, 4, 'source-b', 'b.pdf', 46, 1, repeat('b', 64))`,
+    [secondDocument, envelopeId],
+  );
+
+  const store = memoryStore();
+  const { databaseBackup } = await runBackup({
+    database,
+    keepDays: 30,
+    source: memoryStore(),
+    target: store,
+  });
+  await clearTables();
+  await restoreDatabase({ backupPath: databaseBackup, database, store });
+
+  const restored = await database.query(
+    "select id, display_order from envelope_documents where envelope_id = $1 order by display_order",
+    [envelopeId],
+  );
+  assert.deepEqual(restored.rows, [
+    { id: firstDocument, display_order: 2 },
+    { id: secondDocument, display_order: 4 },
+  ]);
+});
+
 test("a restore ends the sessions, codes and signing links the backup holds", async () => {
   const userId = await addUser("pat@acme.com");
   const envelopeId = randomUUID();

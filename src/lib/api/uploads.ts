@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 import {
   issueSignedToken,
@@ -12,7 +12,12 @@ import {
 } from "../services/storage-keys.ts";
 import { createS3PresignedPost } from "../services/storage/s3.ts";
 import { resolveStorageDriver } from "../services/storage/driver.ts";
-import { type EnvSource } from "../utils/env.ts";
+import { isMultiDocumentEnvelopesEnabled } from "../multi-document-config.ts";
+import {
+  resolveAppUrl,
+  resolveAuthSecret,
+  type EnvSource,
+} from "../utils/env.ts";
 import { MAX_UPLOAD_SIZE_BYTES } from "../types/domain.ts";
 
 // Large PDFs for the API. A request to a Vercel Function is capped at
@@ -49,6 +54,7 @@ export type ApiUpload =
       method: "POST";
     })
   | (UploadTarget & {
+      requiresApiKey?: true;
       headers: Record<string, string>;
       method: "PUT";
     });
@@ -62,15 +68,65 @@ export function pendingUploadKeyFor(
   return isPendingUploadKey(key, userId) ? key : null;
 }
 
+function localUploadSignature(
+  userId: string,
+  apiKeyId: string,
+  uploadId: string,
+  expires: string,
+  env: EnvSource,
+) {
+  const secret = resolveAuthSecret(env);
+  if (!secret)
+    throw new Error("Local upload targets require an install auth secret.");
+  return createHmac("sha256", secret)
+    .update(
+      JSON.stringify([
+        "local-pdf-upload-v1",
+        userId,
+        apiKeyId,
+        uploadId,
+        expires,
+      ]),
+    )
+    .digest("hex");
+}
+
+export function isLocalUploadTargetValid(
+  url: URL,
+  userId: string,
+  apiKeyId: string,
+  env: EnvSource = process.env,
+  now = Date.now(),
+) {
+  const id = url.searchParams.get("uploadId") ?? "";
+  const expires = url.searchParams.get("expires") ?? "";
+  const supplied = url.searchParams.get("signature") ?? "";
+  if (
+    !pendingUploadKeyFor(userId, id) ||
+    !/^\d+$/.test(expires) ||
+    Number(expires) <= now ||
+    Number(expires) > now + UPLOAD_URL_LIFETIME_MS ||
+    !/^[a-f0-9]{64}$/.test(supplied)
+  )
+    return false;
+  const expected = localUploadSignature(userId, apiKeyId, id, expires, env);
+  return timingSafeEqual(
+    Buffer.from(expected, "hex"),
+    Buffer.from(supplied, "hex"),
+  );
+}
+
 export async function issueApiUpload(
   userId: string,
   {
+    apiKeyId,
     env = process.env,
     issueToken = issueSignedToken,
     now = Date.now(),
     presign = presignUrl,
     presignS3Post = createS3PresignedPost,
   }: {
+    apiKeyId?: string;
     env?: EnvSource;
     issueToken?: IssueToken;
     now?: number;
@@ -86,7 +142,34 @@ export async function issueApiUpload(
   }
 
   const validUntil = now + UPLOAD_URL_LIFETIME_MS;
-  if (resolveStorageDriver(env) === "s3") {
+  const driver = resolveStorageDriver(env);
+  if (driver === "local") {
+    const baseUrl = resolveAppUrl(env);
+    if (!isMultiDocumentEnvelopesEnabled(env) || !apiKeyId || !baseUrl)
+      throw new Error("Local PDF upload targets are unavailable.");
+    const url = new URL("/api/v1/uploads", baseUrl);
+    url.search = new URLSearchParams({
+      uploadId,
+      expires: String(validUntil),
+      signature: localUploadSignature(
+        userId,
+        apiKeyId,
+        uploadId,
+        String(validUntil),
+        env,
+      ),
+    }).toString();
+    return {
+      expiresAt: new Date(validUntil).toISOString(),
+      maxBytes: MAX_UPLOAD_SIZE_BYTES,
+      uploadId,
+      url: url.href,
+      method: "PUT",
+      headers: { "content-type": "application/pdf" },
+      requiresApiKey: true,
+    };
+  }
+  if (driver === "s3") {
     const { url, fields } = await presignS3Post({
       env,
       expiresInSeconds: Math.ceil(UPLOAD_URL_LIFETIME_MS / 1000),

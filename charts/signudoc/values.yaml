@@ -7,7 +7,8 @@ imagePullSecrets: []
 appUrl: https://signudoc.example.com
 existingSecret: signudoc-env
 # Additional nonsecret application environment variables.
-config: {}
+config:
+  MULTI_DOCUMENT_ENVELOPES_ENABLED: "false"
 # Added to both the app and the migration Job. Referenced objects must exist
 # before the migration hook runs. Use secretKeyRef for credentials.
 extraEnv: []

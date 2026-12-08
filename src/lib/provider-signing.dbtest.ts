@@ -14,6 +14,7 @@ import { replaceDbPoolForTests } from "./db/connection.ts";
 import { afterStatement, openTestDatabase } from "./db/test-database.ts";
 import { ELECTRONIC_RECORDS_DISCLOSURE_VERSION } from "./electronic-records-disclosure.ts";
 import {
+  correctSentEnvelopeSigner,
   changeEnvelopeDeadline,
   changeEnvelopeReminders,
   EnvelopeMutationError,
@@ -31,9 +32,14 @@ import {
 } from "./provider-signing.ts";
 import { enqueueEmail } from "./recovery/email.ts";
 import { runRecoveryJobs } from "./recovery/worker.ts";
+import { completeReadOnlyReviewForToken } from "./signing.ts";
 import { getSenderEnvelopeDownload } from "./downloads.ts";
 import { runEnvelopeSchedule } from "./envelope-schedule.ts";
-import { AccountPurgeDeferredError, runRetentionSweep } from "./retention.ts";
+import {
+  AccountPurgeDeferredError,
+  deleteEnvelopesAndFiles,
+  runRetentionSweep,
+} from "./retention.ts";
 import { invalidateSettingsCache } from "./settings.ts";
 import { type EmailService } from "./services/email.ts";
 import { verifyAuditChain } from "./services/audit.ts";
@@ -56,6 +62,7 @@ import {
 } from "./services/storage.ts";
 import {
   declineSigningForToken,
+  getSigningPayloadForToken,
   recordSignerConsent,
   SigningMutationError,
   submitSigningForToken,
@@ -344,14 +351,18 @@ function certificateFor(name: string) {
 async function signAtProvider(
   token: string,
   signer: { fields: { id: string; type: string }[]; name: string },
-  { as = signer.name }: { as?: string } = {},
+  { as = signer.name, documentId }: { as?: string; documentId?: string } = {},
 ) {
   standIns.setSigner(certificateFor(as));
 
-  const started = await startProviderSigning(token, submissionFor(signer), {
-    database,
-    storageService,
-  });
+  const started = await startProviderSigning(
+    token,
+    { ...submissionFor(signer), documentId },
+    {
+      database,
+      storageService,
+    },
+  );
   const query = await followSigner(started.redirectUrl);
 
   return {
@@ -558,6 +569,28 @@ test("two signers sign with qualified signatures, each in a revision of their ow
     await storageService.getObject(finished.rows[0]!.signed_pdf_key)
   ).body;
 
+  const pdf = await PDFDocument.load(signedPdf);
+  assert.ok(
+    pdf.getPageCount() > 1,
+    "the final provider PDF includes its audit page",
+  );
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const reader = await getDocument({
+    data: signedPdf.slice(),
+    useSystemFonts: false,
+    verbosity: 0,
+  }).promise;
+  const last = await reader.getPage(reader.numPages);
+  const annotations = (await last.getAnnotations()) as { url?: string }[];
+  assert.ok(
+    annotations.some(
+      (a) =>
+        a.url &&
+        new URL(a.url).searchParams.get("documentId") === draft.envelopeId,
+    ),
+  );
+  await reader.destroy();
+
   // Riley's revision is the start of the signed PDF, byte for byte.
   assert.deepEqual(
     Buffer.from(signedPdf.subarray(0, firstRevision.length)),
@@ -654,10 +687,19 @@ test("a signer who does not finish at the provider can try again", async () => {
 
   const token = await linkFor(draft.riley.id);
 
+  let cancelledKey = "";
   standIns.state.signerCancels = true;
 
   try {
     const cancelled = await signAtProvider(token, draft.riley);
+    cancelledKey = String(
+      (
+        await database.query(
+          "select revision_key from provider_signing_sessions where id=$1",
+          [cancelled.query.get("state")],
+        )
+      ).rows[0].revision_key,
+    );
 
     await assert.rejects(
       cancelled.finish(),
@@ -676,7 +718,8 @@ test("a signer who does not finish at the provider can try again", async () => {
   );
 
   assert.deepEqual(await sessionStates(draft.envelopeId), ["failed"]);
-  assert.equal(await stored(failed.rows[0]!.revision_key), false);
+  assert.equal(failed.rows[0]!.revision_key, "");
+  assert.equal(await stored(cancelledKey), false);
 
   const signer = await database.query<{ status: string }>(
     `select status from signers where id = $1`,
@@ -979,11 +1022,17 @@ test("a revision the cleanup cannot delete is tried again, and the current one i
     storageService: failingStorage,
   });
 
-  // Ended, but the revision and the key that finds it are both kept.
+  // The failed write leaves its durable deletion ticket after retiring the session pointer.
   assert.equal((await sessionRow(abandonedId)).state, "failed");
+  assert.equal((await sessionRow(abandonedId)).revision_key, "");
   assert.equal(
-    (await sessionRow(abandonedId)).revision_key,
-    abandonedBefore.revision_key,
+    (
+      await database.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [abandonedBefore.revision_key],
+      )
+    ).rowCount,
+    1,
   );
   assert.equal(await stored(abandonedBefore.revision_key), true);
 
@@ -993,27 +1042,38 @@ test("a revision the cleanup cannot delete is tried again, and the current one i
   assert.equal(await stored(abandonedBefore.revision_key), false);
 
   // Riley and Casey sign. Riley's revision is deleted once Casey's replaces
-  // it; here that delete is taken to have failed, so the file is back.
+  // it. A real deletion outage leaves a retry for the sweep.
   const riley = await signAtProvider(rileyToken, draft.riley);
 
   await riley.finish();
 
   const rileyRevision = await sessionRow(riley.query.get("state") ?? "");
-  const rileyBytes = (
-    await storageService.getObject(rileyRevision.revision_key)
-  ).body;
   const casey = await signAtProvider(
     await linkFor(draft.casey.id),
     draft.casey,
   );
 
-  await casey.finish();
-  await storageService.putObject({
-    body: rileyBytes,
-    contentType: "application/pdf",
-    key: rileyRevision.revision_key,
+  await resumeProviderSigning(casey.query.get("state") ?? "", casey.query, {
+    database,
+    verifiedMethodsFor: () => [],
+    storageService: {
+      ...storageService,
+      async deleteObject(key) {
+        if (key === rileyRevision.revision_key)
+          throw new Error("replacement cleanup unavailable");
+        await storageService.deleteObject(key);
+      },
+    },
   });
-
+  assert.equal(
+    (
+      await database.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [rileyRevision.revision_key],
+      )
+    ).rowCount,
+    1,
+  );
   const caseyRevision = await sessionRow(casey.query.get("state") ?? "");
 
   await runRetentionSweep({ database, now: expiresAt, storageService });
@@ -1672,4 +1732,454 @@ test("revisiting a completed provider return reflects a voided envelope and reje
       error.problem === "expired" &&
       error.token === null,
   );
+});
+
+async function addRider(d: Awaited<ReturnType<typeof createDraft>>) {
+  const other = randomUUID();
+  const rider = await PDFDocument.create();
+  rider.addPage([792, 612]).drawText("Delivery schedule");
+  const riderBytes = await rider.save();
+  const riderKey = `test/${d.envelopeId}/schedule.pdf`;
+  await storageService.putObject({
+    key: riderKey,
+    body: riderBytes,
+    contentType: "application/pdf",
+  });
+  await database.query(
+    `insert into envelope_documents(id,envelope_id,display_order,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash)
+     values($1,$2,2,$3,'rider.pdf',$4,1,$5)`,
+    [
+      other,
+      d.envelopeId,
+      riderKey,
+      riderBytes.length,
+      createHash("sha256").update(riderBytes).digest("hex"),
+    ],
+  );
+  await database.query(
+    "insert into envelope_pages(id,envelope_id,document_id,page_number,width_pt,height_pt) values ($1,$2,$3,1,792,612)",
+    [randomUUID(), d.envelopeId, other],
+  );
+  await database.query(
+    "update fields set document_id=$1 where signer_id=$2 and type='text'",
+    [other, d.riley.id],
+  );
+  return other;
+}
+
+test("a provider signer completes each assigned document before advancing the envelope step", async () => {
+  const d = await createDraft();
+  await send(d, "qualified");
+  const other = await addRider(d);
+  const token = await linkFor(d.riley.id);
+  const forDoc = (type: string) => ({
+    ...d.riley,
+    fields: d.riley.fields.filter((f) => f.type === type),
+  });
+  const first = await signAtProvider(token, forDoc("signature"), {
+    documentId: d.envelopeId,
+  });
+  assert.equal(
+    ((await first.finish()) as { redirectPath: string }).redirectPath,
+    "/sign/" + token,
+  );
+  assert.deepEqual(
+    (
+      await database.query(
+        "select status from signers where envelope_id=$1 order by sign_order",
+        [d.envelopeId],
+      )
+    ).rows,
+    [{ status: "notified" }, { status: "pending" }],
+  );
+  assert.deepEqual(await first.finish(), {
+    redirectPath: "/sign/completed/done?status=document-signed",
+  });
+  await assert.rejects(
+    correctSentEnvelopeSigner(
+      d.userId,
+      d.envelopeId,
+      d.riley.id,
+      { name: "Replacement" },
+      { senderName: "Sam Sender", senderEmail: "sam@example.test" },
+      { database },
+    ),
+    /already signed/i,
+  );
+  await runRetentionSweep({ database, storageService });
+  const packetPayload = await getSigningPayloadForToken(token, { database });
+  assert.equal(packetPayload.providerSignature?.documentId, other);
+  assert.equal(packetPayload.currentSignerFields.length, 1);
+  assert.equal(packetPayload.visibleFields.length, 1);
+  await assert.rejects(
+    startProviderSigning(
+      token,
+      { ...submissionFor(forDoc("signature")), documentId: d.envelopeId },
+      { database, storageService },
+    ),
+    /already/i,
+  );
+  await (
+    await signAtProvider(token, forDoc("text"), { documentId: other })
+  ).finish();
+  const docs = await database.query(
+    "select provider_revision_key as key,provider_revision_sha256 as sha from envelope_documents where envelope_id=$1 order by display_order",
+    [d.envelopeId],
+  );
+  for (const [index, row] of docs.rows.entries()) {
+    const bytes = (await storageService.getObject(row.key)).body;
+    assert.equal(
+      (await PDFDocument.load(bytes)).getPage(0).getWidth(),
+      index === 0 ? 612 : 792,
+    );
+    assert.equal(createHash("sha256").update(bytes).digest("hex"), row.sha);
+    assert.equal(findSignatures(bytes).length, 1);
+  }
+  assert.deepEqual(
+    (
+      await database.query(
+        "select status from signers where envelope_id=$1 order by sign_order",
+        [d.envelopeId],
+      )
+    ).rows,
+    [{ status: "signed" }, { status: "notified" }],
+  );
+});
+
+test("legacy single-document provider sessions still complete", async () => {
+  const draft = await createDraft();
+  await send(draft, "qualified");
+  const token = await linkFor(draft.riley.id);
+  const trip = await signAtProvider(token, draft.riley);
+  // An old pod omitted document_id. The rollout trigger attaches its session
+  // to the only document before a new pod handles the callback.
+  await database.query(
+    "update provider_signing_sessions set document_id=null where id=$1",
+    [trip.query.get("state")],
+  );
+  await trip.finish();
+  const result = await database.query(
+    "select s.status,d.provider_revision_key=e.revision_key as mirrored from signers s join envelopes e on s.envelope_id=e.id join envelope_documents d on d.envelope_id=e.id where s.id=$1",
+    [draft.riley.id],
+  );
+  assert.deepEqual(result.rows, [{ status: "signed", mirrored: true }]);
+});
+
+for (const reviewer of [true, false]) {
+  test(`each provider-signed document is finalized with that document's provider revision when the last participant is a ${reviewer ? "reviewer" : "partial signer"}`, async () => {
+    const d = await createDraft();
+    setEnv({
+      DURABLE_JOBS_ENABLED: "true",
+      BETTER_AUTH_SECRET: "fixture-secret-for-durable-workflow",
+      CRON_SECRET: "test-cron",
+    });
+    try {
+      await send(d, "qualified");
+      const other = await addRider(d);
+      if (reviewer)
+        await database.query("DELETE FROM fields WHERE signer_id=$1", [
+          d.casey.id,
+        ]);
+      const token = await linkFor(d.riley.id);
+      for (const [type, documentId] of [
+        ["signature", d.envelopeId],
+        ["text", other],
+      ]) {
+        await (
+          await signAtProvider(
+            token,
+            {
+              ...d.riley,
+              fields: d.riley.fields.filter((f) => f.type === type),
+            },
+            { documentId },
+          )
+        ).finish();
+      }
+      const last = await linkFor(d.casey.id);
+      if (reviewer)
+        await completeReadOnlyReviewForToken(
+          last,
+          { acknowledged: true, clientTimezoneOffsetMinutes: 0 },
+          { database },
+        );
+      else
+        await (
+          await signAtProvider(last, d.casey, { documentId: d.envelopeId })
+        ).finish();
+      const job = (
+        await database.query(
+          "SELECT id FROM recovery_jobs WHERE envelope_id=$1 AND kind='finalize_envelope'",
+          [d.envelopeId],
+        )
+      ).rows[0];
+      assert.equal(
+        (await runRecoveryJobs({ database, jobId: job.id })).failed,
+        0,
+      );
+      const docs = (
+        await database.query(
+          "SELECT * FROM envelope_documents WHERE envelope_id=$1 ORDER BY display_order",
+          [d.envelopeId],
+        )
+      ).rows;
+      for (const [i, doc] of docs.entries()) {
+        const source = (
+          await storageService.getObject(doc.provider_revision_key)
+        ).body;
+        const pdf = (await storageService.getObject(doc.signed_pdf_key)).body;
+        assert.deepEqual(
+          Buffer.from(pdf.subarray(0, source.length)),
+          Buffer.from(source),
+        );
+        assert.equal((await PDFDocument.load(pdf)).getPageCount() >= 2, true);
+        const signatures = findSignatures(pdf).filter(
+          (sig) => sig.subFilter === "ETSI.CAdES.detached",
+        );
+        assert.equal(signatures.length, i === 0 && !reviewer ? 2 : 1);
+        for (const sig of signatures) {
+          const [, a, b, n] = sig.byteRange;
+          const digest = createHash("sha256")
+            .update(pdf.subarray(0, a))
+            .update(pdf.subarray(b, b + n))
+            .digest();
+          assert.equal(
+            checkSignerSignature(sig.contents, digest, { level: "qualified" })
+              .qualified,
+            true,
+          );
+        }
+      }
+    } finally {
+      setEnv({
+        DURABLE_JOBS_ENABLED: undefined,
+        BETTER_AUTH_SECRET: undefined,
+        CRON_SECRET: undefined,
+      });
+    }
+  });
+}
+
+test("provider startup records its revision before a PUT with a lost acknowledgement", async () => {
+  const draft = await createDraft();
+  await send(draft, "advanced");
+  const token = await linkFor(draft.riley.id);
+  standIns.setSigner(certificateFor(draft.riley.name));
+  let revision = "";
+  let registered = false;
+  await assert.rejects(
+    startProviderSigning(token, submissionFor(draft.riley), {
+      database,
+      storageService: {
+        ...storageService,
+        async putObject(input) {
+          revision = input.key;
+          registered = !!(
+            await database.query(
+              "select 1 from draft_storage_cleanup where $1=any(storage_keys)",
+              [revision],
+            )
+          ).rowCount;
+          await storageService.putObject(input);
+          throw new Error("lost provider PUT acknowledgement");
+        },
+        async deleteObject() {
+          throw new Error("cleanup offline");
+        },
+      },
+    }),
+    /lost provider PUT/,
+  );
+  assert.ok(revision);
+  assert.equal(registered, true);
+  assert.equal(
+    (
+      await database.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [revision],
+      )
+    ).rowCount,
+    1,
+  );
+  await runRetentionSweep({ database, storageService });
+  assert.equal(await stored(revision), false);
+});
+
+test("replacing a provider session preserves its prepared revision if a template owns it", async () => {
+  const draft = await createDraft();
+  await send(draft, "advanced");
+  const token = await linkFor(draft.riley.id);
+  const first = await signAtProvider(token, draft.riley);
+  const { rows } = await database.query(
+    "select revision_key from provider_signing_sessions where id=$1",
+    [first.query.get("state")],
+  );
+  const key = String(rows[0].revision_key);
+  await database.query(
+    `insert into templates(id,user_id,name,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,roles,fields)
+    values($1,$2,'Shared',$3,'shared.pdf',1,1,'[{"id":"r","name":"Signer"}]','[]')`,
+    [randomUUID(), draft.userId, key],
+  );
+  await signAtProvider(token, draft.riley);
+  assert.equal(await stored(key), true);
+});
+
+test("envelope purge drains a paused provider startup PUT before retiring its revision", async () => {
+  const draft = await createDraft();
+  await send(draft, "advanced");
+  const token = await linkFor(draft.riley.id);
+  standIns.setSigner(certificateFor(draft.riley.name));
+  const inPut = Promise.withResolvers<string>();
+  const resume = Promise.withResolvers<void>();
+  const start = startProviderSigning(token, submissionFor(draft.riley), {
+    database,
+    storageService: {
+      ...storageService,
+      async putObject(input) {
+        inPut.resolve(input.key);
+        await resume.promise;
+        return storageService.putObject(input);
+      },
+    },
+  });
+  const key = await inPut.promise;
+  let purge: Promise<number> | undefined;
+  try {
+    await assert.rejects(
+      database.query("select id from envelopes where id=$1 for update nowait", [
+        draft.envelopeId,
+      ]),
+      { code: "55P03" },
+    );
+    purge = deleteEnvelopesAndFiles(
+      [draft.envelopeId],
+      database,
+      storageService,
+    );
+  } finally {
+    resume.resolve();
+    await start;
+  }
+  assert.equal(await purge, 1);
+  assert.equal(await stored(key), false);
+});
+
+test("a successful callback preserves the template's prepared bytes and finalizes from a fresh signed revision", async () => {
+  const draft = await createDraft();
+  await send(draft, "qualified");
+  await (
+    await signAtProvider(await linkFor(draft.riley.id), draft.riley)
+  ).finish();
+  const trip = await signAtProvider(await linkFor(draft.casey.id), draft.casey);
+  const sessionId = trip.query.get("state")!;
+  const preparedKey = (
+    await database.query(
+      "select revision_key from provider_signing_sessions where id=$1",
+      [sessionId],
+    )
+  ).rows[0].revision_key;
+  const prepared = Buffer.from(
+    (await storageService.getObject(preparedKey)).body,
+  );
+  const hash = (bytes: Uint8Array) =>
+    createHash("sha256").update(bytes).digest("hex");
+  const templateId = randomUUID();
+  await database.query(
+    `insert into templates(id,user_id,name,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,roles,fields)
+    values($1,$2,'Prepared original',$3,'shared.pdf',$4,1,'[{"id":"r","name":"Signer"}]','[]')`,
+    [templateId, draft.userId, preparedKey, prepared.length],
+  );
+
+  let registered = false;
+  await resumeProviderSigning(sessionId, trip.query, {
+    database,
+    verifiedMethodsFor: () => [],
+    storageService: {
+      ...storageService,
+      async putObject(input) {
+        if (input.key.includes("/revisions/")) {
+          registered = !!(
+            await database.query(
+              "select 1 from draft_storage_cleanup where $1=any(storage_keys)",
+              [input.key],
+            )
+          ).rowCount;
+        }
+        return storageService.putObject(input);
+      },
+    },
+  });
+  const row = (
+    await database.query(
+      `select t.source_pdf_key, s.revision_key, d.provider_revision_key, d.provider_revision_sha256, d.signed_pdf_key,
+      e.revision_key as legacy_revision_key from provider_signing_sessions s join envelope_documents d on d.id=s.document_id
+      join envelopes e on e.id=d.envelope_id cross join templates t where s.id=$1 and t.id=$2`,
+      [sessionId, templateId],
+    )
+  ).rows[0];
+  const original = Buffer.from(
+    (await storageService.getObject(row.source_pdf_key)).body,
+  );
+  assert.equal(hash(original), hash(prepared));
+  assert.deepEqual(original, prepared);
+  assert.notEqual(row.revision_key, preparedKey);
+  assert.equal(row.revision_key, row.provider_revision_key);
+  assert.equal(row.legacy_revision_key, row.revision_key);
+  const signed = Buffer.from(
+    (await storageService.getObject(row.revision_key)).body,
+  );
+  assert.notEqual(hash(signed), hash(prepared));
+  assert.equal(hash(signed), row.provider_revision_sha256);
+  const output = Buffer.from(
+    (await storageService.getObject(row.signed_pdf_key)).body,
+  );
+  assert.deepEqual(output.subarray(0, signed.length), signed);
+  assert.equal(registered, true);
+});
+
+test("an unacknowledged signed revision PUT leaves a durable deletion ticket", async () => {
+  const draft = await createDraft();
+  await send(draft, "qualified");
+  const trip = await signAtProvider(await linkFor(draft.riley.id), draft.riley);
+  let signedKey = "";
+  await assert.rejects(
+    resumeProviderSigning(trip.query.get("state")!, trip.query, {
+      database,
+      verifiedMethodsFor: () => [],
+      storageService: {
+        ...storageService,
+        async putObject(input) {
+          await storageService.putObject(input);
+          signedKey = input.key;
+          throw new Error("lost signed PUT acknowledgement");
+        },
+        async deleteObject() {
+          throw new Error("storage deletes unavailable");
+        },
+      },
+    }),
+    /lost signed PUT acknowledgement/,
+  );
+  assert.ok(signedKey);
+  assert.equal(await stored(signedKey), true);
+  assert.equal(
+    (
+      await database.query(
+        "select 1 from pending_file_deletions where storage_key=$1",
+        [signedKey],
+      )
+    ).rowCount,
+    1,
+  );
+  assert.deepEqual(
+    (
+      await database.query(
+        "select provider_revision_key from envelope_documents where envelope_id=$1",
+        [draft.envelopeId],
+      )
+    ).rows,
+    [{ provider_revision_key: null }],
+  );
+  await runRetentionSweep({ database, storageService });
+  assert.equal(await stored(signedKey), false);
 });

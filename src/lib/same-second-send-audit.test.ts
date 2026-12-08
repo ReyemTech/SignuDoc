@@ -197,6 +197,13 @@ function createFakeAuditDb() {
       ]);
     }
 
+    if (
+      sql.startsWith("INSERT INTO draft_storage_cleanup") ||
+      sql.startsWith("DELETE FROM draft_storage_cleanup")
+    )
+      return queryResult([], 1);
+    if (sql.startsWith("SELECT id FROM draft_storage_cleanup"))
+      return queryResult([{ id: values[0] }]);
     if (sql.startsWith("INSERT INTO envelopes")) {
       const row: StoredEnvelope = {
         completedAt: (values[12] as number | null) ?? null,
@@ -237,6 +244,12 @@ function createFakeAuditDb() {
       return queryResult([], 1);
     }
 
+    if (
+      sql ===
+      "SELECT count(*)::int AS count FROM envelope_documents WHERE envelope_id = $1"
+    ) {
+      return queryResult([{ count: 1 }]);
+    }
     if (sql.includes("FROM envelope_pages WHERE envelope_id = $1")) {
       return queryResult(
         pages
@@ -505,9 +518,7 @@ function certificateEventEntries(
   const section = text.slice(text.indexOf("Audit events"));
 
   return [
-    ...section.matchAll(
-      /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} UTC)\s+(\w+)\b/g,
-    ),
+    ...section.matchAll(/(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} UTC)\s+(\w+)\b/g),
   ].map((match) => ({ event: match[2]!, timestamp: match[1]! }));
 }
 

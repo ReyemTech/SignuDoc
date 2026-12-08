@@ -1,3 +1,17 @@
+import {
+  collectCompletionFiles,
+  type CompletionFiles,
+} from "./completion-files.ts";
+import { recipientDocumentLinks } from "./document-delivery.ts";
+import {
+  listEnvelopeDocuments,
+  publishDocumentOutput,
+} from "./envelope-documents.ts";
+import type { EnvelopeDocumentRecord } from "./schemas/envelope-document.ts";
+import {
+  clearDraftStorageIntent,
+  lockDraftSources,
+} from "./draft-storage-recovery.ts";
 import { emailSubject } from "./services/email-subject.ts";
 import { PDFDocument } from "pdf-lib";
 import { Buffer } from "node:buffer";
@@ -6,12 +20,22 @@ import { randomUUID } from "node:crypto";
 import { isDurableJobsEnabled } from "./recovery/config.ts";
 import { enqueueRecoveryJob } from "./recovery/jobs.ts";
 import { finalizationPayload } from "./recovery/finalization-payload.ts";
-import { createPublicVerificationToken } from "./public-verification.ts";
+import {
+  buildPublicVerificationUrl,
+  createPublicVerificationToken,
+} from "./public-verification.ts";
 import { sha256Hex } from "./services/pdf-seal.ts";
 import { enqueueEmail } from "./recovery/email.ts";
 import { tryDeliverWorkflowEmails } from "./recovery/workflow-email.ts";
 import { type Branding } from "./branding.ts";
 import { readBrandLogo } from "./brand-logo.ts";
+import {
+  deletePendingFile,
+  deleteRetiredFile,
+  retireProviderRevision,
+  discardUnpublishedFinalizationOutputs,
+  queueFileDeletions,
+} from "./retention.ts";
 import { removeUnclaimedEnvelopeCertificates } from "./certificate-cleanup.ts";
 import {
   type DbExecutor,
@@ -39,6 +63,7 @@ import {
 } from "./schemas/field.ts";
 import {
   approvalSubmissionSchema,
+  reviewSubmissionSchema,
   signerCheckRequestSchema,
   signerConsentRequestSchema,
   signingFieldFitRequestSchema,
@@ -88,9 +113,11 @@ import {
   type TransactionalEmailMessage,
 } from "./services/email.ts";
 import { withUserEmailLegalFooter } from "./services/email-legal-footer.ts";
-import { hashOpaqueToken } from "./services/opaque-tokens.ts";
+import { hashOpaqueToken, issueOpaqueToken } from "./services/opaque-tokens.ts";
 import {
-  finalizeEnvelope,
+  finalizeEnvelopeDocument,
+  readVerifiedDocumentOutput,
+  type FinalizedEnvelopeArtifacts,
   findTypedValueTooLongForField,
   loadInstallSealer,
   storeEnvelopeCertificatePdf,
@@ -106,7 +133,7 @@ import { issueSigningLink } from "./services/signing-links.ts";
 import { signingProviderById } from "./services/signing-providers.ts";
 import {
   buildEnvelopeCertificateKey,
-  buildEnvelopeSignedPdfKey,
+  buildFinalizationKeys,
   buildSignatureImageKey,
 } from "./services/storage-keys.ts";
 import {
@@ -147,6 +174,7 @@ import {
   type SignerCheckState,
 } from "./signer-checks.ts";
 import {
+  hasCompletedSigningStep,
   isEarlierStep,
   routeAfterSignatures,
   signingStepOf,
@@ -214,13 +242,14 @@ type SigningSignerRow = {
   signedAt: number | null;
   signingTokenExpiresAt: number | null;
   signingTokenHash: string | null;
-  status: "declined" | "notified" | "pending" | "signed";
+  status: "declined" | "notified" | "pending" | "reviewed" | "signed";
   userId: string | null;
   turnStartedAt: number | null;
   updatedAt: number;
 };
 
 type SigningFieldRow = {
+  documentId: string;
   checked: boolean | null;
   createdAt: number;
   dateFormat: DateFormat | null;
@@ -245,6 +274,7 @@ type SigningFieldRow = {
 };
 
 type SigningPageRow = {
+  documentId: string;
   envelopeId: string;
   heightPt: number;
   id: string;
@@ -258,6 +288,8 @@ type SenderRow = {
 };
 
 type ResolvedSigningContext = {
+  documents: EnvelopeDocumentRecord[];
+  pendingProviderDocuments: EnvelopeDocumentRecord[];
   envelope: ReturnType<typeof envelopeRecordSchema.parse>;
   fields: Array<ReturnType<typeof fieldRecordSchema.parse>>;
   pages: Array<ReturnType<typeof envelopePageSchema.parse>>;
@@ -287,6 +319,9 @@ export type ProviderSignatureEvidence = {
  * PDF of its own. See provider-signing.ts.
  */
 export type ProviderSignatureCompletion = {
+  preparedKey: string;
+  signedIntentId: string;
+  documentId: string;
   /** The revision this one was added to, as it was when the signer began. */
   baseSha256: string | null;
   evidence: ProviderSignatureEvidence;
@@ -313,6 +348,7 @@ const signingUnavailableStatusCodeMap: Record<
   SigningUnavailableResponse["state"],
   number
 > = {
+  "already-reviewed": 409,
   "already-signed": 409,
   completed: 409,
   declined: 409,
@@ -344,6 +380,8 @@ function getSigningUnavailableMessage(
   state: SigningUnavailableResponse["state"],
 ): string {
   switch (state) {
+    case "already-reviewed":
+      return "You have already completed your review.";
     case "already-signed":
       return "You've already signed.";
     case "completed":
@@ -385,17 +423,20 @@ function getSigningDeclineUrl(token: string): string {
 function getSigningDoneRedirectPath(
   token: string,
   envelopeTitle: string,
-  approved = false,
+  action: "sign" | "approve" | "review",
+  embedOrigin?: string | null,
 ): string {
   const searchParams = new URLSearchParams();
 
   searchParams.set("title", envelopeTitle);
 
-  if (approved) {
+  if (embedOrigin) searchParams.set("origin", embedOrigin);
+  if (action === "review") searchParams.set("reviewed", "1");
+  if (action === "approve") {
     searchParams.set("approved", "1");
   }
 
-  return `/sign/${encodeURIComponent(token)}/done?${searchParams.toString()}`;
+  return `${embedOrigin ? "/embed" : ""}/sign/${encodeURIComponent(token)}/done?${searchParams.toString()}`;
 }
 
 function normalizeSenderName(sender: SenderRow): string {
@@ -517,8 +558,16 @@ function buildCompletionSignerEmail(input: {
   signerEmail: string;
   signerName: string;
   signedDownloadUrl: string;
+  documents: ReturnType<typeof recipientDocumentLinks>;
 }) {
   const subject = emailSubject`"${input.envelopeTitle}" is fully signed`;
+  const description = input.documents.length
+    ? input.attached
+      ? "Your completed PDFs and certificates are attached."
+      : "Your completed PDFs and certificates are ready to download."
+    : input.attached
+      ? "The completed document and its certificate are attached. Keep them: they are your copy of the agreement."
+      : "The completed document and its certificate are ready.";
   const textBody = [
     `Hi ${input.signerName},`,
     "",
@@ -526,13 +575,18 @@ function buildCompletionSignerEmail(input: {
     ...(input.copyOnly
       ? [`${input.senderName} asked for you to receive a copy.`]
       : []),
-    input.attached
-      ? "The completed document and its certificate are attached. Keep them: they are your copy of the agreement."
-      : "The completed document and its certificate are ready.",
+    description,
     "",
     `Download links (available for ${RECIPIENT_DOWNLOAD_LINK_TTL_DAYS} days; an expired link offers to send a new one):`,
-    `Signed PDF: ${input.signedDownloadUrl}`,
-    `Redacted certificate: ${input.evidenceDownloadUrl}`,
+    ...(input.documents.length
+      ? input.documents.flatMap((d) => [
+          `${d.filename}: ${d.signedUrl}`,
+          `${d.certificateFilename}: ${d.evidenceUrl}`,
+        ])
+      : [
+          `Signed PDF: ${input.signedDownloadUrl}`,
+          `Redacted certificate: ${input.evidenceDownloadUrl}`,
+        ]),
   ].join("\n");
   const htmlBody = [
     `<p>Hi ${escapeHtml(input.signerName)},</p>`,
@@ -540,11 +594,16 @@ function buildCompletionSignerEmail(input: {
     input.copyOnly
       ? `<p>${escapeHtml(input.senderName)} asked for you to receive a copy.</p>`
       : "",
-    input.attached
-      ? "<p>The completed document and its certificate are attached. Keep them: they are your copy of the agreement.</p>"
-      : "<p>The completed document and its certificate are ready.</p>",
+    `<p>${escapeHtml(description)}</p>`,
     `<p>Download links are available for ${RECIPIENT_DOWNLOAD_LINK_TTL_DAYS} days. An expired link offers to send a new one.</p>`,
-    `<p><a href="${escapeHtml(input.signedDownloadUrl)}">Download signed PDF</a><br /><a href="${escapeHtml(input.evidenceDownloadUrl)}">Download redacted certificate</a></p>`,
+    input.documents.length
+      ? input.documents
+          .map(
+            (d) =>
+              `<p><a href="${escapeHtml(d.signedUrl)}">${escapeHtml(d.filename)}</a><br /><a href="${escapeHtml(d.evidenceUrl)}">${escapeHtml(d.certificateFilename)}</a></p>`,
+          )
+          .join("")
+      : `<p><a href="${escapeHtml(input.signedDownloadUrl)}">Download signed PDF</a><br /><a href="${escapeHtml(input.evidenceDownloadUrl)}">Download redacted certificate</a></p>`,
   ].join("");
   const legalFooter = withUserEmailLegalFooter(
     {
@@ -574,6 +633,7 @@ function mapSignerRow(row: SigningSignerRow) {
 function mapFieldRow(row: SigningFieldRow) {
   return fieldRecordSchema.parse({
     checked: row.checked,
+    documentId: row.documentId,
     createdAt: row.createdAt,
     envelopeId: row.envelopeId,
     dateFormat: row.dateFormat ?? undefined,
@@ -743,6 +803,7 @@ async function listFieldRows(
       SELECT
         id,
         envelope_id AS "envelopeId",
+        document_id AS "documentId",
         signer_id AS "signerId",
         type,
         page,
@@ -764,7 +825,8 @@ async function listFieldRows(
         updated_at AS "updatedAt"
       FROM fields
       WHERE envelope_id = $1
-      ORDER BY page ASC, created_at ASC, id ASC
+      ORDER BY (SELECT d.display_order FROM envelope_documents d WHERE d.id=fields.document_id),
+        page ASC, created_at ASC, id ASC
     `,
     [envelopeId],
   );
@@ -780,6 +842,7 @@ async function listPageRows(
       SELECT
         id,
         envelope_id AS "envelopeId",
+        document_id AS "documentId",
         page_number AS "pageNumber",
         width_pt AS "widthPt",
         height_pt AS "heightPt"
@@ -1115,6 +1178,9 @@ function buildSignedAuditEvent(input: {
   envelopeId: string;
   part11?: Part11SignatureRecord | null;
   providerSignature?: ProviderSignatureEvidence | null;
+  review?: boolean;
+  documents?: { id: string; sha256: string }[];
+  documentId?: string;
   signatureMethods: readonly string[];
   requestMeta: SigningRequestMeta;
   sourceDocumentSha256: string;
@@ -1132,7 +1198,7 @@ function buildSignedAuditEvent(input: {
     actorType: "signer",
     createdAt: input.submittedAt,
     envelopeId: input.envelopeId,
-    event: approval ? "approved" : "signed",
+    event: input.review ? "review_completed" : approval ? "approved" : "signed",
     id: randomUUID(),
     ipAddress: input.requestMeta.ipAddress ?? null,
     metadata: withDocumentHashes(
@@ -1144,7 +1210,11 @@ function buildSignedAuditEvent(input: {
         signingStep: signingStepOf(input.signer),
         ...(approval ? { role: "approver" } : {}),
         authMethods: [...input.authMethods],
-        signatureMethods: [...input.signatureMethods],
+        ...(input.review
+          ? {}
+          : { signatureMethods: [...input.signatureMethods] }),
+        ...(input.documentId ? { documentId: input.documentId } : {}),
+        ...(input.documents ? { documents: input.documents } : {}),
         timezoneOffsetMinutes: input.timezoneOffsetMinutes,
         ...(input.embedded ? { embedded: input.embedded } : {}),
         ...(input.part11 ? { part11: input.part11 } : {}),
@@ -1237,6 +1307,7 @@ function applyCurrentSignerCompletion(
   signers: Array<ReturnType<typeof signerRecordSchema.parse>>,
   currentSignerId: string,
   submittedAt: number,
+  review: boolean,
 ) {
   return signers.map((signer) => {
     if (signer.id !== currentSignerId) {
@@ -1245,10 +1316,10 @@ function applyCurrentSignerCompletion(
 
     return signerRecordSchema.parse({
       ...signer,
-      signedAt: submittedAt,
+      signedAt: review ? null : submittedAt,
       signingTokenExpiresAt: null,
       signingTokenHash: null,
-      status: "signed",
+      status: review ? "reviewed" : "signed",
       updatedAt: submittedAt,
     });
   });
@@ -1277,11 +1348,16 @@ function applyCurrentSignerDecline(
   });
 }
 
-type CompletionEmailInput = {
-  attachments: {
-    recipientCertificate: Uint8Array;
-    signedPdf: Uint8Array;
-  };
+type CompletionEmailInput = (
+  | { files: CompletionFiles; attachments?: never }
+  | {
+      files?: never;
+      attachments: {
+        recipientCertificate: Uint8Array;
+        signedPdf: Uint8Array;
+      };
+    }
+) & {
   copyRecipients: readonly CopyRecipientRecord[];
   database?: DbExecutor;
   envelopeId: string;
@@ -1291,6 +1367,7 @@ type CompletionEmailInput = {
 };
 
 function completionAttachments(input: CompletionEmailInput): EmailAttachment[] {
+  if (input.files) return input.files.attachments;
   const fileNameStem =
     sanitizeFileNameSegment(input.envelopeTitle) ||
     `envelope-${input.envelopeId}`;
@@ -1363,6 +1440,11 @@ async function prepareRecipientCompletionEmail(
         evidenceDownloadUrl: evidenceLink.url,
         senderName: normalizeSenderName(input.sender),
         signedDownloadUrl: signedLink.url,
+        documents: recipientDocumentLinks(
+          input.files?.documents ?? [],
+          signedLink.url,
+          evidenceLink.url,
+        ),
         signerEmail: signer.email,
         signerName: signer.name,
       }),
@@ -2052,7 +2134,7 @@ export async function checkSigningFieldFit(
 
   const tooLong = await findTypedValueTooLongForField(
     [{ field, value: parsed.value }],
-    context.pages,
+    context.pages.filter((page) => page.documentId === field.documentId),
   );
 
   return tooLong
@@ -2244,6 +2326,7 @@ async function getSpentSigningLinkState(
     case "voided":
       return "voided";
     case "sent":
+      if (spent.signerStatus === "reviewed") return "already-reviewed";
       return spent.signerStatus === "signed" ? "already-signed" : "expired";
     default:
       return "expired";
@@ -2324,9 +2407,33 @@ async function resolveSigningContext(
     throw new SigningAccessError("expired");
   }
 
+  const documents = await listEnvelopeDocuments(database, envelopeRow.id);
+  const fields = (await listFieldRows(envelopeRow.id, database)).map(
+    mapFieldRow,
+  );
+  const assignedDocuments = new Set(
+    fields
+      .filter((field) => field.signerId === signer.id && field.required)
+      .map((field) => field.documentId),
+  );
+  const completedProviderDocuments =
+    envelopeRow.signatureLevel !== "simple"
+      ? await queryMany<{ documentId: string }>(
+          database,
+          `select document_id as "documentId" from provider_signing_sessions where signer_id=$1 and envelope_id=$2 and state='completed'`,
+          [signer.id, envelopeRow.id],
+        )
+      : [];
+  const completedIds = new Set(
+    completedProviderDocuments.map((row) => row.documentId),
+  );
   return {
+    documents,
+    pendingProviderDocuments: documents.filter(
+      (doc) => assignedDocuments.has(doc.id) && !completedIds.has(doc.id),
+    ),
     envelope: mapEnvelopeRow(envelopeRow),
-    fields: (await listFieldRows(envelopeRow.id, database)).map(mapFieldRow),
+    fields,
     pages: (await listPageRows(envelopeRow.id, database)).map(mapPageRow),
     sender,
     signer,
@@ -2366,9 +2473,20 @@ export async function getSigningPayloadForToken(
     context.signers.map((signer) => [signer.id, signer] as const),
   );
 
+  const review = isReadOnlyReviewer(context);
+  const providerDocument =
+    context.envelope.signatureLevel !== "simple"
+      ? context.pendingProviderDocuments[0]
+      : undefined;
   const currentSignerFields = context.fields
-    .filter((field) => field.signerId === context.signer.id)
+    .filter(
+      (field) =>
+        !review &&
+        field.signerId === context.signer.id &&
+        (!providerDocument || providerDocument.id === field.documentId),
+    )
     .map((field) => ({
+      documentId: field.documentId,
       dateFormat: field.dateFormat,
       groupId: field.groupId,
       height: field.height,
@@ -2395,11 +2513,15 @@ export async function getSigningPayloadForToken(
         // shown: it was not on the page when this signer's turn began.
         return (
           fieldSigner !== undefined &&
-          isEarlierStep(fieldSigner, context.signer) &&
+          (isEarlierStep(fieldSigner, context.signer) ||
+            (providerDocument &&
+              fieldSigner.id === context.signer.id &&
+              field.documentId !== providerDocument.id)) &&
           typeof field.submittedAt === "number"
         );
       })
       .map(async (field) => ({
+        documentId: field.documentId,
         checked: field.checked ?? null,
         height: field.height,
         id: field.id,
@@ -2436,10 +2558,25 @@ export async function getSigningPayloadForToken(
     documentUrl: getSigningDocumentUrl(token),
     envelopeId: context.envelope.id,
     envelopeTitle: context.envelope.title,
-    pageCount: context.envelope.pageCount,
-    pages: context.pages,
+    pageCount: context.documents[0]?.pageCount ?? context.envelope.pageCount,
+    pages: context.pages.filter(
+      (p) => p.documentId === context.documents[0]?.id,
+    ),
+    documents: context.documents.map((doc) => ({
+      id: doc.id,
+      filename: doc.sourcePdfFilename,
+      pageCount: doc.pageCount,
+      pages: context.pages.filter((page) => page.documentId === doc.id),
+      documentUrl:
+        getSigningDocumentUrl(token) +
+        "?documentId=" +
+        encodeURIComponent(doc.id),
+    })),
+    reviewUrl: review
+      ? `/api/signing/${encodeURIComponent(token)}/review`
+      : undefined,
     part11:
-      context.envelope.part11 && context.signer.signatureMeaning
+      !review && context.envelope.part11 && context.signer.signatureMeaning
         ? {
             meaning: context.signer.signatureMeaning,
             meaningLabel:
@@ -2450,9 +2587,11 @@ export async function getSigningPayloadForToken(
           }
         : null,
     providerSignature:
-      context.envelope.signatureLevel === "advanced" ||
-      context.envelope.signatureLevel === "qualified"
+      providerDocument &&
+      (context.envelope.signatureLevel === "advanced" ||
+        context.envelope.signatureLevel === "qualified")
         ? {
+            documentId: providerDocument.id,
             level: context.envelope.signatureLevel,
             providerName:
               signingProviderById(context.envelope.signatureProvider ?? "")
@@ -2588,33 +2727,24 @@ async function reauthenticatePart11Signer(
   };
 }
 
-/**
- * Makes a provider-signed revision the envelope's current one, within the
- * transaction that records the signature. Refused when another revision was
- * committed since this signer began, so no signature is ever built on a
- * revision that is no longer the latest. Returns the storage key of the
- * revision it replaces (null when it was built on the source PDF), which the
- * new one contains and which can go once the transaction commits.
+/** Publish the signed object and transfer its intent to the document and
+ * session in the signature acceptance transaction. Return the committed
+ * deletion tickets for revisions that lost their last owner.
  */
 async function commitProviderRevision(
   tx: DbExecutor,
   envelopeId: string,
   completion: ProviderSignatureCompletion,
   now: number,
-): Promise<string | null> {
-  // Locked, so the revision read here is the one the update below replaces.
-  // The lock an UPDATE takes, as in lockSentEnvelope: a stronger one would
-  // also stop audit events being added to this envelope meanwhile.
+  storageService: StorageService,
+): Promise<string[]> {
+  const documentId = completion.documentId;
   const current = await queryOne<{ revisionKey: string | null }>(
     tx,
-    `
-      SELECT revision_key AS "revisionKey"
-      FROM envelopes
-      WHERE id = $1
-        AND revision_sha256 IS NOT DISTINCT FROM $2
-      FOR NO KEY UPDATE
-    `,
-    [envelopeId, completion.baseSha256],
+    `SELECT provider_revision_key AS "revisionKey" FROM envelope_documents
+      WHERE envelope_id=$1 AND id=$2 AND provider_revision_sha256 IS NOT DISTINCT FROM $3
+      FOR NO KEY UPDATE`,
+    [envelopeId, documentId, completion.baseSha256],
   );
 
   if (!current) {
@@ -2624,40 +2754,66 @@ async function commitProviderRevision(
     );
   }
 
-  await tx.query(
-    `
-      UPDATE envelopes
-      SET revision_key = $1, revision_sha256 = $2
-      WHERE id = $3
-    `,
-    [completion.revision.key, completion.revision.sha256, envelopeId],
-  );
-
+  await lockDraftSources(tx, completion.signedIntentId);
   const session = await tx.query(
     `
       UPDATE provider_signing_sessions
-      SET state = 'completed', completed_at = $1, secret_data = ''
-      WHERE id = $2 AND envelope_id = $3 AND state = 'signing'
+      SET state = 'completed', completed_at = $1, secret_data = '', revision_key=$5
+      WHERE id = $2 AND envelope_id = $3 AND document_id=$4 AND state = 'signing' AND revision_key=$6
     `,
-    [now, completion.sessionId, envelopeId],
+    [
+      now,
+      completion.sessionId,
+      envelopeId,
+      documentId,
+      completion.revision.key,
+      completion.preparedKey,
+    ],
   );
 
   if (session.rowCount !== 1) {
     throw new SigningMutationError("This signing session has ended.", 409);
   }
 
-  return current.revisionKey === completion.revision.key
-    ? null
-    : current.revisionKey;
-}
+  await storageService.putObject({
+    body: completion.revision.bytes,
+    contentType: "application/pdf",
+    key: completion.revision.key,
+  });
+  await tx.query(
+    `
+      UPDATE envelope_documents
+      SET provider_revision_key = $1, provider_revision_sha256 = $2
+      WHERE envelope_id = $3 AND id = $4
+    `,
+    [
+      completion.revision.key,
+      completion.revision.sha256,
+      envelopeId,
+      documentId,
+    ],
+  );
+  // Existing single-PDF readers use the envelope's revision columns.
+  await tx.query(
+    `UPDATE envelopes SET revision_key = $1, revision_sha256 = $2
+     WHERE id=$3 AND NOT EXISTS (SELECT 1 FROM envelope_documents WHERE envelope_id=$3 AND id<>$4)`,
+    [
+      completion.revision.key,
+      completion.revision.sha256,
+      envelopeId,
+      documentId,
+    ],
+  );
 
-async function deleteReplacedRevision(
-  key: string | null,
-  storageService: StorageService,
-) {
-  if (key) {
-    await storageService.deleteObject(key).catch(() => undefined);
+  await clearDraftStorageIntent(tx, completion.signedIntentId);
+
+  const retired: string[] = [];
+  for (const key of new Set([completion.preparedKey, current.revisionKey])) {
+    if (!key || key === completion.revision.key) continue;
+    const ticket = await retireProviderRevision(tx, envelopeId, key);
+    if (ticket) retired.push(ticket);
   }
+  return retired;
 }
 
 /**
@@ -2709,9 +2865,12 @@ async function assertTypedValuesFitTheirFields(
       ? [{ field, value }]
       : [];
   });
-  const tooLong = await findTypedValueTooLongForField(entries, context.pages);
-
-  if (tooLong) {
+  for (const doc of context.documents) {
+    const tooLong = await findTypedValueTooLongForField(
+      entries.filter((e) => e.field.documentId === doc.id),
+      context.pages.filter((page) => page.documentId === doc.id),
+    );
+    if (!tooLong) continue;
     throw new SigningMutationError(
       `An answer on page ${tooLong.page} is too long to fit in its box on the document. Shorten it to ${tooLong.maxCharacters} characters or fewer, or ask the sender for a bigger box.`,
       400,
@@ -2723,10 +2882,20 @@ async function assertTypedValuesFitTheirFields(
  * What the signer's submission changes: each of their fields' new value,
  * checked against what the field accepts, and the drawn signatures to store.
  */
+function isReadOnlyReviewer(context: SigningContext) {
+  return (
+    !isApprover(context.signer) &&
+    !context.fields.some(
+      (field) => field.signerId === context.signer.id && field.required,
+    )
+  );
+}
+
 function buildSignerSubmission(
   context: SigningContext,
   parsedInput: SigningSubmission,
   submittedAt: number,
+  documentId?: string,
 ) {
   const currentSignerId = context.signer.id;
 
@@ -2741,14 +2910,16 @@ function buildSignerSubmission(
     (
       field,
     ): field is ReturnType<typeof fieldRecordSchema.parse> & { id: string } =>
-      field.signerId === currentSignerId && typeof field.id === "string",
+      field.signerId === currentSignerId &&
+      typeof field.id === "string" &&
+      (!documentId || field.documentId === documentId),
   );
 
   // An approver has no fields: saving fields and sending both refuse one
   // that does, and so does the database. Should one turn up all the same,
   // nothing is approved, rather than leaving their fields empty.
-  if (isApprover(context.signer)) {
-    if (currentSignerFields.length > 0) {
+  if (isApprover(context.signer) || isReadOnlyReviewer(context)) {
+    if (isApprover(context.signer) && currentSignerFields.length > 0) {
       throw new SigningMutationError(
         "This document has fields for an approver. Ask the sender to send it again.",
         409,
@@ -2999,7 +3170,7 @@ export async function submitSigningForToken(
   options: SubmitSigningOptions = {},
 ): Promise<SigningSubmitResponse> {
   return retryWhileRouteChanges(() =>
-    submitSigningOnce(token, input, options, { approval: false }),
+    submitSigningOnce(token, input, options, "sign"),
   );
 }
 
@@ -3017,7 +3188,17 @@ export async function approveSigningForToken(
   options: Omit<SubmitSigningOptions, "providerSignature"> = {},
 ): Promise<SigningSubmitResponse> {
   return retryWhileRouteChanges(() =>
-    submitSigningOnce(token, input, options, { approval: true }),
+    submitSigningOnce(token, input, options, "approve"),
+  );
+}
+
+export async function completeReadOnlyReviewForToken(
+  token: string,
+  input: unknown,
+  options: Omit<SubmitSigningOptions, "providerSignature"> = {},
+) {
+  return retryWhileRouteChanges(() =>
+    submitSigningOnce(token, input, options, "review"),
   );
 }
 
@@ -3033,23 +3214,45 @@ async function submitSigningOnce(
     verifiedMethods = [],
     verifyPassword,
   }: SubmitSigningOptions = {},
-  { approval }: { approval: boolean },
+  action: "sign" | "approve" | "review",
 ): Promise<SigningSubmitResponse> {
-  const parsedInput: SigningSubmission = approval
-    ? {
-        ...approvalSubmissionSchema.parse(input),
-        fields: [],
-      }
-    : signingSubmissionSchema.parse(input);
+  const review = action === "review";
+  const approval = action === "approve";
+  const parsedInput: SigningSubmission = review
+    ? { ...reviewSubmissionSchema.parse(input), fields: [] }
+    : approval
+      ? {
+          ...approvalSubmissionSchema.parse(input),
+          fields: [],
+        }
+      : signingSubmissionSchema.parse(input);
   const context = await resolveSigningContext(token, { database });
   // Signed inside another app: no email to the next signer, and the
   // evidence says where.
   const embedded = context.signer.id
     ? await readEmbedEvidence(context.envelope.id, context.signer.id, database)
     : null;
-  const doneRedirectPath = embedded?.origin
-    ? `/embed/sign/${encodeURIComponent(token)}/done?${new URLSearchParams({ origin: embedded.origin, title: context.envelope.title, ...(approval ? { approved: "1" } : {}) }).toString()}`
-    : getSigningDoneRedirectPath(token, context.envelope.title, approval);
+  const completionLink =
+    context.documents.length > 1
+      ? issueOpaqueToken({
+          expiresInSeconds: RECIPIENT_DOWNLOAD_LINK_TTL_SECONDS,
+        })
+      : null;
+  const doneRedirectPath =
+    getSigningDoneRedirectPath(
+      token,
+      context.envelope.title,
+      action,
+      embedded?.origin,
+    ) + (completionLink ? "&copy=" + completionLink.token : "");
+
+  if (review !== isReadOnlyReviewer(context))
+    throw new SigningMutationError(
+      review
+        ? "Only signers without required fields can complete a review."
+        : "Complete your review from the signing page.",
+      409,
+    );
 
   if (approval !== isApprover(context.signer)) {
     throw new SigningMutationError(
@@ -3077,8 +3280,8 @@ async function submitSigningOnce(
 
   // A document sent for advanced or qualified signatures is signed by each
   // signer's provider, never by a plain submit, and the other way round.
-  if (approval) {
-    // Nothing to check: no provider is involved in an approval.
+  if (approval || review) {
+    // Reviews and approvals produce no provider signature.
   } else if ((context.envelope.signatureLevel ?? "simple") === "simple") {
     if (providerSignature) {
       throw new SigningMutationError(
@@ -3086,6 +3289,14 @@ async function submitSigningOnce(
         409,
       );
     }
+  } else if (
+    providerSignature &&
+    providerSignature.documentId !== context.pendingProviderDocuments[0]?.id
+  ) {
+    throw new SigningMutationError(
+      "This document is already signed or is not the next assigned document.",
+      409,
+    );
   } else if (!providerSignature) {
     throw new SigningMutationError(
       "This document is signed with a certificate in your own name. Continue from the signing page.",
@@ -3099,7 +3310,7 @@ async function submitSigningOnce(
     database,
   );
 
-  if (signerChecks.state.consentedAt === null) {
+  if (!review && signerChecks.state.consentedAt === null) {
     throw new SigningMutationError(
       "Agree to use electronic records and signatures before signing.",
       409,
@@ -3113,31 +3324,38 @@ async function submitSigningOnce(
     ? await getBranding(undefined, database)
     : null;
   const emailJobs: string[] = [];
-  const part11Signature = await reauthenticatePart11Signer(
-    context,
-    signerChecks.state,
-    parsedInput.reauthentication,
-    { database, emailService, requestMeta, verifyPassword },
-  );
+  const part11Signature = review
+    ? null
+    : await reauthenticatePart11Signer(
+        context,
+        signerChecks.state,
+        parsedInput.reauthentication,
+        { database, emailService, requestMeta, verifyPassword },
+      );
   const storageService = givenStorageService ?? createStorageService();
   // When the signer signed. Through a provider, that is when they left for
   // it, the time the signed revision itself states. The next signer's turn
   // starts now, however long the provider took.
   const routedAt = Math.floor(Date.now() / 1000);
   const submittedAt = providerSignature?.submittedAt ?? routedAt;
-  // The revision this signer's replaces, deleted once the change is saved.
-  let replacedRevisionKey: string | null = null;
+  // Prepared and superseded revisions awaiting post-commit cleanup.
+  let retiredRevisions: string[] = [];
   const {
     currentSignerFields,
     currentSignerId,
     drawnSignatureUploads,
     fieldUpdates,
-  } = buildSignerSubmission(context, parsedInput, submittedAt);
+  } = buildSignerSubmission(
+    context,
+    parsedInput,
+    submittedAt,
+    providerSignature?.documentId,
+  );
 
   await assertTypedValuesFitTheirFields(context, fieldUpdates);
   const presentedTokenHash = hashOpaqueToken(token);
 
-  async function persistSignerFieldsAndAcceptance(tx: DbExecutor) {
+  async function persistSignerFields(tx: DbExecutor) {
     for (const update of fieldUpdates.values()) {
       const result = await tx.query(
         `
@@ -3173,15 +3391,19 @@ async function submitSigningOnce(
         );
       }
     }
+  }
 
+  async function persistSignerFieldsAndAcceptance(tx: DbExecutor) {
+    await persistSignerFields(tx);
     const signedSignerResult = await tx.query(
       `
         UPDATE signers
         SET
-          status = 'signed',
+          status = ${review ? "'reviewed'" : "'signed'"},
           spent_signing_token_hash = signing_token_hash,
           signing_token_hash = NULL,
           signing_token_expires_at = NULL,
+          completion_download_token_hash=$6, completion_download_expires_at=$7,
           signed_at = $1,
           updated_at = $2
         WHERE id = $3
@@ -3190,11 +3412,13 @@ async function submitSigningOnce(
           AND signing_token_hash = $5
         `,
       [
-        submittedAt,
+        review ? null : submittedAt,
         submittedAt,
         currentSignerId,
         context.envelope.id,
         presentedTokenHash,
+        completionLink?.tokenHash ?? null,
+        completionLink?.exp ?? null,
       ],
     );
 
@@ -3204,6 +3428,17 @@ async function submitSigningOnce(
         409,
       );
     }
+  }
+
+  async function discardUnpublishedImages(keys: readonly string[]) {
+    await queueFileDeletions(
+      context.envelope.id,
+      keys,
+      Math.floor(Date.now() / 1000),
+      database,
+    );
+    for (const key of keys)
+      await deletePendingFile(key, database, storageService);
   }
 
   let signingStatePersisted = false;
@@ -3218,7 +3453,8 @@ async function submitSigningOnce(
     // has signed meanwhile and it is the last after all. It then starts
     // again (SigningRouteChangedError), and is the last signature this time.
     const isLastSignature = context.signers.every(
-      (signer) => signer.id === currentSignerId || signer.status === "signed",
+      (signer) =>
+        signer.id === currentSignerId || hasCompletedSigningStep(signer),
     );
     // Each signer of the next step gets a link of their own. When it ends
     // is settled once the envelope is locked, from the deadline then.
@@ -3240,13 +3476,25 @@ async function submitSigningOnce(
     }
 
     const signedAuditEvent = buildSignedAuditEvent({
+      review,
+      documentId: providerSignature?.documentId,
+      documents:
+        context.documents.length > 1
+          ? context.documents.map((doc) => ({
+              id: doc.id,
+              sha256: doc.sourcePdfHash,
+            }))
+          : undefined,
       authMethods: signerChecks.passed,
       embedded,
       envelopeId: context.envelope.id,
       part11: part11Signature,
       providerSignature: providerSignature?.evidence ?? null,
-      sourceDocumentSha256: context.envelope.sourcePdfHash,
-      signedDocumentSha256: context.envelope.signedPdfSha256,
+      sourceDocumentSha256: providerSignature
+        ? context.pendingProviderDocuments[0].sourcePdfHash
+        : context.envelope.sourcePdfHash,
+      signedDocumentSha256:
+        providerSignature?.revision.sha256 ?? context.envelope.signedPdfSha256,
       signatureMethods: [
         ...new Set(
           [...fieldUpdates.values()]
@@ -3269,6 +3517,41 @@ async function submitSigningOnce(
       submittedAt,
       timezoneOffsetMinutes: parsedInput.clientTimezoneOffsetMinutes,
     });
+
+    // Commit this verified document while retaining the signer's link for the next.
+    if (providerSignature && context.pendingProviderDocuments.length > 1) {
+      await withTransaction(async (tx) => {
+        await lockSentEnvelope(context.envelope.id, tx);
+        await lockSignerForPresentedToken(tx, {
+          envelopeId: context.envelope.id,
+          signerId: currentSignerId,
+          tokenHash: presentedTokenHash,
+        });
+        retiredRevisions = await commitProviderRevision(
+          tx,
+          context.envelope.id,
+          providerSignature,
+          routedAt,
+          storageService,
+        );
+        await persistSignerFields(tx);
+        await recordAuditEvent(
+          {
+            ...signedAuditEvent,
+            event: "provider_document_signed",
+          },
+          tx,
+        );
+      }, database);
+      signingStatePersisted = true;
+      for (const key of retiredRevisions)
+        await deleteRetiredFile(key, database, storageService);
+      return {
+        envelopeId: context.envelope.id,
+        redirectPath: `/sign/${encodeURIComponent(token)}`,
+        submittedAt,
+      };
+    }
 
     if (!isLastSignature) {
       // The deadline the next signer is given. The sender can move it while
@@ -3304,11 +3587,12 @@ async function submitSigningOnce(
         nextSignerDeadline = lockedEnvelope.expiresAt;
 
         if (providerSignature) {
-          replacedRevisionKey = await commitProviderRevision(
+          retiredRevisions = await commitProviderRevision(
             tx,
             context.envelope.id,
             providerSignature,
             routedAt,
+            storageService,
           );
         }
 
@@ -3450,7 +3734,8 @@ async function submitSigningOnce(
         }
       }, database);
       signingStatePersisted = true;
-      await deleteReplacedRevision(replacedRevisionKey, storageService);
+      for (const key of retiredRevisions)
+        await deleteRetiredFile(key, database, storageService);
 
       // Nobody to invite while others in this step are still signing. In
       // an embedded envelope nobody is emailed: the app starts the next
@@ -3521,13 +3806,21 @@ async function submitSigningOnce(
       const uploads = new Map(
         drawnSignatureUploads.map(({ imageKey, body }) => [imageKey, body]),
       );
-      const images: { key: string; sha256: string }[] = [];
+      const images: {
+        key: string;
+        sha256: string;
+        documentId?: string | null;
+        fieldId?: string;
+      }[] = [];
       const imageValidation = completedFields.some((field) => field.imageKey)
         ? await PDFDocument.create()
         : null;
-      for (const key of new Set(
-        completedFields.flatMap((f) => (f.imageKey ? [f.imageKey] : [])),
-      )) {
+      const imageFields = new Map(
+        completedFields.flatMap((field) =>
+          field.imageKey ? [[field.imageKey, field] as const] : [],
+        ),
+      );
+      for (const [key, field] of imageFields) {
         const bytes =
           uploads.get(key) ?? (await storageService.getObject(key)).body;
         try {
@@ -3538,7 +3831,12 @@ async function submitSigningOnce(
             400,
           );
         }
-        images.push({ key, sha256: sha256Hex(bytes) });
+        images.push({
+          key,
+          sha256: sha256Hex(bytes),
+          documentId: field.documentId,
+          fieldId: field.id,
+        });
       }
       await withTransaction(async (tx) => {
         await lockSentEnvelope(context.envelope.id, tx);
@@ -3562,11 +3860,12 @@ async function submitSigningOnce(
         );
         if (!accepted) throw new SigningAccessError("expired");
         if (providerSignature)
-          replacedRevisionKey = await commitProviderRevision(
+          retiredRevisions = await commitProviderRevision(
             tx,
             context.envelope.id,
             providerSignature,
             routedAt,
+            storageService,
           );
         await persistSignerFieldsAndAcceptance(tx);
         await recordAuditEvent(signedAuditEvent, tx);
@@ -3574,8 +3873,38 @@ async function submitSigningOnce(
         if (!envelope) throw new SigningAccessError("expired");
         const sender = await getSenderRow(envelope.userId, tx);
         if (!sender) throw new SigningAccessError("expired");
+        const documents = await listEnvelopeDocuments(tx, envelope.id);
+        const single = documents[0];
+        const brandLogo =
+          documents.length > 1 && !durableBranding!.hosted
+            ? await readBrandLogo(tx)
+            : null;
         const payload = finalizationPayload.parse({
-          version: 1,
+          ...(documents.length === 1
+            ? {
+                version: 1,
+                revision: single.providerRevisionKey
+                  ? {
+                      key: single.providerRevisionKey,
+                      sha256: single.providerRevisionSha256,
+                    }
+                  : null,
+              }
+            : {
+                version: 2,
+                documents,
+                verificationOrigin: new URL(
+                  buildPublicVerificationUrl(publicVerification.token),
+                ).origin,
+                branding: durableBranding,
+                brandLogo: brandLogo
+                  ? {
+                      contentType: brandLogo.contentType,
+                      version: brandLogo.version,
+                      base64: Buffer.from(brandLogo.bytes).toString("base64"),
+                    }
+                  : null,
+              }),
           publicVerificationToken: publicVerification.token,
           generatedAt: accepted.generatedAt,
           envelope: mapEnvelopeRow(envelope),
@@ -3586,12 +3915,6 @@ async function submitSigningOnce(
           copyRecipients: await listCopyRecipientRows(envelope.id, tx),
           sender,
           images,
-          revision: providerSignature
-            ? {
-                key: providerSignature.revision.key,
-                sha256: providerSignature.revision.sha256,
-              }
-            : null,
         });
         await enqueueRecoveryJob(
           {
@@ -3605,7 +3928,8 @@ async function submitSigningOnce(
         );
       }, database);
       signingStatePersisted = true;
-      await deleteReplacedRevision(replacedRevisionKey, storageService);
+      for (const key of retiredRevisions)
+        await deleteRetiredFile(key, database, storageService);
       return signingSubmitResponseSchema.parse({
         envelopeId: context.envelope.id,
         redirectPath: doneRedirectPath,
@@ -3616,18 +3940,8 @@ async function submitSigningOnce(
       context.signers,
       currentSignerId,
       submittedAt,
+      review,
     );
-    const sourcePdfHead = await storageService.headObject(
-      context.envelope.sourcePdfKey,
-    );
-
-    if (!sourcePdfHead.exists) {
-      throw new SigningMutationError(
-        "The source document for this envelope could not be found.",
-        500,
-      );
-    }
-
     const copyRecipients = await listCopyRecipientRows(
       context.envelope.id,
       database,
@@ -3636,18 +3950,7 @@ async function submitSigningOnce(
       envelopeId: context.envelope.id,
       userId: context.envelope.userId,
     };
-    const storedArtifactKeys = [
-      buildEnvelopeSignedPdfKey(storageIdentity),
-      buildEnvelopeCertificateKey({
-        ...storageIdentity,
-        audience: "internal",
-      }),
-      buildEnvelopeCertificateKey({
-        ...storageIdentity,
-        audience: "recipient",
-      }),
-    ];
-
+    const storedArtifactKeys: string[] = [];
     // The seal's key and the install's name, read before the transaction:
     // sealing inside it then needs no second connection from the pool.
     const seal = await loadInstallSealer();
@@ -3656,11 +3959,10 @@ async function submitSigningOnce(
       ? null
       : await readBrandLogo(database);
     // Set once this submission may have stored the final files.
-    let finalArtifactsStored = false;
-    let finalArtifacts: Awaited<ReturnType<typeof finalizeEnvelope>>;
+    let completionFiles: CompletionFiles;
 
     try {
-      finalArtifacts = await withTransaction(async (tx) => {
+      completionFiles = await withTransaction(async (tx) => {
         await lockSentEnvelope(context.envelope.id, tx);
         await assertStillSignersTurn(context.envelope.id, currentSignerId, tx);
         await lockSignerForPresentedToken(tx, {
@@ -3680,7 +3982,7 @@ async function submitSigningOnce(
             WHERE envelope_id = $1
               AND role IN ('signer', 'approver')
               AND id <> $2
-              AND status <> 'signed'
+              AND status <> 'signed' AND status <> 'reviewed'
             LIMIT 1
           `,
           [context.envelope.id, currentSignerId],
@@ -3703,39 +4005,61 @@ async function submitSigningOnce(
 
         // Made while the envelope is locked: the files have fixed keys, and
         // a second submission at the same time waits, then stops above.
-        finalArtifactsStored = true;
-
-        const artifacts = await finalizeEnvelope(
-          {
-            auditEvents,
-            copyRecipients,
-            envelope: context.envelope,
-            fields: completedFields,
-            pages: context.pages,
-            publicVerificationToken: publicVerification.token,
-            signers: completedSigners,
-            sourcePdf: {
-              bucketName: sourcePdfHead.bucketName,
-              key: context.envelope.sourcePdfKey,
-            },
-          },
-          {
-            seal,
-            branding: finalizationBranding,
-            brandLogo: finalizationBrandLogo,
-            signedRevision: providerSignature?.revision.bytes,
-            storageService,
-          },
-        );
-
         if (providerSignature) {
-          replacedRevisionKey = await commitProviderRevision(
+          retiredRevisions = await commitProviderRevision(
             tx,
             context.envelope.id,
             providerSignature,
             routedAt,
+            storageService,
           );
         }
+
+        const documents = await listEnvelopeDocuments(tx, context.envelope.id);
+        const files = collectCompletionFiles(documents, context.envelope);
+        const legacy = documents.length === 1;
+        const generatedAt = Math.floor(Date.now() / 1000);
+        let artifacts: FinalizedEnvelopeArtifacts | undefined;
+        for (const doc of documents) {
+          const identity = {
+            ...storageIdentity,
+            documentId: legacy ? undefined : doc.id,
+          };
+          const keys = buildFinalizationKeys(identity);
+          storedArtifactKeys.push(...Object.values(keys));
+          const result = await finalizeEnvelopeDocument(
+            doc,
+            {
+              auditEvents,
+              copyRecipients,
+              envelope: context.envelope,
+              fields: completedFields,
+              pages: context.pages,
+              publicVerificationToken: publicVerification.token,
+              signers: completedSigners,
+            },
+            {
+              generatedAt,
+              keys,
+              seal,
+              branding: finalizationBranding,
+              brandLogo: finalizationBrandLogo,
+              storageService,
+            },
+            legacy,
+          );
+          files.add(
+            doc.id,
+            await readVerifiedDocumentOutput(storageService, result),
+          );
+          await publishDocumentOutput(tx, context.envelope.id, doc.id, result);
+          artifacts ??= result;
+        }
+        if (!artifacts)
+          throw new SigningMutationError(
+            "The envelope has no documents to finalize.",
+            500,
+          );
 
         await persistSignerFieldsAndAcceptance(tx);
 
@@ -3802,28 +4126,25 @@ async function submitSigningOnce(
           tx,
         );
 
-        return artifacts;
+        return files.files;
       }, database);
       signingStatePersisted = true;
-      await deleteReplacedRevision(replacedRevisionKey, storageService);
+      for (const key of retiredRevisions)
+        await deleteRetiredFile(key, database, storageService);
     } catch (error) {
-      if (finalArtifactsStored) {
-        await Promise.all(
-          storedArtifactKeys.map((key) =>
-            storageService.deleteObject(key).catch(() => undefined),
-          ),
-        );
-      }
+      await discardUnpublishedFinalizationOutputs(
+        context.envelope.id,
+        storedArtifactKeys,
+        database,
+        storageService,
+      );
 
       throw error;
     }
 
     try {
       await sendCompletionEmails({
-        attachments: {
-          recipientCertificate: finalArtifacts.recipientCertificate.body,
-          signedPdf: finalArtifacts.signedPdf.body,
-        },
+        files: completionFiles,
         copyRecipients,
         database,
         emailService: emailService!,
@@ -3847,7 +4168,7 @@ async function submitSigningOnce(
   } catch (error) {
     if (!signingStatePersisted) {
       let unusedKeys = drawnSignatureUploads.map((upload) => upload.imageKey);
-      if (durable && unusedKeys.length) {
+      if (unusedKeys.length) {
         // A lost COMMIT response can leave these exact images referenced by
         // an accepted signature. If the outcome cannot be read, keep them.
         unusedKeys = await withTransaction(async (tx) => {
@@ -3864,11 +4185,7 @@ async function submitSigningOnce(
           return unusedKeys.filter((key) => !retained.has(key));
         }, database).catch(() => []);
       }
-      await Promise.all(
-        unusedKeys.map((key) =>
-          storageService.deleteObject(key).catch(() => undefined),
-        ),
-      );
+      await discardUnpublishedImages(unusedKeys);
     }
 
     throw error;
@@ -3876,6 +4193,7 @@ async function submitSigningOnce(
 }
 
 export type PreparedSignerSubmission = {
+  document: EnvelopeDocumentRecord;
   context: SigningContext;
   /** Drawn signatures by the key they will be stored under. */
   images: Map<string, Uint8Array>;
@@ -3930,13 +4248,23 @@ export async function prepareSignerSubmission(
     );
   }
 
+  const document = context.pendingProviderDocuments[0];
+  const requestedId =
+    parsedInput.documentId ??
+    (context.documents.length === 1 ? context.documents[0].id : undefined);
+  if (!document || requestedId !== document.id)
+    throw new SigningMutationError(
+      "This document is already signed or is not the next assigned document.",
+      409,
+    );
   const { currentSignerId, drawnSignatureUploads, fieldUpdates } =
-    buildSignerSubmission(context, parsedInput, submittedAt);
+    buildSignerSubmission(context, parsedInput, submittedAt, document.id);
 
   await assertTypedValuesFitTheirFields(context, fieldUpdates);
 
   return {
     context,
+    document,
     images: new Map(
       drawnSignatureUploads.map((upload) => [upload.imageKey, upload.body]),
     ),
@@ -3944,7 +4272,10 @@ export async function prepareSignerSubmission(
       context.fields,
       fieldUpdates,
       submittedAt,
-    ).filter((field) => field.signerId === currentSignerId),
+    ).filter(
+      (field) =>
+        field.signerId === currentSignerId && field.documentId === document.id,
+    ),
     signerIndex: context.signers.findIndex(
       (signer) => signer.id === currentSignerId,
     ),
@@ -4343,10 +4674,12 @@ export async function getSigningDocumentForToken(
   {
     database = getDb(),
     verifiedMethods = [],
+    documentId,
     requestHeaders,
     requestMeta,
   }: {
     database?: DbPool;
+    documentId?: string | null;
     requestHeaders?: Headers;
     requestMeta?: SigningRequestMeta;
     verifiedMethods?: readonly SignerCheckMethod[];
@@ -4357,9 +4690,12 @@ export async function getSigningDocumentForToken(
   await assertSignerChecksPassed(context, verifiedMethods, database);
   const storageService = createStorageService();
 
-  const document = await storageService.getObject(
-    context.envelope.sourcePdfKey,
-  );
+  const selected =
+    documentId == null
+      ? context.documents[0]
+      : context.documents.find((doc) => doc.id === documentId);
+  if (!selected) throw new SigningMutationError("Document not found.", 404);
+  const document = await storageService.getObject(selected.sourcePdfKey);
 
   if (requestHeaders) {
     await recordRequestEvidence({
@@ -4371,10 +4707,11 @@ export async function getSigningDocumentForToken(
       headers: requestHeaders,
       ipAddress: requestMeta?.ipAddress,
       metadata: {
-        sourceDocumentSha256: context.envelope.sourcePdfHash,
-        ...(context.envelope.signedPdfSha256
+        documentId: selected.id,
+        sourceDocumentSha256: selected.sourcePdfHash,
+        ...(selected.signedPdfSha256
           ? {
-              signedDocumentSha256: context.envelope.signedPdfSha256,
+              signedDocumentSha256: selected.signedPdfSha256,
             }
           : {}),
         signerId: context.signer.id,
@@ -4383,5 +4720,5 @@ export async function getSigningDocumentForToken(
     });
   }
 
-  return document;
+  return { ...document, filename: selected.sourcePdfFilename };
 }

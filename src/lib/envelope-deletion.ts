@@ -9,9 +9,9 @@ import {
 } from "./db/connection.ts";
 import { EnvelopeMutationError } from "./envelopes.ts";
 import {
-  deletePendingFile,
+  deleteRetiredFile,
   listEnvelopeStorageKeys,
-  queueFileDeletions,
+  queueRetiredEnvelopeFiles,
 } from "./retention.ts";
 import { createEmailService, type EmailService } from "./services/email.ts";
 import {
@@ -664,12 +664,31 @@ export async function deleteScheduledEnvelope(
       return null;
     }
 
+    const documents = await queryMany<{
+      signed: string | null;
+      internal: string | null;
+      recipient: string | null;
+    }>(
+      tx,
+      `SELECT signed_pdf_sha256 AS signed, evidence_sha256 AS internal,
+      recipient_evidence_sha256 AS recipient FROM envelope_documents WHERE envelope_id=$1`,
+      [envelope.id],
+    );
+    const documentFingerprints: Record<string, string> = {};
+    for (const doc of documents) {
+      if (doc.internal) documentFingerprints[doc.internal] = "certificate";
+      if (doc.recipient) documentFingerprints[doc.recipient] = "certificate";
+      if (doc.signed && envelope.status === "completed")
+        documentFingerprints[doc.signed] = "signed-document";
+    }
+
     await recordSystemAuditEvent(
       {
         actorEmail: schedule.requestedByEmail,
         actorUserId: schedule.requestedByUserId,
         event: "envelope_deleted",
         metadata: {
+          ...(documents.length ? { documentFingerprints } : {}),
           envelopeId: envelope.id,
           evidenceSha256: envelope.evidenceSha256,
           finishedAt: envelope.finishedAt,
@@ -696,10 +715,9 @@ export async function deleteScheduledEnvelope(
     // the daily cleanup tries it again.
     const storageKeys = await listEnvelopeStorageKeys(envelope.id, tx);
 
-    await queueFileDeletions(envelope.id, storageKeys, now, tx);
     await tx.query(`DELETE FROM envelopes WHERE id = $1`, [envelope.id]);
 
-    return storageKeys;
+    return queueRetiredEnvelopeFiles(envelope.id, storageKeys, now, tx);
   }, database);
 
   if (!result) {
@@ -707,7 +725,7 @@ export async function deleteScheduledEnvelope(
   }
 
   for (const key of result) {
-    await deletePendingFile(key, database, storageService);
+    await deleteRetiredFile(key, database, storageService);
   }
 
   return true;
@@ -935,7 +953,7 @@ export async function runScheduledEnvelopeDeletions({
         // retention sweep does.
         const filesLeft = await queryOne(
           database,
-          `SELECT 1 FROM pending_file_deletions WHERE envelope_id = $1 LIMIT 1`,
+          `SELECT 1 FROM pending_file_deletions WHERE envelope_id = $1 UNION ALL SELECT 1 FROM pending_finalization_output_deletions WHERE envelope_id = $1 LIMIT 1`,
           [envelopeId],
         );
 

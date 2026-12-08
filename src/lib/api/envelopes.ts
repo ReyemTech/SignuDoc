@@ -4,6 +4,7 @@ import type { ApiKeyScope } from "../api-keys.ts";
 import { getDb, type DbExecutor, type DbPool } from "../db/connection.ts";
 import {
   createDraftEnvelope,
+  type DraftPdfSource,
   deleteDraftEnvelope,
   EnvelopeMutationError,
   replaceDraftEnvelopeFields,
@@ -99,6 +100,12 @@ export const apiCopyRecipientSchema = z.object({
 });
 
 export const apiFieldSchema = z.object({
+  documentId: z
+    .string()
+    .optional()
+    .describe(
+      "For a collection, use the uploadId of the document containing this page.",
+    ),
   dateFormat: z.enum(dateFormats).optional(),
   groupId: z.string().trim().min(1).max(64).optional(),
   height: z
@@ -188,6 +195,17 @@ export const apiCreateEnvelopeSchema = z
       .array(apiCopyRecipientSchema)
       .max(MAX_COPY_RECIPIENTS_PER_ENVELOPE)
       .optional(),
+    documents: z
+      .array(
+        z
+          .object({
+            filename: z.string().trim().min(1).max(255),
+            uploadId: z.string().uuid(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .optional(),
     fields: z.array(apiFieldSchema).min(1).max(MAX_API_FIELDS),
     metadata: apiMetadataSchema.optional(),
     send: apiSendOptionsSchema.optional(),
@@ -213,7 +231,26 @@ export const apiCreateEnvelopeSchema = z
       refs.add(signer.ref);
     }
 
+    const documentIds = new Set(value.documents?.map((doc) => doc.uploadId));
+    if (value.documents && documentIds.size !== value.documents.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["documents"],
+        message: "Each document needs a distinct uploadId.",
+      });
+    }
     for (const [index, field] of value.fields.entries()) {
+      if (
+        (field.documentId !== undefined &&
+          !documentIds.has(field.documentId)) ||
+        (documentIds.size > 1 && !field.documentId)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["fields", index, "documentId"],
+          message: "Use the uploadId of a document in this envelope.",
+        });
+      }
       if (!refs.has(field.signer)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -281,6 +318,40 @@ export async function sendEnvelopeForApi(
   );
 }
 
+export function resolveApiFieldDocuments(
+  fields: { documentId?: string; page: number }[],
+  documents: { id: string; pageCount: number }[],
+  references?: { uploadId: string }[],
+): string[] {
+  if (references && references.length !== documents.length) {
+    throw new EnvelopeMutationError(
+      "The number of uploads must match the documents.",
+      400,
+    );
+  }
+  const byRef = new Map(
+    references?.map((ref, i) => [ref.uploadId, documents[i]]),
+  );
+  return fields.map((field, index) => {
+    const document = field.documentId
+      ? byRef.get(field.documentId)
+      : documents.length === 1
+        ? documents[0]
+        : undefined;
+    if (!document)
+      throw new EnvelopeMutationError(
+        `fields.${index}.documentId: choose a document in this envelope.`,
+        400,
+      );
+    if (field.page > document.pageCount)
+      throw new EnvelopeMutationError(
+        `fields.${index}.page: the document has ${document.pageCount} page(s).`,
+        400,
+      );
+    return document.id;
+  });
+}
+
 /**
  * Creates a draft with its signers, copy recipients and fields, and sends it
  * if asked. Either all of it happens or none of it does: a draft that cannot
@@ -290,30 +361,30 @@ export async function sendEnvelopeForApi(
 export async function createEnvelopeForApi(
   actor: ApiActor,
   input: ApiCreateEnvelopeInput,
-  sourcePdf: { body: Uint8Array; contentType: string; filename: string },
+  sourcePdf: DraftPdfSource | DraftPdfSource[],
   database: DbPool = getDb(),
   options: {
     /** Called once the envelope is made, and sent if asked, for good. */
     onCreated?: (envelopeId: string) => Promise<void>;
   } = {},
 ): Promise<ApiEnvelope> {
+  const documents = Array.isArray(sourcePdf) ? sourcePdf : [sourcePdf];
   const draft = await createDraftEnvelope(
     actor.userId,
-    { sourcePdf, title: input.title },
+    {
+      documents,
+      title: input.title,
+    },
     { database },
   );
   const envelopeId = draft.envelope.id;
 
   try {
-    for (const [index, field] of input.fields.entries()) {
-      if (field.page > draft.envelope.pageCount) {
-        throw new EnvelopeMutationError(
-          `fields.${String(index)}.page: the document has ${String(draft.envelope.pageCount)} page(s).`,
-          400,
-        );
-      }
-    }
-
+    const documentIds = resolveApiFieldDocuments(
+      input.fields,
+      draft.documents,
+      input.documents,
+    );
     const signers = await replaceDraftEnvelopeSigners(
       actor.userId,
       envelopeId,
@@ -356,7 +427,8 @@ export async function createEnvelopeForApi(
       actor.userId,
       envelopeId,
       {
-        fields: input.fields.map((field) => ({
+        fields: input.fields.map((field, i) => ({
+          documentId: documentIds[i],
           dateFormat: field.dateFormat,
           groupId: field.groupId,
           height: field.height,
@@ -382,14 +454,17 @@ export async function createEnvelopeForApi(
       await sendEnvelopeForApi(actor, envelopeId, input.send, database);
     }
   } catch (error) {
-    await deleteDraftEnvelope(actor.userId, envelopeId, { database }).catch(
-      (cleanupError: unknown) => {
-        console.error(
-          `Deleting the API draft ${envelopeId} after a failed create failed:`,
-          cleanupError,
-        );
-      },
-    );
+    await deleteDraftEnvelope(actor.userId, envelopeId, {
+      database,
+      releaseReservations: documents.flatMap((doc) =>
+        doc.reservation ? [doc.reservation] : [],
+      ),
+    }).catch((cleanupError: unknown) => {
+      console.error(
+        `Deleting the API draft ${envelopeId} after a failed create failed:`,
+        cleanupError,
+      );
+    });
     throw error;
   }
 

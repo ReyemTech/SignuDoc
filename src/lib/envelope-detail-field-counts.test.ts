@@ -132,6 +132,19 @@ function createMockDetailDb(input: {
         return queryResult(input.fields);
       }
 
+      if (sql.includes("from envelope_documents")) {
+        return queryResult([
+          {
+            ...envelope,
+            envelopeId,
+            displayOrder: 1,
+            signedPdfSha256: null,
+            providerRevisionKey: null,
+            providerRevisionSha256: null,
+          },
+        ]);
+      }
+
       if (sql.includes("FROM audit_events")) {
         return queryResult(input.auditEvents ?? []);
       }

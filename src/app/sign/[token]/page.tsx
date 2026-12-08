@@ -33,6 +33,7 @@ export default async function SignPage({
   const signatureProblem =
     SIGNATURE_PROBLEMS.find((problem) => problem === problemParam) ?? null;
   let initialState:
+    | "already-reviewed"
     | "already-signed"
     | "completed"
     | "declined"

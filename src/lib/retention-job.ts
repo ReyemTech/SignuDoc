@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
+import { recoverDraftStorage } from "./draft-storage-recovery.ts";
 import { deleteExpiredIdempotencyKeys } from "./api/idempotency.ts";
 import { getDb, type DbPool } from "./db/connection.ts";
 import { deleteOldWebhookDeliveries } from "./webhooks/log.ts";
@@ -18,7 +19,10 @@ import {
   deleteExpiredRateLimits,
 } from "./security/rate-limit.ts";
 import type { EmailService } from "./services/email.ts";
-import type { StorageService } from "./services/storage.ts";
+import {
+  createStorageService,
+  type StorageService,
+} from "./services/storage.ts";
 import { isMissingSchemaError } from "./settings.ts";
 import { getEnv, isStrictSecrets, type EnvSource } from "./utils/env.ts";
 
@@ -169,10 +173,16 @@ export async function runRetentionJob({
       return { reason: "already_running", status: "skipped" };
     }
 
+    const storage = storageService ?? createStorageService();
+    await recoverDraftStorage(database, storage);
     const summary = await runRetentionSweep({
       database,
       emailService,
-      storageService,
+      storageService: storage,
+    });
+
+    await storage.pruneExpiredUploads?.().catch((error: unknown) => {
+      console.error("Clearing expired local PDF uploads failed", error);
     });
 
     await deleteExpiredRateLimits(database).catch((error: unknown) => {

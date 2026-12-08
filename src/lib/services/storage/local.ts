@@ -7,13 +7,17 @@ import {
   readdir,
   rename,
   rm,
+  rmdir,
   stat,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 
-import { parseFinalizationAttemptKey } from "../storage-keys.ts";
+import {
+  isPendingUploadKey,
+  parseFinalizationAttemptKey,
+} from "../storage-keys.ts";
 import { type EnvSource, readEnv } from "../../utils/env.ts";
 import {
   normalizeStorageKey,
@@ -185,10 +189,113 @@ export function createLocalStorageService({
     }
   }
 
+  function validateGeneration(generation: string) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(generation))
+      throw new Error("Invalid upload reservation generation.");
+  }
+  async function releaseLocalClaim(objectPath: string, generation: string) {
+    validateGeneration(generation);
+    try {
+      await rm(path.join(objectPath, generation));
+    } catch (error) {
+      if (
+        ["ENOENT", "ENOTDIR"].includes(
+          (error as NodeJS.ErrnoException).code ?? "",
+        )
+      )
+        return;
+      throw error;
+    }
+    // A newer owner publishes a nonempty directory. rmdir cannot remove it.
+    await rmdir(objectPath).catch((error) => {
+      if (!["ENOENT", "EEXIST", "ENOTEMPTY"].includes(error.code)) throw error;
+    });
+  }
   return {
+    async claimObject(key, generation = "1") {
+      validateGeneration(generation);
+      const { objectPath } = resolveObjectPath(key);
+      await mkdir(path.dirname(objectPath), { recursive: true });
+      const staging = objectPath + "." + randomUUID() + ".tmp";
+      await mkdir(staging);
+      try {
+        await writeFile(path.join(staging, generation), "", { signal });
+        await rename(staging, objectPath);
+        return true;
+      } catch (error) {
+        if (
+          ["EEXIST", "ENOTEMPTY", "ENOTDIR"].includes(
+            (error as NodeJS.ErrnoException).code ?? "",
+          )
+        )
+          return false;
+        throw error;
+      } finally {
+        await rm(staging, { force: true, recursive: true });
+      }
+    },
+    async releaseClaim(key, generation) {
+      await releaseLocalClaim(resolveObjectPath(key).objectPath, generation);
+    },
+    async pruneExpiredUploads() {
+      const uploads = path.join(resolvedRootDir, "uploads");
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      const owners = await readdir(uploads, { withFileTypes: true }).catch(
+        (error) => {
+          if (isMissingFileError(error)) return [];
+          throw error;
+        },
+      );
+      for (const owner of owners) {
+        if (!owner.isDirectory()) continue;
+        const folder = path.join(uploads, owner.name);
+        for (const entry of await readdir(folder, { withFileTypes: true })) {
+          const file = path.join(folder, entry.name);
+          if (entry.isDirectory()) {
+            const name = entry.name.replace(
+              /\.consumed(?:\.[a-f0-9-]{36}\.tmp)?$/,
+              "",
+            );
+            if (
+              name === entry.name ||
+              !isPendingUploadKey(
+                "uploads/" + owner.name + "/" + name,
+                owner.name,
+              )
+            )
+              continue;
+            if (entry.name.endsWith(".tmp")) {
+              if ((await stat(file)).mtimeMs < cutoff)
+                await rm(file, { recursive: true, force: true });
+            } else {
+              const generations = await readdir(file).catch((error) => {
+                if (isMissingFileError(error)) return [];
+                throw error;
+              });
+              for (const generation of generations) {
+                const info = await statObject(path.join(file, generation));
+                if (info && info.mtimeMs < cutoff)
+                  await releaseLocalClaim(file, generation);
+              }
+            }
+            continue;
+          }
+          if (!entry.isFile()) continue;
+          const key = `uploads/${owner.name}/${entry.name.replace(/(?:\.(?:consumed|meta\.json))?(?:\.[a-f0-9-]{36}\.tmp)?$/, "")}`;
+          if (!isPendingUploadKey(key, owner.name)) continue;
+          const info = await statObject(file);
+          if (info && info.mtimeMs < cutoff) await rm(file, { force: true });
+        }
+      }
+    },
     async deleteObject(key) {
       const { normalizedKey, objectPath } = resolveObjectPath(key);
-      if (parseFinalizationAttemptKey(normalizedKey))
+      if (
+        parseFinalizationAttemptKey(normalizedKey) ||
+        /^users\/[^/]+\/envelopes\/[^/]+\/(?:documents\/[^/]+\/)?original\.pdf$/.test(
+          normalizedKey,
+        )
+      )
         await removeAttemptStaging(objectPath);
 
       await Promise.all([

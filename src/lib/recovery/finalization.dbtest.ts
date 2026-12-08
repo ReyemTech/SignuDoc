@@ -10,12 +10,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { PDFDocument } from "pdf-lib";
 
-import { afterStatement, openTestDatabase } from "../db/test-database.ts";
+import {
+  afterStatement,
+  openTestDatabase,
+  waitUntilBlockedBy,
+} from "../db/test-database.ts";
 import type { DbPool } from "../db/connection.ts";
 import {
   runRetentionSweep,
   queueFileDeletions,
   deletePendingFile,
+  deletePendingFiles,
   listEnvelopeStorageKeys,
 } from "../retention.ts";
 import { setPersonRole, findRecordKeeper } from "../people.ts";
@@ -27,9 +32,15 @@ import {
   createStorageService,
   type StorageService,
 } from "../services/storage.ts";
-import { getRecipientCertificateKey } from "../services/storage-keys.ts";
+import { RETENTION_ADVISORY_LOCK_ID } from "../retention-job.ts";
+import {
+  buildFinalizationKeys,
+  getRecipientCertificateKey,
+} from "../services/storage-keys.ts";
 import { issueSigningLink } from "../services/signing-links.ts";
 import { submitSigningForToken } from "../signing.ts";
+import { finalizationPayload } from "./finalization-payload.ts";
+import { processFinalizationJob } from "./finalization.ts";
 import { claimRecoveryJob } from "./jobs.ts";
 import { runRecoveryJobs } from "./worker.ts";
 
@@ -62,6 +73,10 @@ after(async () => {
   for (const key of keys) await storage.deleteObject(key);
   await database.query(
     "DELETE FROM pending_file_deletions WHERE storage_key=ANY($1)",
+    [[...keys]],
+  );
+  await database.query(
+    "DELETE FROM pending_finalization_output_deletions WHERE storage_key=ANY($1)",
     [[...keys]],
   );
   await database.end();
@@ -399,6 +414,325 @@ test("SIGKILL after acceptance, partial and full uploads, and publication preser
   );
 });
 
+test("an interruption after the first document leaves the envelope pending and retry stores exactly one output per document", async (t) => {
+  const f = await fixture();
+  const rider = await PDFDocument.create();
+  rider.addPage([792, 612]).drawText("Unsigned attachment");
+  const body = await rider.save();
+  const key = f.sourceKey.replace("original.pdf", "rider.pdf");
+  const second = randomUUID();
+  keys.add(key);
+  await storage.putObject({ key, body, contentType: "application/pdf" });
+  await database.query(
+    `INSERT INTO envelope_documents (id,envelope_id,display_order,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash)
+    VALUES ($1,$2,2,$3,'rider.pdf',$4,1,$5)`,
+    [second, f.envelopeId, key, body.length, sha256Hex(body)],
+  );
+  await submitSigningForToken(f.token, f.submission, {
+    database,
+    verifiedMethods: ["account"],
+    verifyPassword: async () => true,
+  });
+  const { id: jobId } = (
+    await database.query(
+      "SELECT id FROM recovery_jobs WHERE envelope_id=$1 AND kind='finalize_envelope'",
+      [f.envelopeId],
+    )
+  ).rows[0];
+  const claim = await claimRecoveryJob({ database, jobId });
+  assert.ok(claim);
+  assert.equal((claim.payload as { version: number }).version, 2);
+  const snapshot = finalizationPayload.parse(claim.payload);
+  assert.equal(snapshot.version, 2);
+  if (snapshot.version !== 2) throw new Error("Expected a packet snapshot");
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      documents: [snapshot.documents[0], snapshot.documents[0]],
+    }).success,
+    false,
+  );
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      fields: snapshot.fields.map((f) => ({ ...f, documentId: randomUUID() })),
+    }).success,
+    false,
+  );
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      images: snapshot.images.map((i) => ({ ...i, documentId: second })),
+    }).success,
+    false,
+  );
+  const page = {
+    envelopeId: f.envelopeId,
+    documentId: second,
+    pageNumber: 1,
+    widthPt: 792,
+    heightPt: 612,
+  };
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      pages: [page, { ...page, documentId: f.envelopeId }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    finalizationPayload.safeParse({
+      ...snapshot,
+      pages: [page, { ...page, widthPt: 400 }],
+    }).success,
+    false,
+  );
+  await expire(jobId);
+  const child = await pausedProcess(t, {
+    phase: "put4",
+    envelopeId: f.envelopeId,
+    jobId,
+  });
+  const attempt = (
+    await database.query(
+      "SELECT storage_keys FROM finalization_attempts WHERE job_id=$1",
+      [jobId],
+    )
+  ).rows[0].storage_keys as string[];
+  attempt.forEach((k) => keys.add(k));
+  const firstBytes = (await storage.getObject(attempt[0])).body;
+  assert.equal(
+    (
+      await database.query(
+        "SELECT status,finalization_pending FROM envelopes WHERE id=$1",
+        [f.envelopeId],
+      )
+    ).rows[0].finalization_pending,
+    true,
+  );
+  assert.equal(
+    (
+      await database.query(
+        "SELECT id FROM envelope_documents WHERE envelope_id=$1 AND signed_pdf_key IS NOT NULL",
+        [f.envelopeId],
+      )
+    ).rowCount,
+    0,
+  );
+  await child.kill();
+  await expire(jobId);
+  const settings = (
+    await database.query("SELECT organization_name FROM app_settings WHERE id")
+  ).rows[0];
+  await database.query(`INSERT INTO app_settings (id,organization_name,created_at,updated_at) VALUES(true,'Replacement organization',1,1)
+    ON CONFLICT(id) DO UPDATE SET organization_name=excluded.organization_name`);
+  t.after(async () => {
+    if (settings)
+      await database.query(
+        "UPDATE app_settings SET organization_name=$1 WHERE id",
+        [settings.organization_name],
+      );
+    else
+      await database.query(
+        "DELETE FROM app_settings WHERE organization_name='Replacement organization'",
+      );
+  });
+  const retried = await runRecoveryJobs({
+    database,
+    jobId,
+    env: { ...process.env, APP_URL: "https://replacement.example.test" },
+  });
+  assert.equal(retried.failed, 0);
+  const documents = (
+    await database.query(
+      "SELECT * FROM envelope_documents WHERE envelope_id=$1 ORDER BY display_order",
+      [f.envelopeId],
+    )
+  ).rows;
+  assert.equal(documents.length, 2);
+  assert.equal(documents[0].signed_pdf_key, attempt[0]);
+  assert.equal(documents[0].signed_pdf_sha256, sha256Hex(firstBytes));
+  for (const [index, doc] of documents.entries()) {
+    for (const k of [
+      doc.signed_pdf_key,
+      doc.evidence_key,
+      getRecipientCertificateKey(doc.evidence_key),
+    ])
+      keys.add(k);
+    const bytes = (await storage.getObject(doc.signed_pdf_key)).body;
+    assert.equal(doc.signed_pdf_sha256, sha256Hex(bytes));
+    assert.equal(
+      (await PDFDocument.load(bytes)).getPage(0).getWidth(),
+      index ? 792 : 595.28,
+    );
+    const text = await auditText(bytes);
+    assert.ok(text.includes("Unsigned attachment") === Boolean(index));
+    assert.ok(text.includes("https://sign.example.test"));
+    assert.ok(!text.includes("replacement.example.test"));
+    assert.ok(!text.includes("Replacement organization"));
+    assert.ok(!text.includes(doc.signed_pdf_sha256));
+    const cert = (await storage.getObject(doc.evidence_key)).body;
+    assert.equal(sha256Hex(cert), doc.evidence_sha256);
+    assert.ok((await auditText(cert)).includes(doc.signed_pdf_sha256));
+  }
+  const abandoned = await database.query(
+    "SELECT storage_key FROM pending_file_deletions WHERE envelope_id=$1",
+    [f.envelopeId],
+  );
+  assert.deepEqual(
+    abandoned.rows.map((row) => row.storage_key).sort(),
+    attempt.slice(3).sort(),
+  );
+  for (const row of abandoned.rows) {
+    await deletePendingFile(row.storage_key, database, storage);
+    assert.equal((await storage.headObject(row.storage_key)).exists, false);
+  }
+  for (const image of snapshot.images) keys.add(image.key);
+  assert.equal(
+    (
+      await database.query("SELECT status FROM envelopes WHERE id=$1", [
+        f.envelopeId,
+      ])
+    ).rows[0].status,
+    "completed",
+  );
+});
+
+for (const durable of [false, true]) {
+  test(`one document retains its storage names and verifies its real document ID with durable jobs ${durable ? "on" : "off"}`, async (t) => {
+    const f = await fixture();
+    const id = randomUUID();
+    await database.query(
+      `INSERT INTO envelope_documents(id,envelope_id,display_order,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash)
+      SELECT $2,envelope_id,2,source_pdf_key,source_pdf_filename,source_pdf_size_bytes,page_count,source_pdf_hash FROM envelope_documents WHERE id=$1`,
+      [f.envelopeId, id],
+    );
+    await database.query(
+      "UPDATE fields SET document_id=$1 WHERE envelope_id=$2",
+      [id, f.envelopeId],
+    );
+    await database.query("DELETE FROM envelope_documents WHERE id=$1", [
+      f.envelopeId,
+    ]);
+    await database.query(
+      "UPDATE envelope_documents SET display_order=1 WHERE id=$1",
+      [id],
+    );
+    process.env.DURABLE_JOBS_ENABLED = String(durable);
+    t.after(() => {
+      process.env.DURABLE_JOBS_ENABLED = "true";
+    });
+    await submitSigningForToken(f.token, f.submission, {
+      database,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+    });
+    if (durable) {
+      const job = (
+        await database.query(
+          "SELECT id FROM recovery_jobs WHERE kind='finalize_envelope' AND envelope_id=$1",
+          [f.envelopeId],
+        )
+      ).rows[0];
+      assert.equal(
+        (await runRecoveryJobs({ database, jobId: job.id })).failed,
+        0,
+      );
+    }
+    const output = (
+      await database.query(
+        "SELECT signed_pdf_key FROM envelope_documents WHERE id=$1",
+        [id],
+      )
+    ).rows[0].signed_pdf_key;
+    for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+      keys.add(key);
+    assert.ok(!output.includes("/documents/"));
+    const pdf = (await storage.getObject(output)).body;
+    const text = (await auditText(pdf)).replaceAll(/\s+/g, "");
+    assert.ok(text.includes("documentId=" + id), text);
+    assert.ok(text.includes("envelopeId=" + f.envelopeId));
+  });
+}
+test("synchronous single-document completion verifies every stored artifact before publishing", async (t) => {
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  t.after(() => {
+    process.env.DURABLE_JOBS_ENABLED = "true";
+  });
+  for (const suffix of [
+    "/final.pdf",
+    "/certificates/internal.pdf",
+    "/certificates/recipient.pdf",
+  ]) {
+    const f = await fixture();
+    await assert.rejects(
+      submitSigningForToken(f.token, f.submission, {
+        database,
+        verifiedMethods: ["account"],
+        verifyPassword: async () => true,
+        storageService: {
+          ...storage,
+          putObject: (input) =>
+            storage.putObject({
+              ...input,
+              body: input.key.endsWith(suffix) ? Uint8Array.of(1) : input.body,
+            }),
+        },
+      }),
+      /stored PDF does not match/,
+    );
+    const record = (
+      await database.query(
+        "SELECT status,signed_pdf_key FROM envelopes WHERE id=$1",
+        [f.envelopeId],
+      )
+    ).rows[0];
+    assert.deepEqual(record, { status: "sent", signed_pdf_key: null });
+  }
+});
+
+test("version-1 finalization payload remains accepted as a single-document job", async () => {
+  const f = await fixture();
+  await submitSigningForToken(f.token, f.submission, {
+    database,
+    verifiedMethods: ["account"],
+    verifyPassword: async () => true,
+  });
+  const jobId = (
+    await database.query(
+      "SELECT id FROM recovery_jobs WHERE envelope_id=$1 AND kind='finalize_envelope'",
+      [f.envelopeId],
+    )
+  ).rows[0].id;
+  const job = await claimRecoveryJob({ database, jobId });
+  assert.ok(job);
+  const single = job.payload as {
+    version: number;
+    fields: { documentId?: string }[];
+    pages: { documentId?: string }[];
+  };
+  assert.equal(single.version, 1);
+  for (const item of [...single.fields, ...single.pages])
+    delete item.documentId;
+  await processFinalizationJob(job, {
+    database,
+    env: process.env,
+    signal: new AbortController().signal,
+  });
+  const doc = (
+    await database.query(
+      "SELECT signed_pdf_key,signed_pdf_sha256 FROM envelope_documents WHERE envelope_id=$1",
+      [f.envelopeId],
+    )
+  ).rows[0];
+  assert.equal(
+    sha256Hex((await storage.getObject(doc.signed_pdf_key)).body),
+    doc.signed_pdf_sha256,
+  );
+  for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+    keys.add(key);
+});
+
 test("invalid drawn data leaves the signer's link and acceptance transaction available", async () => {
   const f = await fixture();
   f.submission.fields[0].imageDataUrl = "data:image/png;base64,aW52YWxpZA==";
@@ -479,6 +813,332 @@ for (const changed of ["original", "image"]) {
     for (const row of abandoned.rows) keys.add(row.storage_key);
   });
 }
+
+test("a lost synchronous commit acknowledgment retains the accepted drawn signature", async (t) => {
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  t.after(() => {
+    process.env.DURABLE_JOBS_ENABLED = "true";
+  });
+  const f = await fixture();
+  let published = false;
+  const lostAck = afterStatement(
+    database,
+    (sql) => {
+      if (/UPDATE envelopes\s+SET\s+status = 'completed'/.test(sql))
+        published = true;
+      return published && sql === "COMMIT";
+    },
+    async () => {
+      published = false;
+      throw new Error("lost synchronous commit acknowledgment");
+    },
+  );
+  await assert.rejects(
+    submitSigningForToken(f.token, f.submission, {
+      database: lostAck,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+    }),
+    /lost synchronous commit acknowledgment/,
+  );
+  const row = (
+    await database.query(
+      `SELECT e.status,f.image_key FROM envelopes e JOIN fields f ON e.id=f.envelope_id WHERE e.id=$1`,
+      [f.envelopeId],
+    )
+  ).rows[0];
+  for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+    keys.add(key);
+  assert.equal(row.status, "completed");
+  assert.ok(row.image_key);
+  assert.deepEqual(
+    Buffer.from((await storage.getObject(row.image_key)).body),
+    Buffer.from(png, "base64"),
+  );
+});
+
+test("cleanup migration drains a legacy sweeper that already read a reusable output before signing retries", async (t) => {
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  t.after(() => {
+    process.env.DURABLE_JOBS_ENABLED = "true";
+  });
+  const f = await fixture();
+  const names = buildFinalizationKeys(f);
+  const schema = "cutover_" + randomUUID().replaceAll("-", "");
+  const legacyQueue = schema + ".pending_file_deletions";
+  const guardedQueue = schema + ".pending_finalization_output_deletions";
+  const migration = await readFile(
+    new URL(
+      "../../../db/migrations/20261207152000_guarded_finalization_output_cleanup.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const jobLock = await database.connect(); // The job holds its lock on a dedicated connection.
+  const migrator = await database.connect();
+  const sweeper = await database.connect(); // Actual cleanup queries go through the pool.
+  let migrating: Promise<unknown> | undefined;
+  try {
+    await database.query(`create schema ${schema}`);
+    await database.query(
+      `create view ${schema}.envelopes as select * from public.envelopes`,
+    );
+    await database.query(
+      `create table ${legacyQueue} (like public.pending_file_deletions including all)`,
+    );
+    for (const key of [names.signedPdf, names.certificate]) {
+      keys.add(key);
+      await storage.putObject({
+        key,
+        body: Buffer.from("abandoned output"),
+        contentType: "application/pdf",
+      });
+      await database.query(
+        `insert into ${legacyQueue}(storage_key,envelope_id,queued_at) values ($1,$2,0)`,
+        [key, f.envelopeId],
+      );
+    }
+    await jobLock.query("begin");
+    const lock = await jobLock.query(
+      "select pg_try_advisory_xact_lock($1) as locked",
+      [RETENTION_ADVISORY_LOCK_ID],
+    );
+    assert.equal(lock.rows[0].locked, true);
+    const selected = (
+      await sweeper.query(
+        `select storage_key from ${legacyQueue} order by storage_key desc limit 1`,
+      )
+    ).rows[0].storage_key;
+    assert.equal(selected, names.signedPdf);
+    await migrator.query("begin");
+    migrating = migrator.query(migration.replaceAll("public.", schema + "."));
+    await waitUntilBlockedBy(database, jobLock);
+
+    // The migrator must wait before taking table locks the finishing sweep needs.
+    await storage.deleteObject(selected);
+    await sweeper.query("begin");
+    await sweeper.query("set local lock_timeout = '2s'");
+    await sweeper.query(`delete from ${legacyQueue} where storage_key=$1`, [
+      selected,
+    ]);
+    await sweeper.query("commit");
+    await jobLock.query("rollback");
+    await migrating;
+    const duringMigration = await jobLock.query(
+      "select pg_try_advisory_xact_lock($1) as locked",
+      [RETENTION_ADVISORY_LOCK_ID],
+    );
+    assert.equal(duringMigration.rows[0].locked, false);
+    await migrator.query("commit");
+    assert.deepEqual(
+      (await database.query(`select storage_key from ${guardedQueue}`)).rows,
+      [{ storage_key: names.certificate }],
+    );
+    assert.equal(
+      (await database.query(`select storage_key from ${legacyQueue}`)).rowCount,
+      0,
+    );
+
+    await submitSigningForToken(f.token, f.submission, {
+      database,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+    });
+    for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+      keys.add(key);
+    // The upgraded worker sees the rescued certificate, now published by the retry.
+    await sweeper.query("begin");
+    await sweeper.query(`set local search_path to ${schema},public`);
+    assert.equal(await deletePendingFiles(sweeper, storage), 1);
+    await sweeper.query("commit");
+    const live = (
+      await database.query(
+        "select status,signed_pdf_sha256,evidence_sha256,recipient_evidence_sha256 from envelopes where id=$1",
+        [f.envelopeId],
+      )
+    ).rows[0];
+    assert.equal(live.status, "completed");
+    for (const [key, digest] of [
+      [names.signedPdf, live.signed_pdf_sha256],
+      [names.certificate, live.evidence_sha256],
+      [names.recipientCertificate, live.recipient_evidence_sha256],
+    ]) {
+      assert.equal(sha256Hex((await storage.getObject(key)).body), digest);
+    }
+  } finally {
+    await sweeper.query("rollback");
+    await jobLock.query("rollback");
+    await migrating?.catch(() => undefined);
+    await migrator.query("rollback");
+    sweeper.release();
+    migrator.release();
+    jobLock.release();
+    await database.query(`drop schema if exists ${schema} cascade`);
+  }
+});
+
+test("legacy cleanup cannot see reusable outputs after synchronous rollback or a lost retry acknowledgment", async (t) => {
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  t.after(() => {
+    process.env.DURABLE_JOBS_ENABLED = "true";
+  });
+  const f = await fixture();
+  const failing = afterStatement(
+    database,
+    (sql) => /UPDATE envelopes\s+SET\s+status = 'completed'/.test(sql),
+    async () => {
+      throw new Error("rollback synchronous publication");
+    },
+  );
+  const written = new Set<string>();
+  await assert.rejects(
+    submitSigningForToken(f.token, f.submission, {
+      database: failing,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+      storageService: {
+        ...storage,
+        async putObject(input) {
+          written.add(input.key);
+          keys.add(input.key);
+          return storage.putObject(input);
+        },
+        async deleteObject() {
+          throw new Error("fixture delete unavailable");
+        },
+      },
+    }),
+    /rollback synchronous publication/,
+  );
+  assert.equal(written.size, 4);
+  const queued = (
+    await database.query(
+      "SELECT storage_key FROM pending_file_deletions WHERE envelope_id=$1",
+      [f.envelopeId],
+    )
+  ).rows.map((r) => r.storage_key);
+  const images = [...written].filter((key) => key.endsWith(".png"));
+  const outputs = [...written].filter((key) => !key.endsWith(".png"));
+  assert.deepEqual(queued, images);
+  const guardedKeys = async () =>
+    (
+      await database.query(
+        "SELECT storage_key FROM pending_finalization_output_deletions WHERE envelope_id=$1",
+        [f.envelopeId],
+      )
+    ).rows.map((r) => r.storage_key);
+  assert.deepEqual(new Set(await guardedKeys()), new Set(outputs));
+  // The sweeper must acquire the same lock as a publisher before even
+  // starting its DELETE. A pre-publication snapshot would be unsafe here.
+  const writer = await database.connect();
+  const fixed = outputs.find((key) => key.endsWith("/final.pdf"))!;
+  let sweep: Promise<number> | undefined;
+  try {
+    await writer.query("BEGIN");
+    await writer.query(
+      "SELECT id FROM envelopes WHERE id=$1 FOR NO KEY UPDATE",
+      [f.envelopeId],
+    );
+    sweep = deletePendingFiles(database, {
+      ...storage,
+      async deleteObject(key) {
+        if (key.includes("/certificates/") || images.includes(key))
+          throw new Error("fixture deletion deferred");
+        return storage.deleteObject(key);
+      },
+    });
+    await waitUntilBlockedBy(database, writer);
+  } finally {
+    await writer.query("ROLLBACK");
+    writer.release();
+    await sweep;
+  }
+  assert.equal((await storage.headObject(fixed)).exists, false);
+  assert.equal((await guardedKeys()).length, 2);
+  let committing = false;
+  let outputQueueWrites = 0;
+  const lostAck = afterStatement(
+    database,
+    (sql, values) => {
+      if (
+        sql.includes("INSERT INTO pending_finalization_output_deletions") ||
+        (sql.includes("INSERT INTO pending_file_deletions") &&
+          (values[0] as string[]).some((key) => outputs.includes(key)))
+      )
+        outputQueueWrites++;
+      if (/UPDATE envelopes\s+SET\s+status = 'completed'/.test(sql))
+        committing = true;
+      return committing && sql === "COMMIT";
+    },
+    async () => {
+      committing = false;
+      throw new Error("lost retry acknowledgment");
+    },
+  );
+  await assert.rejects(
+    submitSigningForToken(f.token, f.submission, {
+      database: lostAck,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+    }),
+    /lost retry acknowledgment/,
+  );
+  assert.equal(
+    outputQueueWrites,
+    0,
+    "already published outputs must never be queued",
+  );
+  // The old pod selects only its own table and unconditionally deletes storage.
+  const legacyRows = (
+    await database.query(
+      "SELECT storage_key FROM pending_file_deletions WHERE envelope_id=$1",
+      [f.envelopeId],
+    )
+  ).rows;
+  assert.deepEqual(
+    legacyRows.map((r) => r.storage_key),
+    images,
+  );
+  for (const { storage_key } of legacyRows) {
+    await storage.deleteObject(storage_key);
+    await database.query(
+      "DELETE FROM pending_file_deletions WHERE storage_key=$1",
+      [storage_key],
+    );
+  }
+  for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+    keys.add(key);
+  const live = (
+    await database.query(
+      "SELECT signed_pdf_key,signed_pdf_sha256,evidence_key,evidence_sha256,recipient_evidence_sha256 FROM envelopes WHERE id=$1",
+      [f.envelopeId],
+    )
+  ).rows[0];
+  await deletePendingFiles(database, storage);
+  assert.deepEqual(await guardedKeys(), []);
+  for (const [key, hash] of [
+    [live.signed_pdf_key, live.signed_pdf_sha256],
+    [live.evidence_key, live.evidence_sha256],
+    [
+      getRecipientCertificateKey(live.evidence_key),
+      live.recipient_evidence_sha256,
+    ],
+  ]) {
+    assert.equal(sha256Hex((await storage.getObject(key)).body), hash);
+  }
+  for (const key of written)
+    if (key.endsWith(".png"))
+      assert.equal((await storage.headObject(key)).exists, false);
+  assert.equal(
+    (
+      await database.query(
+        "SELECT 1 FROM pending_file_deletions WHERE envelope_id=$1",
+        [f.envelopeId],
+      )
+    ).rowCount,
+    0,
+  );
+});
 
 test("ambiguous acceptance keeps the bound drawn image and a publication rollback keeps only accepted state", async () => {
   const f = await fixture();
@@ -592,9 +1252,16 @@ test("hosted account purge queues an interrupted attempt before discarding its m
   try {
     const result = await runRetentionSweep({
       database,
-      storageService: storage,
+      storageService: {
+        ...storage,
+        async deleteObject(key) {
+          if (attempt.includes(key))
+            throw new Error("fixture attempt cleanup unavailable");
+          await storage.deleteObject(key);
+        },
+      },
     });
-    assert.ok(!result.accountPurgeFailures.includes(f.userId));
+    assert.ok(result.accountPurgeFailures.includes(f.userId));
   } finally {
     if (previous === undefined) delete process.env.HOSTED_MODE;
     else process.env.HOSTED_MODE = previous;

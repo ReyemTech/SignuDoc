@@ -51,10 +51,23 @@ export function buildEnvelopePrefix(input: EnvelopeStorageIdentity): string {
   );
 }
 
+type DocumentStorageIdentity = EnvelopeStorageIdentity & {
+  documentId?: string;
+};
+
+function buildDocumentPrefix(input: DocumentStorageIdentity): string {
+  const prefix = buildEnvelopePrefix(input);
+  if (input.documentId === undefined) return prefix;
+  if (!/^[A-Za-z0-9_-]+$/.test(input.documentId)) {
+    throw new Error("Invalid storage document ID.");
+  }
+  return path.posix.join(prefix, "documents", input.documentId);
+}
+
 export function buildEnvelopeOriginalPdfKey(
-  input: EnvelopeStorageIdentity,
+  input: DocumentStorageIdentity,
 ): string {
-  return path.posix.join(buildEnvelopePrefix(input), "original.pdf");
+  return path.posix.join(buildDocumentPrefix(input), "original.pdf");
 }
 
 /**
@@ -76,8 +89,13 @@ export function buildEnvelopeThumbnailKey(
   const sourceFolder = path.posix.dirname(
     input.sourcePdfKey.trim().replaceAll("\\", "/"),
   );
+  const documentParent = path.posix.dirname(sourceFolder);
+  const documentFolder =
+    path.posix.basename(documentParent) === "documents" &&
+    path.posix.basename(path.posix.dirname(documentParent)) ===
+      input.envelopeId;
   const folder =
-    path.posix.basename(sourceFolder) === input.envelopeId
+    documentFolder || path.posix.basename(sourceFolder) === input.envelopeId
       ? sourceFolder
       : buildEnvelopePrefix(input);
 
@@ -121,16 +139,30 @@ export function buildTemplatePdfKey(input: {
 }
 
 export function buildEnvelopeSignedPdfKey(
-  input: EnvelopeStorageIdentity,
+  input: DocumentStorageIdentity,
 ): string {
-  return path.posix.join(buildEnvelopePrefix(input), "final.pdf");
+  return path.posix.join(buildDocumentPrefix(input), "final.pdf");
+}
+
+export function buildFinalizationKeys(identity: DocumentStorageIdentity) {
+  return {
+    signedPdf: buildEnvelopeSignedPdfKey(identity),
+    certificate: buildEnvelopeCertificateKey({
+      ...identity,
+      audience: "internal",
+    }),
+    recipientCertificate: buildEnvelopeCertificateKey({
+      ...identity,
+      audience: "recipient",
+    }),
+  };
 }
 
 export function buildFinalizationAttemptKeys(
-  input: EnvelopeStorageIdentity & { attemptId: string },
+  input: DocumentStorageIdentity & { attemptId: string },
 ) {
   const prefix = path.posix.join(
-    buildEnvelopePrefix(input),
+    buildDocumentPrefix(input),
     "finalization",
     input.attemptId,
   );
@@ -149,22 +181,36 @@ export function buildFinalizationAttemptKeys(
   };
 }
 
-/** The envelope and lease owning an immutable finalization output. */
-export function parseFinalizationAttemptKey(key: string) {
+/** Synchronous publication can reuse these fixed names after a rollback. */
+export function parseFixedFinalizationKey(key: string) {
   const match =
-    /^users\/[^/]+\/envelopes\/([^/]+)\/finalization\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(?:final\.pdf|certificates\/(?:internal|recipient)\.pdf)$/.exec(
+    /^users\/[^/]+\/envelopes\/([^/]+)(?:\/documents\/[A-Za-z0-9_-]+)?\/(?:final\.pdf|certificates\/(?:internal|recipient)\.pdf)$/.exec(
       key,
     );
   if (!match) return null;
   return {
     envelopeId: match[1],
-    leaseToken: match[2],
+    internalKey: key.replace(/\/recipient\.pdf$/, "/internal.pdf"),
+  };
+}
+
+/** The envelope and lease owning an immutable finalization output. */
+export function parseFinalizationAttemptKey(key: string) {
+  const match =
+    /^users\/[^/]+\/envelopes\/([^/]+)(?:\/documents\/([A-Za-z0-9_-]+))?\/finalization\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(?:final\.pdf|certificates\/(?:internal|recipient)\.pdf)$/.exec(
+      key,
+    );
+  if (!match) return null;
+  return {
+    envelopeId: match[1],
+    ...(match[2] ? { documentId: match[2] } : {}),
+    leaseToken: match[3],
     internalKey: key.replace(/\/recipient\.pdf$/, "/internal.pdf"),
   };
 }
 
 export function buildEnvelopeCertificateKey(
-  input: EnvelopeStorageIdentity & {
+  input: DocumentStorageIdentity & {
     audience: CertificateAudience;
   },
 ): string {
@@ -174,7 +220,7 @@ export function buildEnvelopeCertificateKey(
       : RECIPIENT_CERTIFICATE_FILE_NAME;
 
   return path.posix.join(
-    buildEnvelopePrefix(input),
+    buildDocumentPrefix(input),
     CERTIFICATE_ROOT_SEGMENT,
     fileName,
   );

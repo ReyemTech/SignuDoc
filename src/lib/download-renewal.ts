@@ -19,7 +19,7 @@ import { escapeHtml } from "./utils/html.ts";
 const TTL_DAYS = RECIPIENT_DOWNLOAD_LINK_TTL_SECONDS / (24 * 60 * 60);
 
 function buildRenewalEmail(
-  { envelope, evidenceUrl, signedUrl, signer }: RenewalEmailData,
+  { envelope, evidenceUrl, signedUrl, signer, documents }: RenewalEmailData,
   branding: Branding,
 ) {
   const subject = emailSubject`New download links for "${envelope.title}"`;
@@ -28,8 +28,15 @@ function buildRenewalEmail(
     "",
     `Here are new download links for "${envelope.title}" in ${branding.productName}. They work for ${String(TTL_DAYS)} days.`,
     "",
-    ...(signedUrl ? [`Signed PDF: ${signedUrl}`] : []),
-    `Certificate: ${evidenceUrl}`,
+    ...(documents.length
+      ? documents.flatMap((d) => [
+          `${d.filename}: ${d.signedUrl}`,
+          `${d.certificateFilename}: ${d.evidenceUrl}`,
+        ])
+      : [
+          ...(signedUrl ? [`Signed PDF: ${signedUrl}`] : []),
+          `Certificate: ${evidenceUrl}`,
+        ]),
     "",
     "Download and keep the files: they are your copy of the record.",
   ].join("\n");
@@ -37,10 +44,19 @@ function buildRenewalEmail(
     `<p>Hi ${escapeHtml(signer.name)},</p>`,
     `<p>Here are new download links for &ldquo;${escapeHtml(envelope.title)}&rdquo; in ${escapeHtml(branding.productName)}. They work for ${String(TTL_DAYS)} days.</p>`,
     "<p>",
-    signedUrl
-      ? `<a href="${escapeHtml(signedUrl)}">Download signed PDF</a><br />`
-      : "",
-    `<a href="${escapeHtml(evidenceUrl)}">Download certificate</a></p>`,
+    documents.length
+      ? documents
+          .map(
+            (d) =>
+              `<a href="${escapeHtml(d.signedUrl)}">${escapeHtml(d.filename)}</a><br /><a href="${escapeHtml(d.evidenceUrl)}">${escapeHtml(d.certificateFilename)}</a><br />`,
+          )
+          .join("")
+      : signedUrl
+        ? `<a href="${escapeHtml(signedUrl)}">Download signed PDF</a><br />`
+        : "",
+    documents.length
+      ? "</p>"
+      : `<a href="${escapeHtml(evidenceUrl)}">Download certificate</a></p>`,
     "<p>Download and keep the files: they are your copy of the record.</p>",
   ].join("");
   const body = withUserEmailLegalFooter({ htmlBody, textBody }, branding);

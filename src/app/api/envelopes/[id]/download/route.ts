@@ -6,6 +6,7 @@ import { getDb } from "@/lib/db/connection";
 import { createDownloadResponse } from "@/lib/download-response";
 import {
   DownloadAccessError,
+  DocumentSelectionRequired,
   getSenderEnvelopeDownload,
 } from "@/lib/downloads";
 import { downloadRequestSchema } from "@/lib/schemas/envelope";
@@ -18,6 +19,7 @@ import { recordRequestEvidence } from "@/lib/services/request-evidence";
 type EnvelopeDownloadRouteContext = {
   params: Promise<{
     id: string;
+    documentId?: string;
   }>;
 };
 
@@ -38,11 +40,11 @@ export async function GET(
   }
 
   const session = sessionResult;
-  const { id } = await context.params;
+  const { id, documentId } = await context.params;
 
   try {
     const { type } = downloadRequestSchema.parse({
-      type: getDownloadType(request),
+      type: getDownloadType(request) ?? (documentId ? "signed" : undefined),
     });
     // Its sender's, or, once sent, a teammate's or any administrator's.
     const access = await resolveEnvelopeViewerAccess(
@@ -56,6 +58,7 @@ export async function GET(
       type,
       {
         database: getDb(),
+        documentId,
       },
     );
 
@@ -70,6 +73,7 @@ export async function GET(
         ipAddress: getClientIpAddress(request.headers),
         metadata: {
           envelopeId: id,
+          ...(download.documentId ? { documentId: download.documentId } : {}),
           file: type,
           ownerEmail: access.ownerEmail,
           ownerUserId: access.ownerUserId,
@@ -90,6 +94,7 @@ export async function GET(
         headers: request.headers,
         ipAddress: getClientIpAddress(request.headers),
         metadata: {
+          documentId: download.documentId,
           fileSha256: download.fileSha256 ?? null,
           fileType: download.fileType,
           signedDocumentSha256: download.signedDocumentSha256 ?? null,
@@ -102,6 +107,17 @@ export async function GET(
 
     return response;
   } catch (error) {
+    if (error instanceof DocumentSelectionRequired)
+      return NextResponse.json(
+        {
+          documents: error.documents.map((doc) => ({
+            ...doc,
+            signedUrl: `/api/envelopes/${encodeURIComponent(id)}/documents/${encodeURIComponent(doc.id)}/download`,
+            certificateUrl: `/api/envelopes/${encodeURIComponent(id)}/documents/${encodeURIComponent(doc.id)}/download?type=evidence`,
+          })),
+        },
+        { headers: { "cache-control": "private, no-store" } },
+      );
     if (error instanceof ZodError) {
       const issue = error.issues[0];
 

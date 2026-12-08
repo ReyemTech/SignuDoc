@@ -1,3 +1,5 @@
+import type { DocumentOutput } from "../envelope-documents.ts";
+import type { EnvelopeDocumentRecord } from "../schemas/envelope-document.ts";
 import type { TransactionPool } from "../db/connection.ts";
 import type { EnvSource } from "../utils/env.ts";
 import { randomUUID } from "node:crypto";
@@ -39,6 +41,7 @@ import {
 } from "./pdf-page-geometry.ts";
 import { sha256Hex } from "./pdf-seal.ts";
 import {
+  saveDocument,
   flattenFormUnlessSigned,
   loadSourceDocument,
 } from "./pdf-signed-source.ts";
@@ -48,6 +51,7 @@ import { sniffLogoContentType, type BrandLogo } from "../brand-logo.ts";
 import { buildBrandPalette, DEFAULT_BRAND_COLOR } from "../brand-color.ts";
 import {
   buildPublicVerificationUrl,
+  buildDocumentVerificationUrl,
   hashPublicVerificationToken,
 } from "../public-verification.ts";
 import {
@@ -102,12 +106,14 @@ const defaultSealer: PdfSealer = (pdfDocument, purpose) =>
 export async function loadInstallSealer(
   options: {
     database?: TransactionPool;
+    branding?: Branding;
     env?: EnvSource;
     signal?: AbortSignal;
   } = {},
 ): Promise<PdfSealer> {
   const identity = await getSealIdentity(options);
-  const branding = await getBranding(options.env, options.database);
+  const branding =
+    options.branding ?? (await getBranding(options.env, options.database));
 
   return (pdfDocument, purpose) =>
     saveInstallSealedPdf(pdfDocument, purpose, {
@@ -2418,6 +2424,8 @@ function getSignerCertificateActionLabel(
   const awaiting = approver ? "Awaiting approval" : "Awaiting signature";
 
   switch (signer.status) {
+    case "reviewed":
+      return "Review completed";
     case "signed":
       return `${approver ? "Approved" : "Signed"} at ${formatAuditTimestamp(signer.signedAt)}`;
     case "declined":
@@ -3123,17 +3131,21 @@ export async function renderFinalizedEnvelopePdf(
     sourcePdfKey: string;
   },
   {
+    providerRevision,
     seal = defaultSealer,
     storageService = createStorageService(),
   }: SealOption & {
+    providerRevision?: Uint8Array;
     storageService?: StorageService;
   } = {},
 ): Promise<Uint8Array> {
-  const pdfDocument = await loadSourcePdf(
-    storageService,
-    input.sourcePdfKey,
-    input.envelope.sourcePdfHash,
-  );
+  const pdfDocument = providerRevision
+    ? await loadSourceDocument(providerRevision)
+    : await loadSourcePdf(
+        storageService,
+        input.sourcePdfKey,
+        input.envelope.sourcePdfHash,
+      );
 
   const stampedFields = input.fields
     .filter(shouldStampField)
@@ -3305,8 +3317,9 @@ export async function finalizeEnvelope(
     copyRecipients?: readonly CertificateCopyRecipient[];
     envelope: EnvelopeRecord;
     fields: FieldRecord[];
+    documentId?: string;
     publicVerificationToken?: string;
-    pages: readonly StoredPageSize[];
+    pages: readonly (StoredPageSize & { documentId?: string | null })[];
     signers: SignerRecord[];
     sourcePdf: StorageObjectRef;
   },
@@ -3338,6 +3351,7 @@ export async function finalizeEnvelope(
   const storageIdentity = {
     envelopeId: input.envelope.id,
     userId: input.envelope.userId,
+    documentId: input.documentId,
   };
   const completedEnvelope = {
     ...input.envelope,
@@ -3349,30 +3363,51 @@ export async function finalizeEnvelope(
       : null,
   };
   const verificationUrl = input.publicVerificationToken
-    ? buildPublicVerificationUrl(input.publicVerificationToken, env)
+    ? input.documentId
+      ? buildDocumentVerificationUrl(
+          input.publicVerificationToken,
+          input.envelope.id,
+          input.documentId,
+          env,
+        )
+      : buildPublicVerificationUrl(input.publicVerificationToken, env)
     : undefined;
-  const signedPdfBytes = signedRevision
-    ? await finishSignerSignedPdf(signedRevision, { env, signal })
-    : await renderFinalizedEnvelopePdf(
+  const renderInput = {
+    auditEvents: input.auditEvents,
+    completedAt: generatedAt,
+    copyRecipients: input.copyRecipients,
+    envelope: completedEnvelope,
+    fields: input.fields,
+    includeAuditTrail: Boolean(verificationUrl),
+    branding,
+    brandLogo,
+    pages: input.pages,
+    signers: input.signers,
+    sourcePdfKey: input.sourcePdf.key,
+    verificationUrl,
+  };
+  let signedPdfBytes: Uint8Array;
+  if (signedRevision) {
+    let revision = signedRevision;
+    if (input.documentId && verificationUrl) {
+      // The provider already stamped the fields. Append only the audit pages
+      // incrementally, preserving every byte range signed by the provider.
+      revision = await renderFinalizedEnvelopePdf(
+        { ...renderInput, fields: [] },
         {
-          auditEvents: input.auditEvents,
-          completedAt: generatedAt,
-          copyRecipients: input.copyRecipients,
-          envelope: completedEnvelope,
-          fields: input.fields,
-          includeAuditTrail: Boolean(verificationUrl),
-          branding,
-          brandLogo,
-          pages: input.pages,
-          signers: input.signers,
-          sourcePdfKey: input.sourcePdf.key,
-          verificationUrl,
-        },
-        {
-          seal,
           storageService,
+          seal: saveDocument,
+          providerRevision: signedRevision,
         },
       );
+    }
+    signedPdfBytes = await finishSignerSignedPdf(revision, { env, signal });
+  } else {
+    signedPdfBytes = await renderFinalizedEnvelopePdf(renderInput, {
+      seal,
+      storageService,
+    });
+  }
   const signedPdfSha256 = sha256Hex(signedPdfBytes);
   let signedPdf: StoredSealedPdf | null = null;
   let certificate: StoredSealedPdf | null = null;
@@ -3447,7 +3482,7 @@ export async function finalizeEnvelope(
       signedPdf,
     };
   } catch (error) {
-    if (keys) throw error; // The durable manifest retires this attempt.
+    if (keys) throw error; // The caller owns cleanup for these names.
     await Promise.all([
       ...(signedPdf
         ? [storageService.deleteObject(signedPdf.key).catch(() => undefined)]
@@ -3465,4 +3500,77 @@ export async function finalizeEnvelope(
     ]);
     throw error;
   }
+}
+
+export class StoredPdfMismatchError extends PdfFinalizeError {
+  constructor() {
+    super("The stored PDF does not match the completed artifact.");
+  }
+}
+
+/** Hash the actual stored objects before publishing or reusing their names. */
+export async function readVerifiedDocumentOutput(
+  storage: StorageService,
+  output: DocumentOutput,
+) {
+  async function read(artifact: DocumentOutput["signedPdf"]) {
+    const { body } = await storage.getObject(artifact.key);
+    if (sha256Hex(body) !== artifact.sha256) throw new StoredPdfMismatchError();
+    return body;
+  }
+  const signedPdf = await read(output.signedPdf);
+  await read(output.certificate);
+  const recipientCertificate = await read(output.recipientCertificate);
+  return { signedPdf, recipientCertificate };
+}
+
+/** Render one document against its own source and accepted provider revision. */
+export async function finalizeEnvelopeDocument(
+  doc: EnvelopeDocumentRecord,
+  input: Omit<
+    Parameters<typeof finalizeEnvelope>[0],
+    "sourcePdf" | "documentId"
+  >,
+  options: NonNullable<Parameters<typeof finalizeEnvelope>[1]> & {
+    storageService: StorageService;
+  },
+  legacy: boolean,
+) {
+  const { storageService } = options;
+  const sourcePdf = await storageService.headObject(doc.sourcePdfKey);
+  if (!sourcePdf.exists) throw new SourceDocumentChangedError();
+  let signedRevision: Uint8Array | undefined;
+  if (doc.providerRevisionKey) {
+    if (
+      sha256Hex((await storageService.getObject(doc.sourcePdfKey)).body) !==
+      doc.sourcePdfHash
+    )
+      throw new SourceDocumentChangedError();
+    signedRevision = (await storageService.getObject(doc.providerRevisionKey))
+      .body;
+    if (sha256Hex(signedRevision) !== doc.providerRevisionSha256)
+      throw new SourceDocumentChangedError();
+  }
+  return finalizeEnvelope(
+    {
+      ...input,
+      envelope: {
+        ...input.envelope,
+        pageCount: doc.pageCount,
+        sourcePdfKey: doc.sourcePdfKey,
+        sourcePdfFilename: doc.sourcePdfFilename,
+        sourcePdfSizeBytes: doc.sourcePdfSizeBytes,
+        sourcePdfHash: doc.sourcePdfHash,
+      },
+      fields: legacy
+        ? input.fields
+        : input.fields.filter((f) => f.documentId === doc.id),
+      pages: legacy
+        ? input.pages
+        : input.pages.filter((p) => p.documentId === doc.id),
+      sourcePdf,
+      documentId: doc.id,
+    },
+    { ...options, signedRevision },
+  );
 }

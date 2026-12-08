@@ -19,8 +19,11 @@ function createFakeBlobClient() {
   const blobs = new Map<string, StoredBlob>();
   const calls: Array<{ args: unknown[]; method: string }> = [];
   const client = {
-    async del(pathname: string) {
-      calls.push({ args: [pathname], method: "del" });
+    async del(pathname: string, options?: unknown) {
+      calls.push({
+        args: options ? [pathname, options] : [pathname],
+        method: "del",
+      });
       blobs.delete(pathname);
     },
     async get(pathname: string, options: unknown) {
@@ -79,7 +82,8 @@ function createFakeBlobClient() {
       }
 
       blobs.set(pathname, {
-        body: new Uint8Array(body),
+        body:
+          typeof body === "string" ? Buffer.from(body) : new Uint8Array(body),
         contentType: options.contentType,
       });
 
@@ -361,4 +365,36 @@ test("an empty STORAGE_LOCAL_DIR keeps files in the default folder", async (t) =
     process.chdir(previousDir);
     await rm(workDir, { force: true, recursive: true });
   }
+});
+
+test("Blob reserves a pending PDF once with an expiring marker", async () => {
+  const { client, calls } = createFakeBlobClient();
+  const storage = createBlobStorageService({
+    client,
+    env: { BLOB_READ_WRITE_TOKEN: "test" },
+  });
+  assert.ok(storage.claimObject);
+  assert.equal(await storage.claimObject("uploads/u/doc.pdf.consumed"), true);
+  assert.equal(await storage.claimObject("uploads/u/doc.pdf.consumed"), false);
+  assert.equal(
+    (
+      calls.find(({ method }) => method === "put")!.args[2] as {
+        ttlDays?: number;
+      }
+    ).ttlDays,
+    1,
+  );
+});
+
+test("Blob releases only its generation using conditional deletion", async () => {
+  const { client, calls } = createFakeBlobClient();
+  const store = createBlobStorageService({ client, env: connectedEnv });
+  await store.claimObject!(KEY, "current");
+  await store.releaseClaim!(KEY, "retired");
+  assert.equal(calls.filter((call) => call.method === "del").length, 0);
+  await store.releaseClaim!(KEY, "current");
+  assert.deepEqual(calls.at(-1)?.args, [
+    KEY,
+    { ifMatch: '"etag"', abortSignal: undefined },
+  ]);
 });

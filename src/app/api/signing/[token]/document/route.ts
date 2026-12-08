@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { buildContentDisposition } from "@/lib/services/storage";
 import { getDb } from "@/lib/db/connection";
 import {
   verificationRequiredResponse,
@@ -7,6 +8,7 @@ import {
 } from "@/lib/signing-route";
 import {
   SigningAccessError,
+  SigningMutationError,
   SigningVerificationRequiredError,
   getSigningDocumentForToken,
 } from "@/lib/signing";
@@ -43,6 +45,7 @@ export async function GET(
   try {
     const documentObject = await getSigningDocumentForToken(token, {
       database: getDb(),
+      documentId: new URL(request.url).searchParams.get("documentId"),
       requestHeaders: request.headers,
       requestMeta: {
         ipAddress: getClientIpAddress(request.headers),
@@ -57,11 +60,12 @@ export async function GET(
         "cache-control": "private, no-store",
         // ?download=1 saves the file instead of showing it, for the
         // signer's own copy before signing.
-        "content-disposition": `${
+        "content-disposition": buildContentDisposition(
+          documentObject.filename,
           new URL(request.url).searchParams.get("download") === "1"
             ? "attachment"
-            : "inline"
-        }; filename="document.pdf"`,
+            : "inline",
+        ),
         "content-length": String(
           documentObject.contentLength ?? documentObject.body.length,
         ),
@@ -74,6 +78,14 @@ export async function GET(
       return verificationRequiredResponse(error);
     }
 
+    if (error instanceof SigningMutationError)
+      return NextResponse.json(
+        { error: error.message },
+        {
+          headers: { "cache-control": "private, no-store" },
+          status: error.statusCode,
+        },
+      );
     if (error instanceof SigningAccessError) {
       return NextResponse.json(
         {

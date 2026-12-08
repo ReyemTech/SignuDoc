@@ -1,4 +1,5 @@
 import { UploadShell } from "@/components/envelopes/upload-shell";
+import { isMultiDocumentEnvelopesEnabled } from "@/lib/multi-document-config";
 import { getAuthSession } from "@/lib/auth/server";
 import { supportsDirectUploads } from "@/lib/services/storage";
 import { buildPendingUploadPrefix } from "@/lib/services/storage-keys";
@@ -10,6 +11,7 @@ export default async function NewEnvelopePage() {
 
   return (
     <UploadShell
+      multiple={isMultiDocumentEnvelopesEnabled()}
       directUploadPrefix={
         session ? buildPendingUploadPrefix(session.user.id) : null
       }

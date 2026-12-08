@@ -92,6 +92,12 @@ function assertImportRequest(input: {
   maxSizeBytes: number;
   sizeBytes: number;
 }): void {
+  if (input.filename.length > 255 || input.filename.includes("\u0000")) {
+    throw new DocumentImportError(
+      "invalid_type",
+      "Choose a PDF filename up to 255 characters without NUL characters.",
+    );
+  }
   if (!input.filename.toLowerCase().endsWith(".pdf")) {
     throw new DocumentImportError("invalid_type");
   }
@@ -187,6 +193,8 @@ async function parsePdfDocument(
     throw new DocumentImportError("unsupported_variant");
   }
 
+  if (document.getPageCount() === 0)
+    throw new DocumentImportError("unreadable_pdf");
   if (document.getPageCount() > MAX_PDF_PAGES) {
     throw new DocumentImportError("too_many_pages");
   }
