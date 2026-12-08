@@ -32,7 +32,11 @@ import {
   createStorageService,
   type StorageService,
 } from "../services/storage.ts";
-import { getRecipientCertificateKey } from "../services/storage-keys.ts";
+import { RETENTION_ADVISORY_LOCK_ID } from "../retention-job.ts";
+import {
+  buildFinalizationKeys,
+  getRecipientCertificateKey,
+} from "../services/storage-keys.ts";
 import { issueSigningLink } from "../services/signing-links.ts";
 import { submitSigningForToken } from "../signing.ts";
 import { finalizationPayload } from "./finalization-payload.ts";
@@ -851,6 +855,126 @@ test("a lost synchronous commit acknowledgment retains the accepted drawn signat
     Buffer.from((await storage.getObject(row.image_key)).body),
     Buffer.from(png, "base64"),
   );
+});
+
+test("cleanup migration drains a legacy sweeper that already read a reusable output before signing retries", async (t) => {
+  process.env.DURABLE_JOBS_ENABLED = "false";
+  t.after(() => {
+    process.env.DURABLE_JOBS_ENABLED = "true";
+  });
+  const f = await fixture();
+  const names = buildFinalizationKeys(f);
+  const schema = "cutover_" + randomUUID().replaceAll("-", "");
+  const legacyQueue = schema + ".pending_file_deletions";
+  const guardedQueue = schema + ".pending_finalization_output_deletions";
+  const migration = await readFile(
+    new URL(
+      "../../../db/migrations/20261207152000_guarded_finalization_output_cleanup.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const jobLock = await database.connect(); // The job holds its lock on a dedicated connection.
+  const migrator = await database.connect();
+  const sweeper = await database.connect(); // Actual cleanup queries go through the pool.
+  let migrating: Promise<unknown> | undefined;
+  try {
+    await database.query(`create schema ${schema}`);
+    await database.query(
+      `create view ${schema}.envelopes as select * from public.envelopes`,
+    );
+    await database.query(
+      `create table ${legacyQueue} (like public.pending_file_deletions including all)`,
+    );
+    for (const key of [names.signedPdf, names.certificate]) {
+      keys.add(key);
+      await storage.putObject({
+        key,
+        body: Buffer.from("abandoned output"),
+        contentType: "application/pdf",
+      });
+      await database.query(
+        `insert into ${legacyQueue}(storage_key,envelope_id,queued_at) values ($1,$2,0)`,
+        [key, f.envelopeId],
+      );
+    }
+    await jobLock.query("begin");
+    const lock = await jobLock.query(
+      "select pg_try_advisory_xact_lock($1) as locked",
+      [RETENTION_ADVISORY_LOCK_ID],
+    );
+    assert.equal(lock.rows[0].locked, true);
+    const selected = (
+      await sweeper.query(
+        `select storage_key from ${legacyQueue} order by storage_key desc limit 1`,
+      )
+    ).rows[0].storage_key;
+    assert.equal(selected, names.signedPdf);
+    await migrator.query("begin");
+    migrating = migrator.query(migration.replaceAll("public.", schema + "."));
+    await waitUntilBlockedBy(database, jobLock);
+
+    // The migrator must wait before taking table locks the finishing sweep needs.
+    await storage.deleteObject(selected);
+    await sweeper.query("begin");
+    await sweeper.query("set local lock_timeout = '2s'");
+    await sweeper.query(`delete from ${legacyQueue} where storage_key=$1`, [
+      selected,
+    ]);
+    await sweeper.query("commit");
+    await jobLock.query("rollback");
+    await migrating;
+    const duringMigration = await jobLock.query(
+      "select pg_try_advisory_xact_lock($1) as locked",
+      [RETENTION_ADVISORY_LOCK_ID],
+    );
+    assert.equal(duringMigration.rows[0].locked, false);
+    await migrator.query("commit");
+    assert.deepEqual(
+      (await database.query(`select storage_key from ${guardedQueue}`)).rows,
+      [{ storage_key: names.certificate }],
+    );
+    assert.equal(
+      (await database.query(`select storage_key from ${legacyQueue}`)).rowCount,
+      0,
+    );
+
+    await submitSigningForToken(f.token, f.submission, {
+      database,
+      verifiedMethods: ["account"],
+      verifyPassword: async () => true,
+    });
+    for (const key of await listEnvelopeStorageKeys(f.envelopeId, database))
+      keys.add(key);
+    // The upgraded worker sees the rescued certificate, now published by the retry.
+    await sweeper.query("begin");
+    await sweeper.query(`set local search_path to ${schema},public`);
+    assert.equal(await deletePendingFiles(sweeper, storage), 1);
+    await sweeper.query("commit");
+    const live = (
+      await database.query(
+        "select status,signed_pdf_sha256,evidence_sha256,recipient_evidence_sha256 from envelopes where id=$1",
+        [f.envelopeId],
+      )
+    ).rows[0];
+    assert.equal(live.status, "completed");
+    for (const [key, digest] of [
+      [names.signedPdf, live.signed_pdf_sha256],
+      [names.certificate, live.evidence_sha256],
+      [names.recipientCertificate, live.recipient_evidence_sha256],
+    ]) {
+      assert.equal(sha256Hex((await storage.getObject(key)).body), digest);
+    }
+  } finally {
+    await sweeper.query("rollback");
+    await jobLock.query("rollback");
+    await migrating?.catch(() => undefined);
+    await migrator.query("rollback");
+    sweeper.release();
+    migrator.release();
+    jobLock.release();
+    await database.query(`drop schema if exists ${schema} cascade`);
+  }
 });
 
 test("legacy cleanup cannot see reusable outputs after synchronous rollback or a lost retry acknowledgment", async (t) => {

@@ -1,3 +1,8 @@
+-- RETENTION_ADVISORY_LOCK_ID in src/lib/retention-job.ts. A legacy sweep may
+-- already hold reusable names in memory. Drain it before taking any table locks
+-- it needs to finish; keep new sweeps out until the guarded queue is committed.
+select pg_advisory_xact_lock(746108323::bigint);
+
 -- Old retention workers delete anything they can see in pending_file_deletions.
 -- Synchronous signing reuses the same final and certificate names on retry.
 create table public.pending_finalization_output_deletions (
