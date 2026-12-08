@@ -58,9 +58,8 @@ const tokenStateCopy: Record<
       "You already signed or approved this document. No further action is needed.",
   },
   completed: {
-    title: "This envelope has been completed",
-    description:
-      "Everyone has completed their part. No further action is needed.",
+    title: "The envelope is complete",
+    description: "No further action is needed.",
   },
   voided: {
     title: "This envelope has been voided",

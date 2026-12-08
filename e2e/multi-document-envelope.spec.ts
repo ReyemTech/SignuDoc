@@ -374,8 +374,9 @@ test("signer reviews all PDFs but only completes assigned fields", async ({
   if (e2eRecoveryEnabled) await drainRecovery();
   await page.goto(reviewUrl);
   await expect(
-    page.getByText(
-      "Everyone has completed their part. No further action is needed.",
-    ),
+    page.getByRole("heading", {
+      name: "The envelope is complete",
+      exact: true,
+    }),
   ).toBeVisible();
 });
