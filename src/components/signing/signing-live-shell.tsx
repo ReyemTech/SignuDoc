@@ -877,15 +877,14 @@ export function SigningLiveShell({
   function goToNextRequiredField() {
     if (nextFieldTargets.length === 0) return;
 
-    const currentIndex = orderedActionFields.findIndex(
+    // Cycle through the fields that currently block completion. This also
+    // keeps invalid optional number fields reachable after required fields.
+    const currentIndex = nextFieldTargets.findIndex(
       (field) => field.id === lastFocusedFieldIdRef.current,
     );
-    const nextField =
-      nextFieldTargets.find(
-        (field) =>
-          orderedActionFields.findIndex((ordered) => ordered.id === field.id) >
-          currentIndex,
-      ) ?? nextFieldTargets[0];
+    const nextIndex =
+      currentIndex === -1 ? 0 : (currentIndex + 1) % nextFieldTargets.length;
+    const nextField = nextFieldTargets[nextIndex];
 
     if (!nextField) return;
 
