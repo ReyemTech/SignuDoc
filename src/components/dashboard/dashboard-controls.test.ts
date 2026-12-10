@@ -23,7 +23,8 @@ registerHooks({
         }
       }
     }
-    if (specifier === "next/link") specifier = "next/link.js";
+    if (specifier === "next/link" || specifier === "next/navigation")
+      specifier += ".js";
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
@@ -135,4 +136,111 @@ test("an empty status bucket offers reset filters instead of a first-run state",
   assert.match(html, /No documents match your search/);
   assert.match(html, /Reset filters/);
   assert.doesNotMatch(html, /No documents yet/);
+});
+
+const viewerFolder = {
+  id: "f781f697-d970-44f8-9a85-aed4f368df73",
+  name: "Contracts",
+};
+const viewerTag = {
+  id: "537ef461-918e-4b93-9f89-004813b3497e",
+  name: "Urgent",
+};
+const otherTag = {
+  id: "751d5e4b-8c93-46ed-8891-412140433bd7",
+  name: "Follow up",
+};
+
+test("folder and tag filters offer only the choices available to the viewer", () => {
+  const html = renderToStaticMarkup(
+    createElement(DashboardShell, {
+      filter: "all",
+      folders: [viewerFolder],
+      tags: [viewerTag, otherTag],
+    }),
+  );
+  assert.match(
+    html,
+    /Folder<select[^>]*>.*<option value=""[^>]*>All folders<\/option>.*<option value="unfiled">Unfiled<\/option>.*>Contracts<\/option><\/select>/,
+  );
+  assert.match(
+    html,
+    /Tag<select[^>]*>.*<option value=""[^>]*>All tags<\/option>.*>Urgent<\/option>.*>Follow up<\/option><\/select>/,
+  );
+});
+
+test("search and scope links retain the selected private folder and tag", () => {
+  const html = renderToStaticMarkup(
+    createElement(DashboardShell, {
+      filter: "scheduled-deletion",
+      initialSearch: "signed lease",
+      folderId: viewerFolder.id,
+      tagId: viewerTag.id,
+      view: "team",
+      views: ["mine", "team"],
+      folders: [viewerFolder],
+      tags: [viewerTag],
+    }),
+  );
+  assert.match(html, /<input[^>]*name="filter"[^>]*value="scheduled-deletion"/);
+  assert.match(
+    html,
+    new RegExp(`<input[^>]*name="folder"[^>]*value="${viewerFolder.id}"`),
+  );
+  assert.match(
+    html,
+    new RegExp(`<input[^>]*name="tag"[^>]*value="${viewerTag.id}"`),
+  );
+  assert.match(
+    html,
+    new RegExp(
+      `href="/dashboard\\?q=signed\\+lease&amp;filter=scheduled-deletion&amp;folder=${viewerFolder.id}&amp;tag=${viewerTag.id}"`,
+    ),
+  );
+});
+
+test("an envelope card displays its assigned private labels and offers an Organize action", () => {
+  const html = renderToStaticMarkup(
+    createElement(DashboardShell, {
+      filter: "all",
+      folders: [viewerFolder],
+      tags: [viewerTag, otherTag],
+      envelopes: [
+        {
+          id: "filed",
+          title: "Stored agreement",
+          status: "sent",
+          statusLabel: "Sent",
+          contextLine: "Out for signature",
+          createdAtLabel: "Dec 10, 2026",
+          organization: { folder: viewerFolder, tags: [viewerTag] },
+          searchableEmails: [],
+        },
+      ],
+    }),
+  );
+  const card = html.match(/<li[^>]*>.*?<\/li>/)?.[0];
+  assert.ok(card);
+  assert.match(card, />Contracts<\/span>/);
+  assert.match(card, />Urgent<\/span>/);
+  assert.doesNotMatch(card, /Follow up/);
+  assert.match(
+    card,
+    /<button[^>]*aria-haspopup="dialog"[^>]*>Organize<\/button>/,
+  );
+});
+
+test("users with no envelopes can manage retained labels from the empty dashboard", () => {
+  const html = renderToStaticMarkup(
+    createElement(DashboardShell, {
+      filter: "all",
+      folders: [viewerFolder],
+      initialState: "empty",
+    }),
+  );
+  assert.match(html, /No documents yet/);
+  assert.match(
+    html,
+    /<button[^>]*aria-haspopup="dialog"[^>]*>Manage folders and tags<\/button>/,
+  );
 });

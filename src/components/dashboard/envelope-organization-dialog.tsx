@@ -1,0 +1,370 @@
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useId, useState, type FormEvent } from "react";
+
+import { ShellButton } from "@/components/shared/form-shell";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import type {
+  PersonalEnvelopeFolder,
+  PersonalEnvelopeTag,
+} from "@/lib/envelope-organization";
+import type { DashboardEnvelopeListItem } from "@/lib/envelopes";
+
+type Kind = "folder" | "tag";
+type Label = PersonalEnvelopeFolder | PersonalEnvelopeTag;
+type LabelEdit = { kind: Kind } & (
+  | { action: "Create"; label?: never }
+  | { action: "Rename" | "Delete"; label: Label }
+);
+
+type EnvelopeOrganizationDialogProps = {
+  envelope?: DashboardEnvelopeListItem;
+  folders: readonly PersonalEnvelopeFolder[];
+  tags: readonly PersonalEnvelopeTag[];
+  onClose: () => void;
+};
+
+const labelsEndpoint = "/api/envelope-organization";
+const maxAssignedTags = 20;
+const fallbackError = "Unable to save your changes. Please try again.";
+
+async function sendChange(
+  url: string,
+  method: "POST" | "PATCH" | "DELETE",
+  data?: object,
+) {
+  const response = await fetch(url, {
+    method,
+    ...(data && {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(data),
+    }),
+  });
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as {
+      error?: string;
+    } | null;
+    throw new Error(payload?.error ?? fallbackError);
+  }
+  return response;
+}
+
+export function EnvelopeOrganizationDialog({
+  envelope,
+  folders,
+  onClose,
+  tags,
+}: EnvelopeOrganizationDialogProps) {
+  const router = useRouter();
+  const assignmentFormId = useId();
+  const [labels, setLabels] = useState<Record<Kind, readonly Label[]>>({
+    folder: folders,
+    tag: tags,
+  });
+  const [folderId, setFolderId] = useState(
+    envelope?.organization.folder?.id ?? "",
+  );
+  const [tagIds, setTagIds] = useState(
+    () => envelope?.organization.tags.map((tag) => tag.id) ?? [],
+  );
+  const [edit, setEdit] = useState<LabelEdit | null>(null);
+  const [name, setName] = useState("");
+  const [isSaving, setIsSaving] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
+
+  function startEdit(next: LabelEdit | null) {
+    setEdit(next);
+    setName(next?.label?.name ?? "");
+    setErrorMessage("");
+  }
+
+  async function save(change: () => Promise<void>) {
+    if (isSaving) return;
+    setIsSaving(true);
+    setErrorMessage("");
+    try {
+      await change();
+      router.refresh();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : fallbackError);
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  function saveAssignment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!envelope) return;
+    void save(async () => {
+      await sendChange(
+        `/api/envelopes/${encodeURIComponent(envelope.id)}/organization`,
+        "PATCH",
+        { folderId: folderId || null, tagIds },
+      );
+      onClose();
+    });
+  }
+
+  function saveLabel(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!edit) return;
+    const { action, kind, label } = edit;
+
+    void save(async () => {
+      const endpoint = label
+        ? `${labelsEndpoint}/${kind}/${label.id}`
+        : labelsEndpoint;
+      if (action === "Delete") {
+        await sendChange(endpoint, "DELETE");
+        setLabels((current) => ({
+          ...current,
+          [kind]: current[kind].filter(({ id }) => id !== label.id),
+        }));
+        if (kind === "folder" && folderId === label.id) setFolderId("");
+        if (kind === "tag")
+          setTagIds((current) => current.filter((id) => id !== label.id));
+      } else {
+        const response =
+          action === "Create"
+            ? await sendChange(endpoint, "POST", { kind, name })
+            : await sendChange(endpoint, "PATCH", { name });
+        const saved = (await response.json()) as Label;
+        setLabels((current) => ({
+          ...current,
+          [kind]: [
+            ...current[kind].filter(({ id }) => id !== saved.id),
+            saved,
+          ].sort((a, b) => a.name.localeCompare(b.name)),
+        }));
+      }
+
+      startEdit(null);
+    });
+  }
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !isSaving) onClose();
+      }}
+    >
+      <DialogContent
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl"
+        showCloseButton={false}
+      >
+        <DialogHeader>
+          <DialogTitle>
+            {envelope ? "Organize envelope" : "Manage folders and tags"}
+          </DialogTitle>
+          <DialogDescription>
+            Folders and tags are visible only to you.
+          </DialogDescription>
+        </DialogHeader>
+
+        {envelope ? (
+          <form
+            className="space-y-4"
+            id={assignmentFormId}
+            onSubmit={saveAssignment}
+          >
+            <p className="font-semibold text-(--fg)">{envelope.title}</p>
+            <fieldset
+              className="space-y-4"
+              disabled={isSaving || edit !== null}
+            >
+              <label className="grid gap-1.5 font-semibold">
+                Folder
+                <select
+                  className="field-input"
+                  onChange={(event) => setFolderId(event.target.value)}
+                  value={folderId}
+                >
+                  <option value="">Unfiled</option>
+                  {labels.folder.map((folder) => (
+                    <option key={folder.id} value={folder.id}>
+                      {folder.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <fieldset className="grid gap-2">
+                <legend className="mb-2 font-semibold">Tags</legend>
+                {labels.tag.length === 0 ? (
+                  <p className="text-(--secondary)">No tags yet.</p>
+                ) : null}
+                <div className="grid max-h-40 gap-2 overflow-y-auto">
+                  {labels.tag.map((tag) => {
+                    const selected = tagIds.includes(tag.id);
+                    return (
+                      <label className="flex items-center gap-2" key={tag.id}>
+                        <input
+                          checked={selected}
+                          disabled={
+                            !selected && tagIds.length >= maxAssignedTags
+                          }
+                          onChange={(event) => {
+                            const checked = event.target.checked;
+                            setTagIds((current) =>
+                              checked
+                                ? [...current, tag.id]
+                                : current.filter((id) => id !== tag.id),
+                            );
+                          }}
+                          type="checkbox"
+                        />
+                        <span>{tag.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                {tagIds.length >= maxAssignedTags ? (
+                  <p className="text-(--secondary)">
+                    An envelope can have up to 20 tags.
+                  </p>
+                ) : null}
+              </fieldset>
+            </fieldset>
+          </form>
+        ) : null}
+
+        <fieldset className="grid gap-3" disabled={isSaving || edit !== null}>
+          {envelope ? (
+            <legend className="mb-2 font-semibold">Manage labels</legend>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            {(["folder", "tag"] as const).map((kind) => (
+              <Button
+                key={kind}
+                onClick={() => startEdit({ action: "Create", kind })}
+                type="button"
+                variant="outline"
+              >
+                New {kind}
+              </Button>
+            ))}
+          </div>
+          {(["folder", "tag"] as const).map((kind) =>
+            labels[kind].length > 0 ? (
+              <details key={kind} open={!envelope || undefined}>
+                <summary className="cursor-pointer font-semibold">
+                  {kind === "folder" ? "Folders" : "Tags"}
+                </summary>
+                <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+                  {labels[kind].map((label) => (
+                    <li
+                      className="flex flex-wrap items-center gap-2"
+                      key={label.id}
+                    >
+                      <span className="min-w-0 flex-1">{label.name}</span>
+                      <Button
+                        aria-label={`Rename ${label.name}`}
+                        onClick={() =>
+                          startEdit({ action: "Rename", kind, label })
+                        }
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
+                        Rename
+                      </Button>
+                      <Button
+                        aria-label={`Delete ${label.name}`}
+                        onClick={() =>
+                          startEdit({ action: "Delete", kind, label })
+                        }
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
+                        Delete
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            ) : null,
+          )}
+        </fieldset>
+
+        {edit ? (
+          <form
+            className="well space-y-3 p-4"
+            key={edit.kind}
+            onSubmit={saveLabel}
+          >
+            {edit.action === "Delete" ? (
+              <p>Delete {edit.label.name} and remove it from your envelopes?</p>
+            ) : (
+              <label className="grid gap-1.5 font-semibold">
+                Name
+                <input
+                  autoFocus
+                  className="field-input"
+                  disabled={isSaving}
+                  onChange={(event) => setName(event.target.value)}
+                  required
+                  type="text"
+                  value={name}
+                />
+              </label>
+            )}
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button
+                disabled={isSaving}
+                onClick={() => startEdit(null)}
+                type="button"
+                variant="ghost"
+              >
+                Cancel
+              </Button>
+              <Button
+                disabled={
+                  isSaving || (edit.action !== "Delete" && !name.trim())
+                }
+                type="submit"
+                variant={edit.action === "Delete" ? "destructive" : "default"}
+              >
+                {edit.action} {edit.kind}
+              </Button>
+            </div>
+          </form>
+        ) : null}
+
+        {errorMessage ? (
+          <p className="notice notice-danger" role="alert">
+            {errorMessage}
+          </p>
+        ) : null}
+
+        <DialogFooter>
+          <ShellButton
+            disabled={isSaving}
+            onClick={onClose}
+            variant="secondary"
+          >
+            {envelope ? "Cancel" : "Close"}
+          </ShellButton>
+          {envelope ? (
+            <Button
+              disabled={isSaving || edit !== null}
+              form={assignmentFormId}
+              type="submit"
+            >
+              Save organization
+            </Button>
+          ) : null}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

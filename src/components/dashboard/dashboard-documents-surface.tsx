@@ -3,7 +3,15 @@ import Link from "next/link";
 import type { ChangeEventHandler, ReactNode } from "react";
 
 import { cn } from "@/lib/cn";
-import type { DashboardEnvelopeFilter } from "@/lib/schemas/envelope";
+import type {
+  DashboardEnvelopeFilter,
+  EnvelopeListFilters,
+} from "@/lib/schemas/envelope";
+import type {
+  PersonalEnvelopeFolder,
+  PersonalEnvelopeTag,
+} from "@/lib/envelope-organization";
+import { Button } from "@/components/ui/button";
 import type { DashboardEnvelopeListItem } from "@/lib/envelopes";
 import {
   DocumentThumbnail,
@@ -89,29 +97,40 @@ type DashboardDocumentsHeaderProps = {
   view?: DashboardView;
   /** The views this person can choose from. */
   views?: readonly DashboardView[];
+  viewHref?: (view: DashboardView) => string;
 };
 
-type DashboardDocumentsPanelProps = {
+type DashboardDocumentsPanelProps = Pick<
+  EnvelopeListFilters,
+  "folderId" | "tagId"
+> & {
   envelopes: readonly DashboardEnvelopeListItem[];
   /** Static landing preview compatibility; the dashboard uses envelopes directly. */
   filteredEnvelopes?: readonly DashboardEnvelopeListItem[];
   filter?: DashboardEnvelopeFilter;
+  folders?: readonly PersonalEnvelopeFolder[];
   initialState?: DashboardShellState;
   interactive?: boolean;
   isError?: boolean;
+  manageOrganizationAction?: ReactNode;
   onFilterChange?: (filter: DashboardEnvelopeFilter) => void;
+  onFolderChange?: (folderId: EnvelopeListFilters["folderId"]) => void;
+  onOrganize?: (envelope: DashboardEnvelopeListItem) => void;
   onReset?: () => void;
   onRetry?: () => void;
   onSearchChange?: ChangeEventHandler<HTMLInputElement>;
+  onTagChange?: (tagId: EnvelopeListFilters["tagId"]) => void;
   pagination?: DashboardPagination;
   searchValue: string;
   selectedFilter?: DashboardFilter;
+  tags?: readonly PersonalEnvelopeTag[];
   view?: DashboardView;
 };
 
 type EnvelopeGridProps = {
   envelopes: readonly DashboardEnvelopeListItem[];
   interactive: boolean;
+  onOrganize?: DashboardDocumentsPanelProps["onOrganize"];
 };
 
 type NoResultsStateProps = {
@@ -128,6 +147,7 @@ export function DashboardDocumentsHeader({
   interactive = true,
   view,
   views = [],
+  viewHref = dashboardViewHref,
 }: DashboardDocumentsHeaderProps) {
   const label = (
     <>
@@ -172,7 +192,7 @@ export function DashboardDocumentsHeader({
               aria-current={view === option ? "page" : undefined}
               className="segmented-item"
               data-active={view === option}
-              href={dashboardViewHref(option)}
+              href={viewHref(option)}
               key={option}
             >
               {viewLabels[option]}
@@ -188,16 +208,24 @@ export function DashboardDocumentsPanel({
   envelopes,
   filteredEnvelopes,
   filter = "all",
+  folderId,
+  folders = [],
   initialState = "default",
   interactive = true,
   isError = false,
+  manageOrganizationAction,
   onFilterChange,
+  onFolderChange,
+  onOrganize,
   onReset,
   onRetry,
   onSearchChange,
+  onTagChange,
   pagination,
   searchValue,
   selectedFilter,
+  tagId,
+  tags = [],
   view,
 }: DashboardDocumentsPanelProps) {
   const visibleEnvelopes = interactive
@@ -254,6 +282,12 @@ export function DashboardDocumentsPanel({
           {interactive && filter !== "all" ? (
             <input name="filter" type="hidden" value={filter} />
           ) : null}
+          {interactive && folderId ? (
+            <input name="folder" type="hidden" value={folderId} />
+          ) : null}
+          {interactive && tagId ? (
+            <input name="tag" type="hidden" value={tagId} />
+          ) : null}
           {view && view !== "mine" ? (
             <input name="view" type="hidden" value={view} />
           ) : null}
@@ -274,12 +308,69 @@ export function DashboardDocumentsPanel({
         </SearchForm>
       </div>
 
+      {interactive && !isError ? (
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="grid min-w-36 max-w-full gap-1 text-xs font-semibold text-(--secondary)">
+            Folder
+            <select
+              className="field-input"
+              onChange={(event) =>
+                onFolderChange?.(event.target.value || undefined)
+              }
+              value={folderId ?? ""}
+            >
+              <option value="">All folders</option>
+              <option value="unfiled">Unfiled</option>
+              {folderId &&
+              folderId !== "unfiled" &&
+              !folders.some((folder) => folder.id === folderId) ? (
+                <option disabled value={folderId}>
+                  Unavailable folder
+                </option>
+              ) : null}
+              {folders.map((folder) => (
+                <option key={folder.id} value={folder.id}>
+                  {folder.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="grid min-w-36 max-w-full gap-1 text-xs font-semibold text-(--secondary)">
+            Tag
+            <select
+              className="field-input"
+              onChange={(event) =>
+                onTagChange?.(event.target.value || undefined)
+              }
+              value={tagId ?? ""}
+            >
+              <option value="">All tags</option>
+              {tagId && !tags.some((tag) => tag.id === tagId) ? (
+                <option disabled value={tagId}>
+                  Unavailable tag
+                </option>
+              ) : null}
+              {tags.map((tag) => (
+                <option key={tag.id} value={tag.id}>
+                  {tag.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          {manageOrganizationAction}
+        </div>
+      ) : null}
+
       {isError ? (
         <ErrorBanner interactive={interactive} onRetry={onRetry} />
       ) : null}
 
       {visibleEnvelopes.length > 0 ? (
-        <EnvelopeGrid envelopes={visibleEnvelopes} interactive={interactive} />
+        <EnvelopeGrid
+          envelopes={visibleEnvelopes}
+          interactive={interactive}
+          onOrganize={onOrganize}
+        />
       ) : initialState === "archive-empty" ? (
         <ArchiveEmptyState />
       ) : !isError &&
@@ -359,12 +450,20 @@ function ErrorBanner({ interactive, onRetry }: ErrorBannerProps) {
   );
 }
 
-function EnvelopeGrid({ envelopes, interactive }: EnvelopeGridProps) {
+function EnvelopeGrid({
+  envelopes,
+  interactive,
+  onOrganize,
+}: EnvelopeGridProps) {
   return (
     <ul className="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-4">
       {envelopes.map((envelope) => (
         <li className="min-w-0" key={envelope.id}>
-          <EnvelopeCard envelope={envelope} interactive={interactive} />
+          <EnvelopeCard
+            envelope={envelope}
+            interactive={interactive}
+            onOrganize={onOrganize}
+          />
         </li>
       ))}
       <li className="min-w-0">
@@ -377,10 +476,13 @@ function EnvelopeGrid({ envelopes, interactive }: EnvelopeGridProps) {
 function EnvelopeCard({
   envelope,
   interactive,
+  onOrganize,
 }: {
   envelope: DashboardEnvelopeListItem;
   interactive: boolean;
+  onOrganize?: DashboardDocumentsPanelProps["onOrganize"];
 }) {
+  const { folder, tags } = envelope.organization;
   const content = (
     <>
       <span className="flex h-52 items-center justify-center rounded-2xl bg-(--surface) p-3.5 transition group-hover:bg-[#f0f0f6]">
@@ -432,25 +534,62 @@ function EnvelopeCard({
           {envelope.createdAtLabel}
         </span>
       </span>
+
+      {folder || tags.length ? (
+        <span
+          className="flex flex-wrap gap-1.5 px-1"
+          role="group"
+          aria-label="Your folder and tags"
+        >
+          {folder ? (
+            <span className="pill pill-accent max-w-full truncate">
+              {folder.name}
+            </span>
+          ) : null}
+          {tags.map((tag) => (
+            <span
+              className="pill pill-neutral max-w-full truncate"
+              key={tag.id}
+            >
+              {tag.name}
+            </span>
+          ))}
+        </span>
+      ) : null}
     </>
   );
-  const className =
-    "group panel flex h-full flex-col gap-3.5 rounded-[1.25rem] p-3.5";
+  const className = "panel flex h-full flex-col rounded-[1.25rem] p-3.5";
 
   if (!interactive) {
-    return <div className={className}>{content}</div>;
+    return <div className={cn(className, "group gap-3.5")}>{content}</div>;
   }
 
   return (
-    <Link
+    <div
       className={cn(
         className,
-        "transition hover:-translate-y-0.5 hover:shadow-(--shadow-lift)",
+        "gap-2.5 transition hover:-translate-y-0.5 hover:shadow-(--shadow-lift)",
       )}
-      href={`/envelopes/${envelope.id}`}
     >
-      {content}
-    </Link>
+      <Link
+        className="group flex grow flex-col gap-3.5 rounded-2xl"
+        href={`/envelopes/${envelope.id}`}
+      >
+        {content}
+      </Link>
+      {onOrganize ? (
+        <Button
+          aria-haspopup="dialog"
+          className="self-start"
+          onClick={() => onOrganize(envelope)}
+          size="sm"
+          type="button"
+          variant="ghost"
+        >
+          Organize
+        </Button>
+      ) : null}
+    </div>
   );
 }
 
