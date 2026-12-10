@@ -1,7 +1,7 @@
 "use client";
 
 import { PlusIcon } from "lucide-react";
-import { useOptimistic, useState, type ChangeEvent } from "react";
+import { useOptimistic, useRef, useState, type ChangeEvent } from "react";
 
 import { dashboardFilterHref } from "@/lib/dashboard-filter";
 import {
@@ -62,6 +62,7 @@ export function DashboardShell({
   const [organizationTarget, setOrganizationTarget] = useState<
     DashboardEnvelopeListItem | "manage" | null
   >(null);
+  const manageOrganizationButtonRef = useRef<HTMLButtonElement>(null);
   const [visibleEnvelopes, applySavedOrganization] = useOptimistic(
     envelopes,
     (
@@ -84,6 +85,7 @@ export function DashboardShell({
     <Button
       aria-haspopup="dialog"
       onClick={() => setOrganizationTarget("manage")}
+      ref={manageOrganizationButtonRef}
       type="button"
       variant="ghost"
     >
@@ -117,6 +119,17 @@ export function DashboardShell({
 
   function handleRetry() {
     window.location.reload();
+  }
+
+  function getAssignmentReturnFocus({
+    folder,
+    tags,
+  }: DashboardEnvelopeListItem["organization"]) {
+    const leavesFolder = folderId && folderId !== (folder?.id ?? "unfiled");
+    const leavesTag = tagId && !tags.some((tag) => tag.id === tagId);
+    return leavesFolder || leavesTag
+      ? manageOrganizationButtonRef.current
+      : null;
   }
 
   return (
@@ -166,6 +179,7 @@ export function DashboardShell({
           envelope={
             organizationTarget === "manage" ? undefined : organizationTarget
           }
+          getAssignmentReturnFocus={getAssignmentReturnFocus}
           labels={visibleLabels}
           onAssignmentSaved={applySavedOrganization}
           onClose={() => setOrganizationTarget(null)}

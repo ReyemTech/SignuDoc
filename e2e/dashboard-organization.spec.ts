@@ -329,6 +329,53 @@ test("teammates can independently organize the same envelope without changing it
   }
 });
 
+test("saving organization returns focus to the dashboard when the opener disappears", async ({
+  page,
+}) => {
+  const database = new pg.Client({ connectionString: e2eDatabaseUrl });
+  const userId = randomUUID();
+  const envelopeId = randomUUID();
+  const folderId = randomUUID();
+  const title = "Unfiled lease";
+  const now = Math.floor(Date.now() / 1000);
+
+  await database.connect();
+  try {
+    await startSignInWindowAfresh(database);
+    await signIn(database, page.request, userId);
+    await database.query(
+      `insert into envelopes (id, user_id, title, status, source_pdf_key, source_pdf_filename,
+         source_pdf_size_bytes, page_count, source_pdf_hash, created_at, updated_at)
+       values ($1, $2, $3, 'draft', $1 || '.pdf', 'lease.pdf', 4, 1, repeat('a', 64), $4, $4)`,
+      [envelopeId, userId, title, now],
+    );
+    await database.query(
+      "insert into personal_envelope_folders (user_id, id, name) values ($1, $2, 'Contracts')",
+      [userId, folderId],
+    );
+
+    await page.goto("/dashboard?folder=unfiled");
+    const card = page
+      .getByRole("listitem")
+      .filter({ has: page.getByRole("heading", { name: title }) });
+    await card.getByRole("button", { name: "Organize" }).click();
+    const dialog = page.getByRole("dialog", { name: "Organize envelope" });
+    await dialog
+      .getByRole("combobox", { name: "Folder", exact: true })
+      .selectOption(folderId);
+    await dialog.getByRole("button", { name: "Save organization" }).click();
+
+    await expect(dialog).toHaveCount(0);
+    await expect(card).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Manage folders and tags" }),
+    ).toBeFocused();
+  } finally {
+    await database.query('delete from public."user" where id = $1', [userId]);
+    await database.end();
+  }
+});
+
 test("the organization API rejects an envelope ID containing a NUL", async ({
   page,
 }) => {
