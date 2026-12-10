@@ -230,23 +230,42 @@ test("teammates can independently organize the same envelope without changing it
       });
     await expect(senderCard).toBeVisible();
 
+    // Seed a second page of matching results, with the shared lease on page 1.
+    await database.query(
+      `with older as (
+         insert into envelopes (id, user_id, title, status, source_pdf_key, source_pdf_filename,
+           source_pdf_size_bytes, page_count, source_pdf_hash, sent_at, expires_at, created_at, updated_at)
+         select $3::text || '-page-' || n, $1, 'Older lease ' || n, 'sent', $3 || '-page-' || n || '.pdf',
+           'lease.pdf', 4, 1, repeat('a', 64), $2::bigint - n, $2 + 86400, $2 - n, $2 - n
+         from generate_series(1, 48) as n
+         returning id
+       )
+       insert into personal_envelope_tag_assignments (user_id, envelope_id, tag_id)
+       select $1, id, $4 from older`,
+      [senderId, now, sentId, selected.get("tag")],
+    );
+
     await folderFilter.selectOption("unfiled");
     await expect(page).toHaveURL(/[?&]folder=unfiled(?:&|$)/);
-    await organize.click();
-    await dialog
-      .locator("summary")
-      .filter({ hasText: /^Tags$/ })
-      .click();
-    await dialog.getByRole("button", { name: "Delete Renewal" }).click();
-    await dialog
+    await page.getByRole("link", { name: "Older", exact: true }).click();
+    await expect(page).toHaveURL(/[?&]page=2(?:&|$)/);
+    await expect(senderCard).toHaveCount(0);
+    await page.getByRole("button", { name: "Manage folders and tags" }).click();
+    const management = page.getByRole("dialog", {
+      name: "Manage folders and tags",
+    });
+    await management.getByRole("button", { name: "Delete Renewal" }).click();
+    await management
       .getByRole("button", { name: "Delete tag", exact: true })
       .click();
-    await expect(dialog.getByRole("checkbox", { name: "Renewal" })).toHaveCount(
-      0,
-    );
-    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(
+      management.getByRole("button", { name: "Delete Renewal" }),
+    ).toHaveCount(0);
+    await management
+      .getByRole("button", { name: "Close", exact: true })
+      .click();
 
-    await expect(dialog).not.toBeVisible();
+    await expect(management).not.toBeVisible();
     await expect
       .poll(() => Object.fromEntries(new URL(page.url()).searchParams))
       .toEqual({ view: "team", q: "lease", filter: "sent", folder: "unfiled" });

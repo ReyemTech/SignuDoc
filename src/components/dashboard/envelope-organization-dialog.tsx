@@ -103,6 +103,7 @@ export function EnvelopeOrganizationDialog({
 
     onClose();
     if (url.search !== previousSearch) {
+      url.searchParams.delete("page");
       router.replace(`/dashboard${url.search}${url.hash}`, { scroll: false });
     } else if (refresh) {
       router.refresh();
