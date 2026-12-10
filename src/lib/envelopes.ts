@@ -2259,6 +2259,8 @@ export type DashboardEnvelopePage = {
   envelopes: DashboardEnvelopeListItem[];
   /** There are older envelopes on the next page. */
   hasMore: boolean;
+  /** At least one envelope exists in this scope, ignoring filters and search. */
+  hasAnyInScope: boolean;
 };
 
 export async function listEnvelopesForUser(
@@ -2326,6 +2328,27 @@ async function listEnvelopes(
     clauses.push(`status = $${String(nextParamIndex)}`);
     values.push(parsedFilters.status);
     nextParamIndex += 1;
+  }
+
+  if (parsedFilters.dashboardFilter) {
+    const activeSchedule = `EXISTS (
+      SELECT 1 FROM scheduled_envelope_deletions
+      WHERE scheduled_envelope_deletions.envelope_id = envelopes.id
+        AND scheduled_envelope_deletions.cancelled_at IS NULL
+    )`;
+
+    if (parsedFilters.dashboardFilter === "scheduled-deletion") {
+      clauses.push(activeSchedule);
+    } else {
+      clauses.push(`NOT ${activeSchedule}`);
+      if (parsedFilters.dashboardFilter === "all") {
+        clauses.push("status <> 'voided'");
+      } else {
+        clauses.push(`status = $${String(nextParamIndex)}`);
+        values.push(parsedFilters.dashboardFilter);
+        nextParamIndex += 1;
+      }
+    }
   }
 
   if (parsedFilters.search) {
@@ -2451,7 +2474,21 @@ async function listEnvelopes(
     };
   });
 
-  return { envelopes: items, hasMore };
+  const hasAnyInScope =
+    rows.length > 0 ||
+    Boolean(
+      (
+        await queryOne<{ hasAnyInScope: boolean }>(
+          database,
+          `SELECT EXISTS (
+        SELECT 1 FROM envelopes WHERE ${envelopeListScopeClause(scope)}
+      ) AS "hasAnyInScope"`,
+          [viewerUserId],
+        )
+      )?.hasAnyInScope,
+    );
+
+  return { envelopes: items, hasMore, hasAnyInScope };
 }
 
 type SenderRow = { email: string; id: string; name: string | null };

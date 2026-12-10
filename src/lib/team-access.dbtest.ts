@@ -31,6 +31,8 @@ import {
   sendDraftEnvelope,
   voidSentEnvelope,
 } from "./envelopes.ts";
+import type { EnvelopeListFilters } from "./schemas/envelope.ts";
+import type { EnvelopeStatus } from "./types/domain.ts";
 import { ReminderMutationError, sendManualEnvelopeNudge } from "./reminders.ts";
 import {
   createStorageService,
@@ -99,7 +101,8 @@ async function createAccount(role: "admin" | "user"): Promise<Account> {
 
 async function createEnvelope(
   ownerId: string,
-  status: "completed" | "draft" | "sent",
+  status: EnvelopeStatus,
+  options: { title?: string; createdAt?: number } = {},
 ): Promise<{ envelopeId: string; signerId: string }> {
   const envelopeId = randomUUID();
   const signerId = randomUUID();
@@ -134,7 +137,7 @@ async function createEnvelope(
     [
       envelopeId,
       ownerId,
-      `Contract ${marker} ${status}`,
+      options.title ?? `Contract ${marker} ${status}`,
       status,
       sourcePdfKey,
       "a".repeat(64),
@@ -143,7 +146,7 @@ async function createEnvelope(
       status === "completed" ? now : null,
       status === "completed" ? signedPdfKey : null,
       // Ahead of anything else in the shared database, so these come first.
-      now + 365 * DAY,
+      options.createdAt ?? now + 365 * DAY,
     ],
   );
   await database.query(
@@ -229,10 +232,14 @@ const lists = {
   team: listTeamEnvelopesForUser,
 };
 
-async function listed(viewer: Account, list: keyof typeof lists) {
+async function listed(
+  viewer: Account,
+  list: keyof typeof lists,
+  filters: Partial<EnvelopeListFilters> = {},
+) {
   const items = await lists[list](
     viewer.id,
-    { limit: 100, search: marker },
+    { limit: 100, search: marker, ...filters },
     database,
   );
 
@@ -578,4 +585,281 @@ test("taking someone off the team takes away what they could see", async () => {
   } finally {
     await addTeamMember(actor, teamId, { email: teammate.email }, database);
   }
+});
+
+// These fixtures catch missing archive predicates, incorrect cancellation/time
+// checks, filtering after LIMIT, and archive predicates bypassing scope privacy.
+async function scheduleForList(
+  envelopeId: string,
+  options: { overdue?: boolean; cancelled?: boolean } = {},
+) {
+  const now = Math.floor(Date.now() / 1000);
+  await database.query(
+    `insert into scheduled_envelope_deletions (
+      envelope_id, requested_by_user_id, requested_by_email, requested_at,
+      delete_after, cancelled_at, cancel_notified_at
+    ) values ($1, $2, $3, $4, $5, $6, NULL)`,
+    [
+      envelopeId,
+      admin.id,
+      admin.email,
+      now - 2 * DAY,
+      now + (options.overdue ? -DAY : DAY),
+      options.cancelled ? now : null,
+    ],
+  );
+}
+
+test("dashboard default and status filters hide voided and actively scheduled envelopes", async () => {
+  const search = randomUUID();
+  const visible = await createEnvelope(owner.id, "completed", {
+    title: search,
+  });
+  const voided = await createEnvelope(owner.id, "voided", { title: search });
+  const scheduled = await createEnvelope(owner.id, "completed", {
+    title: search,
+  });
+  const scheduledVoid = await createEnvelope(owner.id, "voided", {
+    title: search,
+  });
+  await scheduleForList(scheduled.envelopeId);
+  await scheduleForList(scheduledVoid.envelopeId);
+
+  for (const [dashboardFilter, expected] of [
+    ["all", [visible.envelopeId]],
+    ["completed", [visible.envelopeId]],
+    ["voided", [voided.envelopeId]],
+    ["scheduled-deletion", [scheduled.envelopeId, scheduledVoid.envelopeId]],
+  ] as const) {
+    assert.deepEqual(
+      await listed(owner, "mine", { search, dashboardFilter }),
+      sorted(...expected),
+    );
+  }
+  // Existing API callers still see archived envelopes unless they opt in.
+  assert.deepEqual(
+    await listed(owner, "mine", { search }),
+    sorted(
+      visible.envelopeId,
+      voided.envelopeId,
+      scheduled.envelopeId,
+      scheduledVoid.envelopeId,
+    ),
+  );
+});
+
+test("each dashboard status filter excludes active schedules and other statuses", async () => {
+  const search = randomUUID();
+  const visible = new Map<EnvelopeStatus, string>();
+  for (const status of [
+    "draft",
+    "sent",
+    "completed",
+    "declined",
+    "voided",
+  ] as const) {
+    const plain = await createEnvelope(owner.id, status, { title: search });
+    visible.set(status, plain.envelopeId);
+    const scheduled = await createEnvelope(owner.id, status, { title: search });
+    await scheduleForList(scheduled.envelopeId);
+  }
+  for (const dashboardFilter of [
+    "draft",
+    "sent",
+    "completed",
+    "declined",
+    "voided",
+  ] as const) {
+    assert.deepEqual(await listed(owner, "mine", { search, dashboardFilter }), [
+      visible.get(dashboardFilter),
+    ]);
+  }
+  assert.deepEqual(
+    await listed(owner, "mine", { search, dashboardFilter: "all" }),
+    sorted(
+      visible.get("draft")!,
+      visible.get("sent")!,
+      visible.get("completed")!,
+      visible.get("declined")!,
+    ),
+  );
+});
+
+test("scheduled deletion filter includes overdue active requests and excludes cancelled requests awaiting notice", async () => {
+  const search = randomUUID();
+  const future = await createEnvelope(owner.id, "completed", { title: search });
+  const overdue = await createEnvelope(owner.id, "voided", { title: search });
+  const cancelled = await createEnvelope(owner.id, "completed", {
+    title: search,
+  });
+  await scheduleForList(future.envelopeId);
+  await scheduleForList(overdue.envelopeId, { overdue: true });
+  await scheduleForList(cancelled.envelopeId, { cancelled: true });
+  assert.deepEqual(
+    await listed(owner, "mine", {
+      search,
+      dashboardFilter: "scheduled-deletion",
+    }),
+    sorted(future.envelopeId, overdue.envelopeId),
+  );
+  assert.deepEqual(
+    await listed(owner, "mine", { search, dashboardFilter: "all" }),
+    [cancelled.envelopeId],
+  );
+});
+
+test("dashboard filters are applied before pagination and search", async () => {
+  const search = randomUUID();
+  const base = Math.floor(Date.now() / 1000);
+  await createEnvelope(owner.id, "voided", {
+    title: search,
+    createdAt: base + 6,
+  });
+  const first = await createEnvelope(owner.id, "completed", {
+    title: search,
+    createdAt: base + 5,
+  });
+  const hidden = await createEnvelope(owner.id, "completed", {
+    title: search,
+    createdAt: base + 4,
+  });
+  await scheduleForList(hidden.envelopeId);
+  await createEnvelope(owner.id, "completed", {
+    title: "Unrelated title",
+    createdAt: base + 3,
+  });
+  const second = await createEnvelope(owner.id, "completed", {
+    title: search,
+    createdAt: base + 2,
+  });
+  const filters = { dashboardFilter: "all" as const, limit: 1, search };
+  const page1 = await listEnvelopesForUser(
+    owner.id,
+    { ...filters, page: 1 },
+    database,
+  );
+  const page2 = await listEnvelopesForUser(
+    owner.id,
+    { ...filters, page: 2 },
+    database,
+  );
+  assert.deepEqual(
+    page1.envelopes.map((item) => item.id),
+    [first.envelopeId],
+  );
+  assert.equal(page1.hasMore, true);
+  assert.deepEqual(
+    page2.envelopes.map((item) => item.id),
+    [second.envelopeId],
+  );
+  assert.equal(page2.hasMore, false);
+  assert.equal(page1.hasAnyInScope, true);
+  assert.equal(page2.hasAnyInScope, true);
+  const page3 = await listEnvelopesForUser(
+    owner.id,
+    { ...filters, page: 3 },
+    database,
+  );
+  assert.deepEqual(page3.envelopes, []);
+  assert.equal(page3.hasMore, false);
+  assert.equal(page3.hasAnyInScope, true);
+});
+
+test("dashboard archive filters preserve Mine, My team, and Everyone scopes", async () => {
+  const search = randomUUID();
+  const archived = new Map<string, { voided: string; scheduled: string }>();
+  for (const account of [owner, teammate, otherTeam, admin]) {
+    const voided = await createEnvelope(account.id, "voided", {
+      title: search,
+    });
+    const scheduled = await createEnvelope(account.id, "completed", {
+      title: search,
+    });
+    await scheduleForList(scheduled.envelopeId);
+    archived.set(account.id, {
+      voided: voided.envelopeId,
+      scheduled: scheduled.envelopeId,
+    });
+  }
+  const draft = await createEnvelope(teammate.id, "draft", { title: search });
+  // Even a schedule row cannot make another person's draft visible.
+  await scheduleForList(draft.envelopeId);
+  for (const [dashboardFilter, key] of [
+    ["voided", "voided"],
+    ["scheduled-deletion", "scheduled"],
+  ] as const) {
+    const id = (account: Account) => archived.get(account.id)![key];
+    assert.deepEqual(await listed(owner, "mine", { search, dashboardFilter }), [
+      id(owner),
+    ]);
+    assert.deepEqual(
+      await listed(owner, "team", { search, dashboardFilter }),
+      sorted(id(owner), id(teammate)),
+    );
+    assert.deepEqual(
+      await listed(teammate, "team", { search, dashboardFilter }),
+      sorted(
+        id(owner),
+        id(teammate),
+        ...(key === "scheduled" ? [draft.envelopeId] : []),
+      ),
+    );
+    assert.deepEqual(
+      await listed(admin, "all", { search, dashboardFilter }),
+      sorted(id(owner), id(teammate), id(otherTeam), id(admin)),
+    );
+    assert.deepEqual(
+      await listed(outsider, "team", { search, dashboardFilter }),
+      [],
+    );
+  }
+  assert.deepEqual(
+    await listed(owner, "team", { search, dashboardFilter: "all" }),
+    [],
+  );
+});
+
+test("dashboard scope availability ignores filters and search without exposing private drafts", async () => {
+  const archivedOwner = await createAccount("user");
+  await createEnvelope(archivedOwner.id, "voided");
+  const archivePage = await listEnvelopesForUser(
+    archivedOwner.id,
+    { dashboardFilter: "all" },
+    database,
+  );
+  assert.deepEqual(archivePage.envelopes, []);
+  assert.equal(archivePage.hasAnyInScope, true);
+  const unmatched = await listEnvelopesForUser(
+    archivedOwner.id,
+    { dashboardFilter: "completed", search: randomUUID() },
+    database,
+  );
+  assert.deepEqual(unmatched.envelopes, []);
+  assert.equal(unmatched.hasAnyInScope, true);
+
+  const viewer = await createAccount("admin");
+  const draftOwner = await createAccount("user");
+  await createEnvelope(draftOwner.id, "draft");
+  const actor = { email: admin.email, userId: admin.id };
+  const team = await createTeam(actor, { name: randomUUID() }, database);
+  createdTeams.push(team.id);
+  await addTeamMember(actor, team.id, { email: viewer.email }, database);
+  await addTeamMember(actor, team.id, { email: draftOwner.email }, database);
+  for (const list of ["mine", "team"] as const) {
+    const page = await lists[list](
+      viewer.id,
+      { dashboardFilter: "all" },
+      database,
+    );
+    assert.deepEqual(page.envelopes, []);
+    assert.equal(page.hasAnyInScope, false);
+  }
+  // Narrow Everyone to an empty search; public rows still establish scope.
+  const everyone = await listAllEnvelopesForAdmin(
+    viewer.id,
+    { search: randomUUID() },
+    database,
+  );
+  assert.deepEqual(everyone.envelopes, []);
+  assert.equal(everyone.hasAnyInScope, true);
 });

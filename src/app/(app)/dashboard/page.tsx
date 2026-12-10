@@ -95,7 +95,7 @@ export default async function DashboardPage({
     };
 
     result = !session
-      ? { envelopes: [], hasMore: false }
+      ? { envelopes: [], hasMore: false, hasAnyInScope: false }
       : view === "all"
         ? await listAllEnvelopesForAdmin(session.user.id, filters, database)
         : view === "team"
