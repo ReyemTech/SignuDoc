@@ -636,6 +636,15 @@ test("dashboard default and status filters hide voided and actively scheduled en
       sorted(...expected),
     );
   }
+  // Scheduled deletion owns its bucket even when a legacy caller supplies status.
+  assert.deepEqual(
+    await listed(owner, "mine", {
+      search,
+      status: "voided",
+      dashboardFilter: "scheduled-deletion",
+    }),
+    sorted(scheduled.envelopeId, scheduledVoid.envelopeId),
+  );
   // Existing API callers still see archived envelopes unless they opt in.
   assert.deepEqual(
     await listed(owner, "mine", { search }),

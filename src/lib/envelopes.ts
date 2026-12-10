@@ -2324,7 +2324,10 @@ async function listEnvelopes(
   const clauses = [envelopeListScopeClause(scope)];
   let nextParamIndex = values.length + 1;
 
-  if (parsedFilters.status) {
+  if (
+    parsedFilters.status &&
+    parsedFilters.dashboardFilter !== "scheduled-deletion"
+  ) {
     clauses.push(`status = $${String(nextParamIndex)}`);
     values.push(parsedFilters.status);
     nextParamIndex += 1;
