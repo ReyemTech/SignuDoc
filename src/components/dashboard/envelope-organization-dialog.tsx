@@ -1,7 +1,13 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useId, useRef, useState, type FormEvent } from "react";
+import {
+  startTransition,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 
 import { ShellButton } from "@/components/shared/form-shell";
 import { Button } from "@/components/ui/button";
@@ -26,10 +32,13 @@ type LabelEdit = { kind: Kind } & (
   | { action: "Rename" | "Delete"; label: Label }
 );
 
+type SavedAssignment = Pick<DashboardEnvelopeListItem, "id" | "organization">;
+
 type EnvelopeOrganizationDialogProps = {
   envelope?: DashboardEnvelopeListItem;
   folders: readonly PersonalEnvelopeFolder[];
   tags: readonly PersonalEnvelopeTag[];
+  onAssignmentSaved: (assignment: SavedAssignment) => void;
   onClose: () => void;
 };
 
@@ -61,6 +70,7 @@ async function sendChange(
 export function EnvelopeOrganizationDialog({
   envelope,
   folders,
+  onAssignmentSaved,
   onClose,
   tags,
 }: EnvelopeOrganizationDialogProps) {
@@ -88,7 +98,7 @@ export function EnvelopeOrganizationDialog({
     setErrorMessage("");
   }
 
-  function closeDialog(refresh = false) {
+  function closeDialog(assignment?: SavedAssignment) {
     const url = new URL(window.location.href);
     const previousSearch = url.search;
     for (const kind of ["folder", "tag"] as const) {
@@ -102,12 +112,21 @@ export function EnvelopeOrganizationDialog({
     }
 
     onClose();
-    if (url.search !== previousSearch) {
-      url.searchParams.delete("page");
-      router.replace(`/dashboard${url.search}${url.hash}`, { scroll: false });
-    } else if (refresh) {
-      router.refresh();
-    }
+
+    const filterChanged = url.search !== previousSearch;
+    if (!filterChanged && !assignment) return;
+
+    startTransition(() => {
+      // Use the acknowledged assignment until the dashboard refresh commits.
+      if (assignment) onAssignmentSaved(assignment);
+
+      if (filterChanged) {
+        url.searchParams.delete("page");
+        router.replace(`/dashboard${url.search}${url.hash}`, { scroll: false });
+      } else {
+        router.refresh();
+      }
+    });
   }
 
   async function save(change: () => Promise<void>) {
@@ -132,7 +151,14 @@ export function EnvelopeOrganizationDialog({
         "PATCH",
         { folderId: folderId || null, tagIds },
       );
-      closeDialog(true);
+      closeDialog({
+        id: envelope.id,
+        organization: {
+          folder:
+            labels.folder.find((folder) => folder.id === folderId) ?? null,
+          tags: labels.tag.filter((tag) => tagIds.includes(tag.id)),
+        },
+      });
     });
   }
 

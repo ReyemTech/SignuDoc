@@ -121,9 +121,46 @@ test("teammates can independently organize the same envelope without changing it
       .selectOption(folderId);
     await dialog.getByRole("checkbox", { name: "Renewal" }).check();
     await dialog.getByRole("checkbox", { name: "Priority" }).check();
+    // Hold the server refresh so a rapid reopen has to use the saved
+    // assignment before the dashboard receives fresh server props.
+    const matchesRefresh = (url: URL) =>
+      url.pathname === "/dashboard" && url.searchParams.has("_rsc");
+    const delayedRefresh = Promise.withResolvers<void>();
+    await page.route(
+      matchesRefresh,
+      async (route) => {
+        await delayedRefresh.promise;
+        await route.continue();
+      },
+      { times: 1 },
+    );
+
+    try {
+      const refreshRequested = page.waitForRequest(
+        (request) =>
+          matchesRefresh(new URL(request.url())) &&
+          request.headers().rsc === "1",
+      );
+      await dialog.getByRole("button", { name: "Save organization" }).click();
+      await refreshRequested;
+      await expect(dialog).not.toBeVisible();
+      await expect(organize).toBeFocused();
+      await organize.click();
+      await expect(
+        dialog.getByRole("combobox", { name: "Folder", exact: true }),
+      ).toHaveValue(folderId);
+      await expect(
+        dialog.getByRole("checkbox", { name: "Renewal" }),
+      ).toBeChecked();
+      await expect(
+        dialog.getByRole("checkbox", { name: "Priority" }),
+      ).toBeChecked();
+    } finally {
+      delayedRefresh.resolve();
+    }
     await dialog.getByRole("button", { name: "Save organization" }).click();
     await expect(dialog).not.toBeVisible();
-    await expect(organize).toBeFocused();
+
     await expect(senderCard).toContainText("My contracts");
     await expect(senderCard).toContainText("Renewal");
     await expect(senderCard).toContainText("Priority");
@@ -133,11 +170,13 @@ test("teammates can independently organize the same envelope without changing it
       exact: true,
     });
     await folderFilter.selectOption({ label: "My contracts" });
-    await expect(page).toHaveURL(new RegExp(`[?&]folder=${folderId}(?:&|$)`));
+    await page.waitForURL(new RegExp(`[?&]folder=${folderId}(?:&|$)`), {
+      waitUntil: "load",
+    });
     await page
       .getByRole("combobox", { name: "Tag", exact: true })
       .selectOption({ label: "Renewal" });
-    await expect(page).toHaveURL(/[?&]tag=[^&]+/);
+    await page.waitForURL(/[?&]tag=[^&]+/, { waitUntil: "load" });
     const search = page.getByRole("searchbox");
     await search.fill("lease");
     await search.press("Enter");

@@ -1,7 +1,7 @@
 "use client";
 
 import { PlusIcon } from "lucide-react";
-import { useState, type ChangeEvent } from "react";
+import { useOptimistic, useState, type ChangeEvent } from "react";
 
 import { dashboardFilterHref } from "@/lib/dashboard-filter";
 import { EnvelopeOrganizationDialog } from "@/components/dashboard/envelope-organization-dialog";
@@ -59,6 +59,19 @@ export function DashboardShell({
   const [organizationTarget, setOrganizationTarget] = useState<
     DashboardEnvelopeListItem | "manage" | null
   >(null);
+  const [visibleEnvelopes, applySavedOrganization] = useOptimistic(
+    envelopes,
+    (
+      current,
+      {
+        id,
+        organization,
+      }: Pick<DashboardEnvelopeListItem, "id" | "organization">,
+    ) =>
+      current.map((item) =>
+        item.id === id ? { ...item, organization } : item,
+      ),
+  );
   const isError = initialState === "error";
   const manageOrganizationAction = (
     <Button
@@ -121,7 +134,7 @@ export function DashboardShell({
         )
       ) : (
         <DashboardDocumentsPanel
-          envelopes={envelopes}
+          envelopes={visibleEnvelopes}
           filter={filter}
           folderId={folderId}
           folders={folders}
@@ -152,6 +165,7 @@ export function DashboardShell({
             organizationTarget === "manage" ? undefined : organizationTarget
           }
           folders={folders}
+          onAssignmentSaved={applySavedOrganization}
           onClose={() => setOrganizationTarget(null)}
           tags={tags}
         />
