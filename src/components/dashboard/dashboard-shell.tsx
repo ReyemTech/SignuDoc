@@ -29,6 +29,12 @@ import { ShellButton } from "@/components/shared/form-shell";
 import { Button } from "@/components/ui/button";
 
 type OrganizationFilters = Pick<EnvelopeListFilters, "folderId" | "tagId">;
+type VisibleEnvelopeUpdate =
+  | {
+      type: "assignment";
+      assignment: Pick<DashboardEnvelopeListItem, "id" | "organization">;
+    }
+  | { type: "deleted-label"; kind: "folder" | "tag"; id: string };
 
 type DashboardShellProps = OrganizationFilters & {
   folders?: readonly PersonalEnvelopeFolder[];
@@ -65,16 +71,34 @@ export function DashboardShell({
   const manageOrganizationButtonRef = useRef<HTMLButtonElement>(null);
   const [visibleEnvelopes, applySavedOrganization] = useOptimistic(
     envelopes,
-    (
-      current,
-      {
-        id,
-        organization,
-      }: Pick<DashboardEnvelopeListItem, "id" | "organization">,
-    ) =>
-      current.map((item) =>
-        item.id === id ? { ...item, organization } : item,
-      ),
+    (current, update: VisibleEnvelopeUpdate) => {
+      if (update.type === "assignment") {
+        const { id, organization } = update.assignment;
+        return current.map((item) =>
+          item.id === id ? { ...item, organization } : item,
+        );
+      }
+
+      return current.map((item) => {
+        if (update.kind === "folder") {
+          return item.organization.folder?.id === update.id
+            ? { ...item, organization: { ...item.organization, folder: null } }
+            : item;
+        }
+
+        if (!item.organization.tags.some((tag) => tag.id === update.id)) {
+          return item;
+        }
+
+        return {
+          ...item,
+          organization: {
+            ...item.organization,
+            tags: item.organization.tags.filter((tag) => tag.id !== update.id),
+          },
+        };
+      });
+    },
   );
   const [visibleLabels, applySavedLabel] = useOptimistic(
     { folder: folders, tag: tags },
@@ -181,9 +205,20 @@ export function DashboardShell({
           }
           getAssignmentReturnFocus={getAssignmentReturnFocus}
           labels={visibleLabels}
-          onAssignmentSaved={applySavedOrganization}
+          onAssignmentSaved={(assignment) =>
+            applySavedOrganization({ type: "assignment", assignment })
+          }
           onClose={() => setOrganizationTarget(null)}
-          onLabelSaved={applySavedLabel}
+          onLabelSaved={(change) => {
+            applySavedLabel(change);
+            if (change.label === null) {
+              applySavedOrganization({
+                type: "deleted-label",
+                kind: change.kind,
+                id: change.id,
+              });
+            }
+          }}
         />
       ) : null}
     </div>
