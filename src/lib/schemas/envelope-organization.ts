@@ -6,8 +6,16 @@ export const personalEnvelopeOrganizationIdSchema = z
   .uuid()
   .transform((id) => id.toLowerCase());
 
-export const personalEnvelopeFolderNameSchema = nonEmptyStringSchema.max(80);
-export const personalEnvelopeTagNameSchema = nonEmptyStringSchema.max(40);
+// PostgreSQL text cannot store a NUL character.
+const envelopeOrganizationNameSchema = nonEmptyStringSchema.refine(
+  (name) => !name.includes("\0"),
+  "Names cannot contain a NUL character.",
+);
+
+export const personalEnvelopeFolderNameSchema =
+  envelopeOrganizationNameSchema.max(80);
+export const personalEnvelopeTagNameSchema =
+  envelopeOrganizationNameSchema.max(40);
 
 export const renamePersonalEnvelopeFolderSchema = z.object({
   name: personalEnvelopeFolderNameSchema,

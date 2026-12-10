@@ -40,6 +40,32 @@ for (const { kind, limit, nameSchema, renameSchema } of [
       false,
     );
   });
+
+  test(`${kind} name limits count Unicode code points after trimming`, () => {
+    const name = `${"x".repeat(limit - 1)}🚀`;
+    assert.deepEqual(
+      createEnvelopeOrganizationSchema.parse({ kind, name: `  ${name}  ` }),
+      { kind, name },
+    );
+    assert.deepEqual(renameSchema.parse({ name: `  ${name}  ` }), { name });
+
+    const overLimit = `${name}x`;
+    assert.equal(
+      createEnvelopeOrganizationSchema.safeParse({ kind, name: overLimit })
+        .success,
+      false,
+    );
+    assert.equal(renameSchema.safeParse({ name: overLimit }).success, false);
+  });
+
+  test(`${kind} names reject embedded NUL characters`, () => {
+    const name = "Con\0tracts";
+    assert.equal(
+      createEnvelopeOrganizationSchema.safeParse({ kind, name }).success,
+      false,
+    );
+    assert.equal(renameSchema.safeParse({ name }).success, false);
+  });
 }
 
 test("create requests require a folder or tag kind and apply its own name limit", () => {
