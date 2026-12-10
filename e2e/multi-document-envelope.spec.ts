@@ -15,6 +15,7 @@ import {
   waitForEmail,
 } from "./support/outbox";
 import { writeSamplePdf } from "./support/sample-pdf";
+import { startSignInWindowAfresh } from "./support/sign-in-limit";
 import {
   e2eAppUrl,
   e2eDataDir,
@@ -39,6 +40,7 @@ const test = base.extend<{ sender: { database: pg.Pool; userId: string } }>({
         'insert into account (id, "accountId", "providerId", "userId", password) values ($1, $2, $3, $2, $4)',
         [randomUUID(), userId, "credential", await hashPassword(password)],
       );
+      await startSignInWindowAfresh(database);
       const login = await page.request.post("/api/auth/sign-in/email", {
         data: { email, password },
         headers: { origin: e2eAppUrl },

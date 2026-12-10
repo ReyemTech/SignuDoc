@@ -121,13 +121,7 @@ export function DashboardShell({
 
   return (
     <div className="space-y-5">
-      <DashboardDocumentsHeader
-        view={view}
-        views={views}
-        viewHref={(nextView) =>
-          dashboardFilterHref({ ...filters, view: nextView })
-        }
-      />
+      <DashboardDocumentsHeader view={view} views={views} />
 
       {initialState === "empty" &&
       (visibleLabels.folder.length > 0 || visibleLabels.tag.length > 0)

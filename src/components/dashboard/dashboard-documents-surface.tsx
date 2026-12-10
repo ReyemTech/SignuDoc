@@ -97,7 +97,6 @@ type DashboardDocumentsHeaderProps = {
   view?: DashboardView;
   /** The views this person can choose from. */
   views?: readonly DashboardView[];
-  viewHref?: (view: DashboardView) => string;
 };
 
 type DashboardDocumentsPanelProps = Pick<
@@ -147,7 +146,6 @@ export function DashboardDocumentsHeader({
   interactive = true,
   view,
   views = [],
-  viewHref = dashboardViewHref,
 }: DashboardDocumentsHeaderProps) {
   const label = (
     <>
@@ -192,7 +190,7 @@ export function DashboardDocumentsHeader({
               aria-current={view === option ? "page" : undefined}
               className="segmented-item"
               data-active={view === option}
-              href={viewHref(option)}
+              href={dashboardViewHref(option)}
               key={option}
             >
               {viewLabels[option]}

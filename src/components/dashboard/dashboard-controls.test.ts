@@ -169,7 +169,7 @@ test("folder and tag filters offer only the choices available to the viewer", ()
   );
 });
 
-test("search and scope links retain the selected private folder and tag", () => {
+test("search retains filters and switching dashboard scope resets them", () => {
   const html = renderToStaticMarkup(
     createElement(DashboardShell, {
       filter: "scheduled-deletion",
@@ -191,12 +191,9 @@ test("search and scope links retain the selected private folder and tag", () => 
     html,
     new RegExp(`<input[^>]*name="tag"[^>]*value="${viewerTag.id}"`),
   );
-  assert.match(
-    html,
-    new RegExp(
-      `href="/dashboard\\?q=signed\\+lease&amp;filter=scheduled-deletion&amp;folder=${viewerFolder.id}&amp;tag=${viewerTag.id}"`,
-    ),
-  );
+  assert.match(html, /<input[^>]*name="q"[^>]*value="signed lease"/);
+  assert.match(html, /href="\/dashboard">Mine<\/a>/);
+  assert.match(html, /href="\/dashboard\?view=team">My team<\/a>/);
 });
 
 test("an envelope card displays its assigned private labels and offers an Organize action", () => {
