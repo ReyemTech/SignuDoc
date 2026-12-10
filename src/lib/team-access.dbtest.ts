@@ -13,6 +13,11 @@ import { DownloadAccessError, getSenderEnvelopeDownload } from "./downloads.ts";
 import { resolveEnvelopeViewerAccess } from "./envelope-access.ts";
 import { scheduleEnvelopeDeletion } from "./envelope-deletion.ts";
 import {
+  createPersonalEnvelopeFolder,
+  createPersonalEnvelopeTag,
+  setEnvelopeOrganization,
+} from "./envelope-organization.ts";
+import {
   changeEnvelopeDeadline,
   changeEnvelopeReminders,
   copyEnvelopeToDraft,
@@ -772,6 +777,243 @@ test("dashboard filters are applied before pagination and search", async () => {
   assert.deepEqual(page3.envelopes, []);
   assert.equal(page3.hasMore, false);
   assert.equal(page3.hasAnyInScope, true);
+});
+
+test("dashboard folder and tag filters apply before pagination in mine team and everyone scopes", async () => {
+  const search = randomUUID();
+  const base = Math.floor(Date.now() / 1000);
+  const make = async (
+    sender: Account,
+    createdAt: number,
+    status: EnvelopeStatus = "sent",
+  ) =>
+    (await createEnvelope(sender.id, status, { title: search, createdAt }))
+      .envelopeId;
+
+  const privateDraft = await make(teammate, base + 8, "draft");
+  const unfiled = await make(owner, base + 7);
+  const folderOnly = await make(owner, base + 6);
+  const ownFirst = await make(owner, base + 5, "draft");
+  const shared = await make(teammate, base + 4);
+  const outsideTeam = await make(otherTeam, base + 3);
+  const ownLast = await make(owner, base + 2);
+  const roles = [
+    [
+      owner,
+      "mine",
+      [ownFirst, ownLast],
+      [unfiled, folderOnly, ownFirst, ownLast],
+    ],
+    [
+      owner,
+      "team",
+      [ownFirst, shared, ownLast],
+      [unfiled, folderOnly, ownFirst, shared, ownLast],
+    ],
+    [
+      admin,
+      "all",
+      [shared, outsideTeam],
+      [unfiled, folderOnly, shared, outsideTeam, ownLast],
+    ],
+  ] as const;
+
+  const [ownerFolder, ownerTag, adminFolder, adminTag] = await Promise.all([
+    createPersonalEnvelopeFolder(
+      owner.id,
+      { kind: "folder", name: "Owner folder" },
+      database,
+    ),
+    createPersonalEnvelopeTag(
+      owner.id,
+      { kind: "tag", name: "Owner tag" },
+      database,
+    ),
+    createPersonalEnvelopeFolder(
+      admin.id,
+      { kind: "folder", name: "Admin folder" },
+      database,
+    ),
+    createPersonalEnvelopeTag(
+      admin.id,
+      { kind: "tag", name: "Admin tag" },
+      database,
+    ),
+  ]);
+
+  for (const envelopeId of [ownFirst, shared, ownLast]) {
+    await setEnvelopeOrganization(
+      owner.id,
+      envelopeId,
+      { folderId: ownerFolder.id, tagIds: [ownerTag.id] },
+      database,
+    );
+  }
+  await setEnvelopeOrganization(
+    owner.id,
+    folderOnly,
+    { folderId: ownerFolder.id, tagIds: [] },
+    database,
+  );
+  await setEnvelopeOrganization(
+    owner.id,
+    unfiled,
+    { folderId: null, tagIds: [ownerTag.id] },
+    database,
+  );
+  for (const envelopeId of [shared, outsideTeam]) {
+    await setEnvelopeOrganization(
+      admin.id,
+      envelopeId,
+      { folderId: adminFolder.id, tagIds: [adminTag.id] },
+      database,
+    );
+  }
+  // Stale private assignments must not make someone else's draft visible.
+  for (const [viewer, folder, tag] of [
+    [owner, ownerFolder, ownerTag],
+    [admin, adminFolder, adminTag],
+  ] as const) {
+    await database.query(
+      `insert into personal_envelope_folder_assignments (user_id, folder_id, envelope_id) values ($1, $2, $3)`,
+      [viewer.id, folder.id, privateDraft],
+    );
+    await database.query(
+      `insert into personal_envelope_tag_assignments (user_id, tag_id, envelope_id) values ($1, $2, $3)`,
+      [viewer.id, tag.id, privateDraft],
+    );
+  }
+
+  const dashboardFilter = "all";
+  for (const [viewer, scope, expected, unfiltered] of roles) {
+    const [folder, tag, foreignFolder, foreignTag] =
+      viewer === owner
+        ? [ownerFolder, ownerTag, adminFolder, adminTag]
+        : [adminFolder, adminTag, ownerFolder, ownerTag];
+    const list = lists[scope];
+    const filters = {
+      dashboardFilter,
+      search,
+      folderId: folder.id,
+      tagId: tag.id,
+      limit: 1,
+    } as const;
+    for (const [index, envelopeId] of expected.entries()) {
+      const result = await list(
+        viewer.id,
+        { ...filters, page: index + 1 },
+        database,
+      );
+      assert.deepEqual(
+        result.envelopes.map((item) => item.id),
+        [envelopeId],
+        `${scope}, page ${index + 1}`,
+      );
+      assert.deepEqual(
+        result.envelopes[0]?.organization,
+        { folder, tags: [tag] },
+        scope,
+      );
+      assert.equal(result.hasMore, index < expected.length - 1, scope);
+    }
+    const beyondLast = await list(
+      viewer.id,
+      { ...filters, page: expected.length + 1 },
+      database,
+    );
+    assert.deepEqual(
+      beyondLast,
+      { envelopes: [], hasMore: false, hasAnyInScope: true },
+      scope,
+    );
+    const all = await list(
+      viewer.id,
+      { dashboardFilter, search, limit: 20 },
+      database,
+    );
+    assert.deepEqual(
+      all.envelopes.map((item) => item.id),
+      unfiltered,
+      scope,
+    );
+    assert.deepEqual(
+      all.envelopes.find((item) => item.id === unfiled)?.organization,
+      {
+        folder: null,
+        tags: viewer === owner ? [ownerTag] : [],
+      },
+      scope,
+    );
+    const withoutFolder = await list(
+      viewer.id,
+      { dashboardFilter, search, folderId: "unfiled" },
+      database,
+    );
+    assert.deepEqual(
+      withoutFolder.envelopes.map((item) => item.id),
+      scope === "all" ? [unfiled, folderOnly, ownLast] : [unfiled],
+      scope,
+    );
+    for (const foreign of [
+      { folderId: foreignFolder.id },
+      { tagId: foreignTag.id },
+    ]) {
+      const result = await list(
+        viewer.id,
+        { dashboardFilter, search, ...foreign },
+        database,
+      );
+      assert.deepEqual(result.envelopes, [], scope);
+    }
+  }
+});
+
+test("dashboard folder and tag filters compose with archive filters and search", async () => {
+  const search = randomUUID();
+  const folder = await createPersonalEnvelopeFolder(
+    owner.id,
+    { kind: "folder", name: "Archive folder" },
+    database,
+  );
+  const tag = await createPersonalEnvelopeTag(
+    owner.id,
+    { kind: "tag", name: "Archive tag" },
+    database,
+  );
+
+  for (const dashboardFilter of ["voided", "scheduled-deletion"] as const) {
+    const status = dashboardFilter === "voided" ? "voided" : "completed";
+    const matching = await createEnvelope(teammate.id, status, {
+      title: search,
+    });
+    const wrongLabels = await createEnvelope(owner.id, status, {
+      title: search,
+    });
+    const wrongSearch = await createEnvelope(owner.id, status, {
+      title: "Unrelated archive title",
+    });
+    if (dashboardFilter === "scheduled-deletion") {
+      for (const { envelopeId } of [matching, wrongLabels, wrongSearch])
+        await scheduleForList(envelopeId);
+    }
+    for (const { envelopeId } of [matching, wrongSearch]) {
+      await setEnvelopeOrganization(
+        owner.id,
+        envelopeId,
+        { folderId: folder.id, tagIds: [tag.id] },
+        database,
+      );
+    }
+    assert.deepEqual(
+      await listed(owner, "team", {
+        dashboardFilter,
+        search,
+        folderId: folder.id,
+        tagId: tag.id,
+      }),
+      [matching.envelopeId],
+    );
+  }
 });
 
 test("dashboard archive filters preserve Mine, My team, and Everyone scopes", async () => {

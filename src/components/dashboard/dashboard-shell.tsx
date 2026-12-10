@@ -1,10 +1,21 @@
 "use client";
 
 import { PlusIcon } from "lucide-react";
-import { useState, type ChangeEvent } from "react";
+import { useOptimistic, useState, type ChangeEvent } from "react";
 
 import { dashboardFilterHref } from "@/lib/dashboard-filter";
-import type { DashboardEnvelopeFilter } from "@/lib/schemas/envelope";
+import {
+  EnvelopeOrganizationDialog,
+  updateOrganizationLabels,
+} from "@/components/dashboard/envelope-organization-dialog";
+import type {
+  PersonalEnvelopeFolder,
+  PersonalEnvelopeTag,
+} from "@/lib/envelope-organization";
+import type {
+  DashboardEnvelopeFilter,
+  EnvelopeListFilters,
+} from "@/lib/schemas/envelope";
 import type { DashboardEnvelopeListItem } from "@/lib/envelopes";
 import {
   DashboardDocumentsHeader,
@@ -15,8 +26,13 @@ import {
 } from "@/components/dashboard/dashboard-documents-surface";
 import { DocumentThumbnail } from "@/components/shared/document-thumbnail";
 import { ShellButton } from "@/components/shared/form-shell";
+import { Button } from "@/components/ui/button";
 
-type DashboardShellProps = {
+type OrganizationFilters = Pick<EnvelopeListFilters, "folderId" | "tagId">;
+
+type DashboardShellProps = OrganizationFilters & {
+  folders?: readonly PersonalEnvelopeFolder[];
+  tags?: readonly PersonalEnvelopeTag[];
   envelopes?: readonly DashboardEnvelopeListItem[];
   filter: DashboardEnvelopeFilter;
   /** The search the page was loaded with, run on the server. */
@@ -32,33 +48,71 @@ type DashboardShellProps = {
 export function DashboardShell({
   envelopes = [],
   filter,
+  folderId,
+  folders = [],
   initialSearch = "",
   initialState = "default",
   pagination,
+  tagId,
+  tags = [],
   view,
   views,
 }: DashboardShellProps) {
   const [searchValue, setSearchValue] = useState(initialSearch);
+  const [organizationTarget, setOrganizationTarget] = useState<
+    DashboardEnvelopeListItem | "manage" | null
+  >(null);
+  const [visibleEnvelopes, applySavedOrganization] = useOptimistic(
+    envelopes,
+    (
+      current,
+      {
+        id,
+        organization,
+      }: Pick<DashboardEnvelopeListItem, "id" | "organization">,
+    ) =>
+      current.map((item) =>
+        item.id === id ? { ...item, organization } : item,
+      ),
+  );
+  const [visibleLabels, applySavedLabel] = useOptimistic(
+    { folder: folders, tag: tags },
+    updateOrganizationLabels,
+  );
   const isError = initialState === "error";
+  const manageOrganizationAction = (
+    <Button
+      aria-haspopup="dialog"
+      onClick={() => setOrganizationTarget("manage")}
+      type="button"
+      variant="ghost"
+    >
+      Manage folders and tags
+    </Button>
+  );
+  const filters = {
+    filter,
+    folderId,
+    search: searchValue,
+    tagId,
+    view: view ?? "mine",
+  } satisfies Parameters<typeof dashboardFilterHref>[0];
+
+  function navigateFilters(next: Partial<typeof filters>) {
+    window.location.assign(dashboardFilterHref({ ...filters, ...next }));
+  }
 
   function handleSearchChange(event: ChangeEvent<HTMLInputElement>) {
     setSearchValue(event.target.value);
   }
 
-  function handleFilterChange(filter: DashboardEnvelopeFilter) {
-    window.location.assign(
-      dashboardFilterHref({
-        filter,
-        search: searchValue,
-        view: view ?? "mine",
-      }),
-    );
-  }
-
   function handleResetFilters() {
-    window.location.assign(
-      dashboardFilterHref({ filter: "all", search: "", view: view ?? "mine" }),
-    );
+    navigateFilters({
+      filter: "all",
+      folderId: undefined,
+      search: "",
+      tagId: undefined,
+    });
   }
 
   function handleRetry() {
@@ -69,6 +123,11 @@ export function DashboardShell({
     <div className="space-y-5">
       <DashboardDocumentsHeader view={view} views={views} />
 
+      {initialState === "empty" &&
+      (visibleLabels.folder.length > 0 || visibleLabels.tag.length > 0)
+        ? manageOrganizationAction
+        : null}
+
       {initialState === "empty" ? (
         view === "all" ? (
           <EmptyInstallState />
@@ -77,19 +136,42 @@ export function DashboardShell({
         )
       ) : (
         <DashboardDocumentsPanel
-          envelopes={envelopes}
+          envelopes={visibleEnvelopes}
           filter={filter}
+          folderId={folderId}
+          folders={visibleLabels.folder}
           initialState={initialState}
           isError={isError}
-          onFilterChange={handleFilterChange}
+          manageOrganizationAction={manageOrganizationAction}
+          onFilterChange={(nextFilter) =>
+            navigateFilters({ filter: nextFilter })
+          }
+          onFolderChange={(nextFolder) =>
+            navigateFilters({ folderId: nextFolder })
+          }
+          onOrganize={setOrganizationTarget}
           onReset={handleResetFilters}
           onRetry={handleRetry}
           onSearchChange={handleSearchChange}
+          onTagChange={(nextTag) => navigateFilters({ tagId: nextTag })}
           pagination={pagination}
           searchValue={searchValue}
+          tagId={tagId}
+          tags={visibleLabels.tag}
           view={view}
         />
       )}
+      {organizationTarget ? (
+        <EnvelopeOrganizationDialog
+          envelope={
+            organizationTarget === "manage" ? undefined : organizationTarget
+          }
+          labels={visibleLabels}
+          onAssignmentSaved={applySavedOrganization}
+          onClose={() => setOrganizationTarget(null)}
+          onLabelSaved={applySavedLabel}
+        />
+      ) : null}
     </div>
   );
 }

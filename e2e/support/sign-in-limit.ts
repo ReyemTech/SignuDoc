@@ -20,7 +20,7 @@ const LOCAL_ADDRESSES = [
 ];
 
 export async function startSignInWindowAfresh(
-  database: pg.Client,
+  database: pg.Client | pg.Pool,
 ): Promise<void> {
   // The key the app's rate limiter stores (hashed) for Better Auth's
   // sign-in bucket.

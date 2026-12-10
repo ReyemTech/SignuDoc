@@ -25,8 +25,6 @@ type AccessRow = {
   ownerEmail: string;
   ownerName: string | null;
   ownerUserId: string;
-  sharesTeam: boolean;
-  status: string;
   viewerRole: string | null;
 };
 
@@ -50,6 +48,30 @@ export function sharesTeamCondition(
 }
 
 /**
+ * The viewer can read their own envelopes and sent envelopes shared by
+ * team membership or the administrator role. The arguments are SQL
+ * expressions supplied by the calling query, never by the viewer.
+ */
+export function envelopeViewerCondition(
+  viewer: string,
+  alias = "envelopes",
+): string {
+  return `(
+    ${alias}.user_id = ${viewer}
+    OR (
+      ${alias}.status <> 'draft'
+      AND (
+        EXISTS (
+          SELECT 1 FROM public."user"
+          WHERE id = ${viewer} AND role = 'admin'
+        )
+        OR ${sharesTeamCondition(viewer, alias)}
+      )
+    )
+  )`;
+}
+
+/**
  * The envelope's sender, when `viewerUserId` may see it: as its sender, as
  * someone on a team with them, or as an administrator. Null when the
  * envelope does not exist or is not theirs to see, which callers report as
@@ -67,12 +89,10 @@ export async function resolveEnvelopeViewerAccess(
         e.user_id AS "ownerUserId",
         owner.email AS "ownerEmail",
         owner.name AS "ownerName",
-        e.status,
-        (SELECT role FROM public."user" WHERE id = $2) AS "viewerRole",
-        ${sharesTeamCondition("$2", "e")} AS "sharesTeam"
+        (SELECT role FROM public."user" WHERE id = $2) AS "viewerRole"
       FROM envelopes e
       JOIN public."user" owner ON owner.id = e.user_id
-      WHERE e.id = $1
+      WHERE e.id = $1 AND ${envelopeViewerCondition("$2", "e")}
     `,
     [envelopeId, viewerUserId],
   );
@@ -81,23 +101,12 @@ export async function resolveEnvelopeViewerAccess(
     return null;
   }
 
-  const viewerIsOwner = row.ownerUserId === viewerUserId;
-
-  // Someone else's envelope only for an administrator or a teammate, and
-  // never their draft.
-  if (
-    !viewerIsOwner &&
-    ((row.viewerRole !== "admin" && !row.sharesTeam) || row.status === "draft")
-  ) {
-    return null;
-  }
-
   return {
     ownerEmail: row.ownerEmail,
     ownerName: row.ownerName,
     ownerUserId: row.ownerUserId,
     viewerIsAdmin: row.viewerRole === "admin",
-    viewerIsOwner,
+    viewerIsOwner: row.ownerUserId === viewerUserId,
   };
 }
 
