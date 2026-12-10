@@ -58,4 +58,12 @@ test("dashboard initial state distinguishes archive-only from truly empty scopes
   assert.equal(dashboardInitialState({ ...base, hasAnyInScope: false, search: "lease" }), "default");
   assert.equal(dashboardInitialState({ ...base, hasAnyInScope: false, page: 2 }), "default");
   assert.equal(dashboardInitialState({ ...base, hasAnyInScope: false, filter: "voided" }), "default");
+  assert.equal(
+    dashboardInitialState({
+      ...base,
+      hasAnyInScope: false,
+      filter: "scheduled-deletion",
+    }),
+    "default",
+  );
 });
