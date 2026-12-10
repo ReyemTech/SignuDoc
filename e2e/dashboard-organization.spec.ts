@@ -329,6 +329,182 @@ test("teammates can independently organize the same envelope without changing it
   }
 });
 
+test("saving organization returns focus to the dashboard when the opener disappears", async ({
+  page,
+}) => {
+  const database = new pg.Client({ connectionString: e2eDatabaseUrl });
+  const userId = randomUUID();
+  const envelopeId = randomUUID();
+  const folderId = randomUUID();
+  const title = "Unfiled lease";
+  const now = Math.floor(Date.now() / 1000);
+
+  await database.connect();
+  try {
+    await startSignInWindowAfresh(database);
+    await signIn(database, page.request, userId);
+    await database.query(
+      `insert into envelopes (id, user_id, title, status, source_pdf_key, source_pdf_filename,
+         source_pdf_size_bytes, page_count, source_pdf_hash, created_at, updated_at)
+       values ($1, $2, $3, 'draft', $1 || '.pdf', 'lease.pdf', 4, 1, repeat('a', 64), $4, $4)`,
+      [envelopeId, userId, title, now],
+    );
+    await database.query(
+      "insert into personal_envelope_folders (user_id, id, name) values ($1, $2, 'Contracts')",
+      [userId, folderId],
+    );
+
+    await page.goto("/dashboard?folder=unfiled");
+    const card = page
+      .getByRole("listitem")
+      .filter({ has: page.getByRole("heading", { name: title }) });
+    await card.getByRole("button", { name: "Organize" }).click();
+    const dialog = page.getByRole("dialog", { name: "Organize envelope" });
+    await dialog
+      .getByRole("combobox", { name: "Folder", exact: true })
+      .selectOption(folderId);
+    await dialog.getByRole("button", { name: "Save organization" }).click();
+
+    await expect(dialog).toHaveCount(0);
+    await expect(card).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Manage folders and tags" }),
+    ).toBeFocused();
+  } finally {
+    await database.query('delete from public."user" where id = $1', [userId]);
+    await database.end();
+  }
+});
+
+test("deleting assigned labels prunes them before the dashboard refresh arrives", async ({
+  page,
+}) => {
+  const database = new pg.Client({ connectionString: e2eDatabaseUrl });
+  const userId = randomUUID();
+  const envelopeId = randomUUID();
+  const folderId = randomUUID();
+  const tagId = randomUUID();
+  const title = "Tagged lease";
+  const now = Math.floor(Date.now() / 1000);
+  const delayedRefresh = Promise.withResolvers<void>();
+  const matchesRefresh = (url: URL) =>
+    url.pathname === "/dashboard" && url.searchParams.has("_rsc");
+
+  await database.connect();
+  try {
+    await startSignInWindowAfresh(database);
+    await signIn(database, page.request, userId);
+    await database.query(
+      `insert into envelopes (id, user_id, title, status, source_pdf_key, source_pdf_filename,
+         source_pdf_size_bytes, page_count, source_pdf_hash, created_at, updated_at)
+       values ($1, $2, $3, 'draft', $1 || '.pdf', 'lease.pdf', 4, 1, repeat('a', 64), $4, $4)`,
+      [envelopeId, userId, title, now],
+    );
+    await database.query(
+      "insert into personal_envelope_folders (user_id, id, name) values ($1, $2, 'Contracts')",
+      [userId, folderId],
+    );
+    await database.query(
+      "insert into personal_envelope_tags (user_id, id, name) values ($1, $2, 'Renewal')",
+      [userId, tagId],
+    );
+    await database.query(
+      "insert into personal_envelope_folder_assignments (user_id, envelope_id, folder_id) values ($1, $2, $3)",
+      [userId, envelopeId, folderId],
+    );
+    await database.query(
+      "insert into personal_envelope_tag_assignments (user_id, envelope_id, tag_id) values ($1, $2, $3)",
+      [userId, envelopeId, tagId],
+    );
+
+    await page.goto("/dashboard");
+    const card = page
+      .getByRole("listitem")
+      .filter({ has: page.getByRole("heading", { name: title }) });
+    await expect(card).toContainText("Renewal");
+    await page.getByRole("button", { name: "Manage folders and tags" }).click();
+    const management = page.getByRole("dialog", {
+      name: "Manage folders and tags",
+    });
+    await page.route(matchesRefresh, async (route) => {
+      await delayedRefresh.promise;
+      await route.continue();
+    });
+
+    try {
+      const refreshRequested = page.waitForRequest(
+        (request) =>
+          matchesRefresh(new URL(request.url())) &&
+          request.headers().rsc === "1",
+      );
+      await management.getByRole("button", { name: "Delete Renewal" }).click();
+      await management
+        .getByRole("button", { name: "Delete tag", exact: true })
+        .click();
+      await refreshRequested;
+      await expect(
+        management.getByRole("button", { name: "Delete Renewal" }),
+      ).toHaveCount(0);
+
+      await management
+        .getByRole("button", { name: "Close", exact: true })
+        .click();
+      await expect(management).not.toBeVisible();
+      await card.getByRole("button", { name: "Organize" }).click();
+      const dialog = page.getByRole("dialog", { name: "Organize envelope" });
+      const saveResponse = page.waitForResponse(
+        (response) =>
+          response
+            .url()
+            .endsWith(`/api/envelopes/${envelopeId}/organization`) &&
+          response.request().method() === "PATCH",
+      );
+      await dialog.getByRole("button", { name: "Save organization" }).click();
+      expect((await saveResponse).ok()).toBe(true);
+      await expect(dialog).not.toBeVisible();
+
+      await page
+        .getByRole("button", { name: "Manage folders and tags" })
+        .click();
+      await management
+        .getByRole("button", { name: "Delete Contracts" })
+        .click();
+      await management
+        .getByRole("button", { name: "Delete folder", exact: true })
+        .click();
+      await expect(
+        management.getByRole("button", { name: "Delete Contracts" }),
+      ).toHaveCount(0);
+      await management
+        .getByRole("button", { name: "Close", exact: true })
+        .click();
+      await expect(management).not.toBeVisible();
+
+      await card.getByRole("button", { name: "Organize" }).click();
+      const folderDialog = page.getByRole("dialog", {
+        name: "Organize envelope",
+      });
+      const folderSaveResponse = page.waitForResponse(
+        (response) =>
+          response
+            .url()
+            .endsWith(`/api/envelopes/${envelopeId}/organization`) &&
+          response.request().method() === "PATCH",
+      );
+      await folderDialog
+        .getByRole("button", { name: "Save organization" })
+        .click();
+      expect((await folderSaveResponse).ok()).toBe(true);
+      await expect(folderDialog).not.toBeVisible();
+    } finally {
+      delayedRefresh.resolve();
+    }
+  } finally {
+    await database.query('delete from public."user" where id = $1', [userId]);
+    await database.end();
+  }
+});
+
 test("the organization API rejects an envelope ID containing a NUL", async ({
   page,
 }) => {

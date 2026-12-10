@@ -19,6 +19,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  restoreDialogReturnFocus,
+  type FocusableElement,
+} from "@/lib/dialog-focus";
 import type {
   PersonalEnvelopeFolder,
   PersonalEnvelopeTag,
@@ -38,6 +42,9 @@ type LabelChange = { kind: Kind; id: string; label: Label | null };
 
 type EnvelopeOrganizationDialogProps = {
   envelope?: DashboardEnvelopeListItem;
+  getAssignmentReturnFocus: (
+    organization: SavedAssignment["organization"],
+  ) => FocusableElement | null;
   labels: OrganizationLabels;
   onAssignmentSaved: (assignment: SavedAssignment) => void;
   onClose: () => void;
@@ -84,6 +91,7 @@ async function sendChange(
 
 export function EnvelopeOrganizationDialog({
   envelope,
+  getAssignmentReturnFocus,
   labels: initialLabels,
   onAssignmentSaved,
   onClose,
@@ -92,6 +100,7 @@ export function EnvelopeOrganizationDialog({
   const router = useRouter();
   const assignmentFormId = useId();
   const deletedFilters = useRef<Partial<Record<Kind, string>>>({});
+  const savedAssignment = useRef<SavedAssignment | undefined>(undefined);
   const [labels, setLabels] = useState(initialLabels);
   const [folderId, setFolderId] = useState(
     envelope?.organization.folder?.id ?? "",
@@ -123,6 +132,7 @@ export function EnvelopeOrganizationDialog({
       }
     }
 
+    savedAssignment.current = assignment;
     onClose();
 
     const filterChanged = url.search !== previousSearch;
@@ -228,6 +238,15 @@ export function EnvelopeOrganizationDialog({
     >
       <DialogContent
         className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl"
+        onCloseAutoFocus={(event) => {
+          // The refresh may remove the opener after the dialog closes.
+          if (savedAssignment.current) {
+            restoreDialogReturnFocus(
+              getAssignmentReturnFocus(savedAssignment.current.organization),
+              event,
+            );
+          }
+        }}
         showCloseButton={false}
       >
         <DialogHeader>
