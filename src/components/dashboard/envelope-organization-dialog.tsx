@@ -33,14 +33,29 @@ type LabelEdit = { kind: Kind } & (
 );
 
 type SavedAssignment = Pick<DashboardEnvelopeListItem, "id" | "organization">;
+type OrganizationLabels = Record<Kind, readonly Label[]>;
+type LabelChange = { kind: Kind; id: string; label: Label | null };
 
 type EnvelopeOrganizationDialogProps = {
   envelope?: DashboardEnvelopeListItem;
-  folders: readonly PersonalEnvelopeFolder[];
-  tags: readonly PersonalEnvelopeTag[];
+  labels: OrganizationLabels;
   onAssignmentSaved: (assignment: SavedAssignment) => void;
   onClose: () => void;
+  onLabelSaved: (change: LabelChange) => void;
 };
+
+export function updateOrganizationLabels(
+  current: OrganizationLabels,
+  { kind, id, label }: LabelChange,
+): OrganizationLabels {
+  const remaining = current[kind].filter((item) => item.id !== id);
+  return {
+    ...current,
+    [kind]: label
+      ? [...remaining, label].sort((a, b) => a.name.localeCompare(b.name))
+      : remaining,
+  };
+}
 
 const labelsEndpoint = "/api/envelope-organization";
 const maxAssignedTags = 20;
@@ -69,18 +84,15 @@ async function sendChange(
 
 export function EnvelopeOrganizationDialog({
   envelope,
-  folders,
+  labels: initialLabels,
   onAssignmentSaved,
   onClose,
-  tags,
+  onLabelSaved,
 }: EnvelopeOrganizationDialogProps) {
   const router = useRouter();
   const assignmentFormId = useId();
   const deletedFilters = useRef<Partial<Record<Kind, string>>>({});
-  const [labels, setLabels] = useState<Record<Kind, readonly Label[]>>({
-    folder: folders,
-    tag: tags,
-  });
+  const [labels, setLabels] = useState(initialLabels);
   const [folderId, setFolderId] = useState(
     envelope?.organization.folder?.id ?? "",
   );
@@ -171,8 +183,10 @@ export function EnvelopeOrganizationDialog({
       const endpoint = label
         ? `${labelsEndpoint}/${kind}/${label.id}`
         : labelsEndpoint;
+      let change: LabelChange;
       if (action === "Delete") {
         await sendChange(endpoint, "DELETE");
+        change = { kind, id: label.id, label: null };
 
         // Changing the filter remounts the dashboard, so defer it until the
         // dialog closes and the viewer has finished editing their labels.
@@ -183,10 +197,6 @@ export function EnvelopeOrganizationDialog({
           deletedFilters.current[kind] = label.id;
         }
 
-        setLabels((current) => ({
-          ...current,
-          [kind]: current[kind].filter(({ id }) => id !== label.id),
-        }));
         if (kind === "folder" && folderId === label.id) setFolderId("");
         if (kind === "tag")
           setTagIds((current) => current.filter((id) => id !== label.id));
@@ -196,17 +206,16 @@ export function EnvelopeOrganizationDialog({
             ? await sendChange(endpoint, "POST", { kind, name })
             : await sendChange(endpoint, "PATCH", { name });
         const saved = (await response.json()) as Label;
-        setLabels((current) => ({
-          ...current,
-          [kind]: [
-            ...current[kind].filter(({ id }) => id !== saved.id),
-            saved,
-          ].sort((a, b) => a.name.localeCompare(b.name)),
-        }));
+        change = { kind, id: saved.id, label: saved };
       }
 
+      setLabels((current) => updateOrganizationLabels(current, change));
       startEdit(null);
-      router.refresh();
+
+      startTransition(() => {
+        onLabelSaved(change);
+        router.refresh();
+      });
     });
   }
 

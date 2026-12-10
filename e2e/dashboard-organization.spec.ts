@@ -107,42 +107,39 @@ test("teammates can independently organize the same envelope without changing it
       dialog.getByRole("combobox", { name: "Folder", exact: true }),
     ).toHaveValue("");
 
-    await createLabel(dialog, "folder", "My contracts");
-    const folder = dialog.getByRole("option", { name: "My contracts" });
-    await expect(folder).toHaveCount(1);
-    const folderId = (await folder.getAttribute("value"))!;
-    await createLabel(dialog, "tag", "Renewal");
-    await expect(
-      dialog.getByRole("checkbox", { name: "Renewal" }),
-    ).toBeVisible();
-    await createLabel(dialog, "tag", "Priority");
-    await dialog
-      .getByRole("combobox", { name: "Folder", exact: true })
-      .selectOption(folderId);
-    await dialog.getByRole("checkbox", { name: "Renewal" }).check();
-    await dialog.getByRole("checkbox", { name: "Priority" }).check();
-    // Hold the server refresh so a rapid reopen has to use the saved
-    // assignment before the dashboard receives fresh server props.
+    // Hold the label creation refresh so the reopened dialog needs both the
+    // saved assignment and the new choices before fresh server props arrive.
     const matchesRefresh = (url: URL) =>
       url.pathname === "/dashboard" && url.searchParams.has("_rsc");
     const delayedRefresh = Promise.withResolvers<void>();
-    await page.route(
-      matchesRefresh,
-      async (route) => {
-        await delayedRefresh.promise;
-        await route.continue();
-      },
-      { times: 1 },
-    );
+    await page.route(matchesRefresh, async (route) => {
+      await delayedRefresh.promise;
+      await route.continue();
+    });
 
+    let folderId: string;
     try {
       const refreshRequested = page.waitForRequest(
         (request) =>
           matchesRefresh(new URL(request.url())) &&
           request.headers().rsc === "1",
       );
-      await dialog.getByRole("button", { name: "Save organization" }).click();
+      await createLabel(dialog, "folder", "My contracts");
       await refreshRequested;
+      const folderOption = dialog.getByRole("option", { name: "My contracts" });
+      await expect(folderOption).toHaveCount(1);
+      folderId = (await folderOption.getAttribute("value"))!;
+      await createLabel(dialog, "tag", "Renewal");
+      await expect(
+        dialog.getByRole("checkbox", { name: "Renewal" }),
+      ).toBeVisible();
+      await createLabel(dialog, "tag", "Priority");
+      await dialog
+        .getByRole("combobox", { name: "Folder", exact: true })
+        .selectOption(folderId);
+      await dialog.getByRole("checkbox", { name: "Renewal" }).check();
+      await dialog.getByRole("checkbox", { name: "Priority" }).check();
+      await dialog.getByRole("button", { name: "Save organization" }).click();
       await expect(dialog).not.toBeVisible();
       await expect(organize).toBeFocused();
       await organize.click();
@@ -155,11 +152,11 @@ test("teammates can independently organize the same envelope without changing it
       await expect(
         dialog.getByRole("checkbox", { name: "Priority" }),
       ).toBeChecked();
+      await dialog.getByRole("button", { name: "Save organization" }).click();
+      await expect(dialog).not.toBeVisible();
     } finally {
       delayedRefresh.resolve();
     }
-    await dialog.getByRole("button", { name: "Save organization" }).click();
-    await expect(dialog).not.toBeVisible();
 
     await expect(senderCard).toContainText("My contracts");
     await expect(senderCard).toContainText("Renewal");

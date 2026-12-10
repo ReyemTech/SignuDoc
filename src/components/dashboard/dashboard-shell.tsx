@@ -4,7 +4,10 @@ import { PlusIcon } from "lucide-react";
 import { useOptimistic, useState, type ChangeEvent } from "react";
 
 import { dashboardFilterHref } from "@/lib/dashboard-filter";
-import { EnvelopeOrganizationDialog } from "@/components/dashboard/envelope-organization-dialog";
+import {
+  EnvelopeOrganizationDialog,
+  updateOrganizationLabels,
+} from "@/components/dashboard/envelope-organization-dialog";
 import type {
   PersonalEnvelopeFolder,
   PersonalEnvelopeTag,
@@ -72,6 +75,10 @@ export function DashboardShell({
         item.id === id ? { ...item, organization } : item,
       ),
   );
+  const [visibleLabels, applySavedLabel] = useOptimistic(
+    { folder: folders, tag: tags },
+    updateOrganizationLabels,
+  );
   const isError = initialState === "error";
   const manageOrganizationAction = (
     <Button
@@ -122,7 +129,8 @@ export function DashboardShell({
         }
       />
 
-      {initialState === "empty" && (folders.length > 0 || tags.length > 0)
+      {initialState === "empty" &&
+      (visibleLabels.folder.length > 0 || visibleLabels.tag.length > 0)
         ? manageOrganizationAction
         : null}
 
@@ -137,7 +145,7 @@ export function DashboardShell({
           envelopes={visibleEnvelopes}
           filter={filter}
           folderId={folderId}
-          folders={folders}
+          folders={visibleLabels.folder}
           initialState={initialState}
           isError={isError}
           manageOrganizationAction={manageOrganizationAction}
@@ -155,7 +163,7 @@ export function DashboardShell({
           pagination={pagination}
           searchValue={searchValue}
           tagId={tagId}
-          tags={tags}
+          tags={visibleLabels.tag}
           view={view}
         />
       )}
@@ -164,10 +172,10 @@ export function DashboardShell({
           envelope={
             organizationTarget === "manage" ? undefined : organizationTarget
           }
-          folders={folders}
+          labels={visibleLabels}
           onAssignmentSaved={applySavedOrganization}
           onClose={() => setOrganizationTarget(null)}
-          tags={tags}
+          onLabelSaved={applySavedLabel}
         />
       ) : null}
     </div>
