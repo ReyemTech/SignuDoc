@@ -29,3 +29,10 @@ Implemented the dashboard filter schema and pure URL/initial-state helpers.
 - Default Mine/All/empty/page 1 values are omitted.
 - Filter parsing defaults malformed or absent input to `all`.
 - Empty-state logic distinguishes truly empty scopes from archive-only scopes and contextual empty results.
+
+## Formatting fix
+
+- Command: `./node_modules/.bin/prettier --write src/lib/dashboard-filter.ts src/lib/dashboard-filter.test.ts`
+- Output: both files formatted successfully.
+- Focused verification: `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/lib/dashboard-filter.test.ts` — 4/4 passed.
+- Files changed: `src/lib/dashboard-filter.ts`, `src/lib/dashboard-filter.test.ts`, and this report.

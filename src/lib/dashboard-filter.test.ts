@@ -52,12 +52,32 @@ test("dashboard page href preserves filter view and search and omits defaults", 
 });
 
 test("dashboard initial state distinguishes archive-only from truly empty scopes", () => {
-  const base = { envelopeCount: 0, filter: "all" as const, page: 1, search: "" };
-  assert.equal(dashboardInitialState({ ...base, hasAnyInScope: false }), "empty");
-  assert.equal(dashboardInitialState({ ...base, hasAnyInScope: true }), "archive-empty");
-  assert.equal(dashboardInitialState({ ...base, hasAnyInScope: false, search: "lease" }), "default");
-  assert.equal(dashboardInitialState({ ...base, hasAnyInScope: false, page: 2 }), "default");
-  assert.equal(dashboardInitialState({ ...base, hasAnyInScope: false, filter: "voided" }), "default");
+  const base = {
+    envelopeCount: 0,
+    filter: "all" as const,
+    page: 1,
+    search: "",
+  };
+  assert.equal(
+    dashboardInitialState({ ...base, hasAnyInScope: false }),
+    "empty",
+  );
+  assert.equal(
+    dashboardInitialState({ ...base, hasAnyInScope: true }),
+    "archive-empty",
+  );
+  assert.equal(
+    dashboardInitialState({ ...base, hasAnyInScope: false, search: "lease" }),
+    "default",
+  );
+  assert.equal(
+    dashboardInitialState({ ...base, hasAnyInScope: false, page: 2 }),
+    "default",
+  );
+  assert.equal(
+    dashboardInitialState({ ...base, hasAnyInScope: false, filter: "voided" }),
+    "default",
+  );
   assert.equal(
     dashboardInitialState({
       ...base,

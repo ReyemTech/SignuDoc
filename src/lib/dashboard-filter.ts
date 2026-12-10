@@ -25,7 +25,10 @@ type DashboardUrlInput = {
   view: DashboardView;
 };
 
-function dashboardQuery({ filter, search, view }: DashboardUrlInput, page?: number) {
+function dashboardQuery(
+  { filter, search, view }: DashboardUrlInput,
+  page?: number,
+) {
   const query = new URLSearchParams();
   if (view !== "mine") query.set("view", view);
   if (search) query.set("q", search);
