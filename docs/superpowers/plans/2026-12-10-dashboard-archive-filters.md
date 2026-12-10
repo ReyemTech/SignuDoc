@@ -208,9 +208,9 @@ Expected: PASS for the full Node test suite.
 
 Run: `npm run typecheck && npm run lint && npm run format:check`
 
-Expected: all commands exit 0.
+Expected: typecheck and lint exit 0, and Prettier checking all changed feature source and planning documents exits 0. Record the full-repository format command's exact exit status. A full-repository formatting failure is acceptable only when every reported path is unchanged from `origin/main`, verified with `git diff --exit-code origin/main -- <reported paths>`. Any warning in a changed feature file must be fixed before completing this step.
 
-Verification result: typecheck and lint passed, as did formatting for changed feature source and planning documents. Whole-repository formatting still reports unchanged baseline files outside this feature; the Task 4 report records the exact paths. Local Codex review remains pending in Step 5.
+Verification result: typecheck and lint passed, as did formatting for changed feature source and planning documents. Whole-repository formatting exited 1 with ten unchanged baseline files outside this feature; comparison against `origin/main` exited 0 for all ten paths. The Task 4 report records the exact paths. Local Codex review remains pending in Step 5.
 
 - [x] **Step 4: Inspect the final diff and review focus**
 
