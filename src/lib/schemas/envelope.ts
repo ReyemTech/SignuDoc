@@ -22,6 +22,15 @@ import {
 } from "./envelope-document.ts";
 
 export const envelopeStatusSchema = z.enum(envelopeStatuses);
+export const dashboardEnvelopeFilterSchema = z.enum([
+  "all",
+  "draft",
+  "sent",
+  "completed",
+  "declined",
+  "voided",
+  "scheduled-deletion",
+]);
 export const downloadFileTypeSchema = z.enum(downloadFileTypes);
 export const auditEventTypeSchema = z.enum(auditEventTypes);
 export const auditActorTypeSchema = z.enum(auditActorTypes);
@@ -119,6 +128,7 @@ export const manualNudgeResponseSchema = z.object({
 
 export const envelopeListFiltersSchema = z.object({
   status: envelopeStatusSchema.optional(),
+  dashboardFilter: dashboardEnvelopeFilterSchema.optional(),
   search: optionalTrimmedString(160),
   page: z.coerce.number().int().positive().default(1),
   limit: z.coerce.number().int().positive().max(100).default(20),
@@ -212,6 +222,9 @@ export type VoidEnvelopeResponse = z.infer<typeof voidEnvelopeResponseSchema>;
 export type CopyEnvelopeResponse = z.infer<typeof copyEnvelopeResponseSchema>;
 export type ManualNudgeResponse = z.infer<typeof manualNudgeResponseSchema>;
 export type EnvelopeListFilters = z.infer<typeof envelopeListFiltersSchema>;
+export type DashboardEnvelopeFilter = z.infer<
+  typeof dashboardEnvelopeFilterSchema
+>;
 export type DownloadRequest = z.infer<typeof downloadRequestSchema>;
 export type EnvelopePageRecord = z.infer<typeof envelopePageSchema>;
 export type AuditEventRecord = z.infer<typeof auditEventRecordSchema>;
