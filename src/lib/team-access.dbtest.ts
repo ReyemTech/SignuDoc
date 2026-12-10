@@ -872,3 +872,31 @@ test("dashboard scope availability ignores filters and search without exposing p
   assert.deepEqual(everyone.envelopes, []);
   assert.equal(everyone.hasAnyInScope, true);
 });
+
+test("dashboard search finds an envelope by only its copy recipient email", async () => {
+  const { envelopeId } = await createEnvelope(owner.id, "sent", {
+    title: "Contract with a copy recipient",
+  });
+  const copyEmail = `${randomUUID()}@copy.example.test`;
+  const viewers = [
+    [owner, "mine"],
+    [teammate, "team"],
+    [admin, "all"],
+  ] as const;
+  const filters = { dashboardFilter: "all" as const, search: copyEmail };
+
+  // Before adding the CC, the title, sender, and signing recipient do not match.
+  for (const [viewer, list] of viewers) {
+    assert.deepEqual(await listed(viewer, list, filters), []);
+  }
+
+  await database.query(
+    `insert into signers (id, envelope_id, name, email, sign_order, status, role)
+      values ($1, $2, 'Casey Copy', $3, 2, 'pending', 'cc')`,
+    [randomUUID(), envelopeId, copyEmail],
+  );
+
+  for (const [viewer, list] of viewers) {
+    assert.deepEqual(await listed(viewer, list, filters), [envelopeId]);
+  }
+});
