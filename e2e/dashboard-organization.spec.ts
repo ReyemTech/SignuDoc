@@ -56,10 +56,12 @@ test("teammates can independently organize the same envelope without changing it
   request,
 }) => {
   const database = new pg.Client({ connectionString: e2eDatabaseUrl });
-  const [senderId, teammateId, teamId, sentId, draftId] = Array.from(
-    { length: 5 },
+  const [senderId, teammateId, teamId, draftId] = Array.from(
+    { length: 4 },
     () => randomUUID(),
   );
+  // The envelope ID column also supports existing non-UUID IDs.
+  const sentId = `legacy-${randomUUID()}`;
   const otherContext = await browser.newContext();
   const teammate = await otherContext.newPage();
   const endpoint = "/api/envelope-organization";
@@ -216,6 +218,21 @@ test("teammates can independently organize the same envelope without changing it
     await expect(
       dialog.getByRole("option", { name: "Filed leases" }),
     ).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).not.toBeVisible();
+    await expect
+      .poll(() => Object.fromEntries(new URL(page.url()).searchParams))
+      .toEqual({
+        view: "team",
+        q: "lease",
+        filter: "sent",
+        tag: selected.get("tag"),
+      });
+    await expect(senderCard).toBeVisible();
+
+    await folderFilter.selectOption("unfiled");
+    await expect(page).toHaveURL(/[?&]folder=unfiled(?:&|$)/);
+    await organize.click();
     await dialog
       .locator("summary")
       .filter({ hasText: /^Tags$/ })
@@ -229,7 +246,10 @@ test("teammates can independently organize the same envelope without changing it
     );
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
 
-    await page.goto("/dashboard?view=team&folder=unfiled");
+    await expect(dialog).not.toBeVisible();
+    await expect
+      .poll(() => Object.fromEntries(new URL(page.url()).searchParams))
+      .toEqual({ view: "team", q: "lease", filter: "sent", folder: "unfiled" });
     await expect(senderCard).toBeVisible();
     await expect(senderCard).not.toContainText(
       /Filed leases|Renewal|Team follow-up/,
@@ -250,6 +270,33 @@ test("teammates can independently organize the same envelope without changing it
     await database.query('delete from public."user" where id = any($1)', [
       [senderId, teammateId],
     ]);
+    await database.end();
+  }
+});
+
+test("the organization API rejects an envelope ID containing a NUL", async ({
+  page,
+}) => {
+  const database = new pg.Client({ connectionString: e2eDatabaseUrl });
+  const userId = randomUUID();
+
+  await database.connect();
+  try {
+    await startSignInWindowAfresh(database);
+    await signIn(database, page.request, userId);
+
+    const response = await page.request.patch(
+      "/api/envelopes/legacy%00id/organization",
+      {
+        data: { folderId: null, tagIds: [] },
+      },
+    );
+    expect(response.status()).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "Choose a valid envelope.",
+    });
+  } finally {
+    await database.query('delete from public."user" where id = $1', [userId]);
     await database.end();
   }
 });

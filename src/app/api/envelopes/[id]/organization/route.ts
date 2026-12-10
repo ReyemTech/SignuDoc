@@ -16,6 +16,15 @@ export async function PATCH(
   const session = await requireVerifiedSenderSession(request);
   if (session instanceof Response) return session;
 
+  const { id } = await context.params;
+  // Envelope IDs are stored as text. PostgreSQL cannot store a NUL byte.
+  if (!id || id.includes("\0")) {
+    return NextResponse.json(
+      { error: "Choose a valid envelope." },
+      { status: 400 },
+    );
+  }
+
   const parsed = setEnvelopeOrganizationSchema.safeParse(
     await request.json().catch(() => null),
   );
@@ -26,7 +35,6 @@ export async function PATCH(
     );
   }
 
-  const { id } = await context.params;
   try {
     await setEnvelopeOrganization(session.user.id, id, parsed.data);
     return new NextResponse(null, { status: 204 });

@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 
 import { ShellButton } from "@/components/shared/form-shell";
 import { Button } from "@/components/ui/button";
@@ -66,6 +66,7 @@ export function EnvelopeOrganizationDialog({
 }: EnvelopeOrganizationDialogProps) {
   const router = useRouter();
   const assignmentFormId = useId();
+  const deletedFilters = useRef<Partial<Record<Kind, string>>>({});
   const [labels, setLabels] = useState<Record<Kind, readonly Label[]>>({
     folder: folders,
     tag: tags,
@@ -87,13 +88,33 @@ export function EnvelopeOrganizationDialog({
     setErrorMessage("");
   }
 
+  function closeDialog(refresh = false) {
+    const url = new URL(window.location.href);
+    const previousSearch = url.search;
+    for (const kind of ["folder", "tag"] as const) {
+      const deletedId = deletedFilters.current[kind];
+      if (
+        deletedId &&
+        url.searchParams.get(kind)?.toLowerCase() === deletedId
+      ) {
+        url.searchParams.delete(kind);
+      }
+    }
+
+    onClose();
+    if (url.search !== previousSearch) {
+      router.replace(`/dashboard${url.search}${url.hash}`, { scroll: false });
+    } else if (refresh) {
+      router.refresh();
+    }
+  }
+
   async function save(change: () => Promise<void>) {
     if (isSaving) return;
     setIsSaving(true);
     setErrorMessage("");
     try {
       await change();
-      router.refresh();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : fallbackError);
     } finally {
@@ -110,7 +131,7 @@ export function EnvelopeOrganizationDialog({
         "PATCH",
         { folderId: folderId || null, tagIds },
       );
-      onClose();
+      closeDialog(true);
     });
   }
 
@@ -125,6 +146,16 @@ export function EnvelopeOrganizationDialog({
         : labelsEndpoint;
       if (action === "Delete") {
         await sendChange(endpoint, "DELETE");
+
+        // Changing the filter remounts the dashboard, so defer it until the
+        // dialog closes and the viewer has finished editing their labels.
+        const currentFilter = new URLSearchParams(window.location.search).get(
+          kind,
+        );
+        if (currentFilter?.toLowerCase() === label.id) {
+          deletedFilters.current[kind] = label.id;
+        }
+
         setLabels((current) => ({
           ...current,
           [kind]: current[kind].filter(({ id }) => id !== label.id),
@@ -148,6 +179,7 @@ export function EnvelopeOrganizationDialog({
       }
 
       startEdit(null);
+      router.refresh();
     });
   }
 
@@ -155,7 +187,7 @@ export function EnvelopeOrganizationDialog({
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !isSaving) onClose();
+        if (!open && !isSaving) closeDialog();
       }}
     >
       <DialogContent
@@ -349,7 +381,7 @@ export function EnvelopeOrganizationDialog({
         <DialogFooter>
           <ShellButton
             disabled={isSaving}
-            onClick={onClose}
+            onClick={() => closeDialog()}
             variant="secondary"
           >
             {envelope ? "Cancel" : "Close"}
