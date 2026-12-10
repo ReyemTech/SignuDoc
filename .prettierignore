@@ -5,3 +5,6 @@ tsconfig.tsbuildinfo
 
 # Helm templates use Go template syntax within YAML.
 charts/signudoc/templates/
+
+# This entire subtree contains ephemeral local workflow output.
+.superpowers/sdd/
