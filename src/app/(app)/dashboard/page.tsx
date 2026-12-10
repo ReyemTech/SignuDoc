@@ -7,6 +7,7 @@ import {
 import { isAdminUser } from "@/lib/auth/admin";
 import { getAuthSession } from "@/lib/auth/server";
 import { getDb } from "@/lib/db/connection";
+import { listEnvelopeOrganizationForUser } from "@/lib/envelope-organization";
 import {
   listAllEnvelopesForAdmin,
   listEnvelopesForUser,
@@ -18,6 +19,7 @@ import {
   dashboardPageHref,
   parseDashboardFilter,
 } from "@/lib/dashboard-filter";
+import { dashboardOrganizationFiltersSchema } from "@/lib/schemas/envelope";
 import { listTeamsForUser } from "@/lib/teams";
 
 /** Envelopes on one page of the dashboard. */
@@ -39,6 +41,10 @@ export default async function DashboardPage({
   const params = await searchParams;
   const requestedView = parseDashboardView(firstValue(params.view));
   const filter = parseDashboardFilter(firstValue(params.filter));
+  const organizationFilters = dashboardOrganizationFiltersSchema.parse({
+    folderId: firstValue(params.folder),
+    tagId: firstValue(params.tag),
+  });
   const search = firstValue(params.q).trim().slice(0, 160);
   const requestedPage = Number.parseInt(firstValue(params.page), 10);
   const page =
@@ -46,6 +52,9 @@ export default async function DashboardPage({
       ? requestedPage
       : 1;
   let result: DashboardEnvelopePage | undefined;
+  let organizationChoices: Awaited<
+    ReturnType<typeof listEnvelopeOrganizationForUser>
+  > = { folders: [], tags: [] };
   let initialState: DashboardShellState = "error";
   // Whose envelopes can be shown: one's own, one's teams' too when one is
   // on a team, and every sent one for an administrator.
@@ -71,42 +80,55 @@ export default async function DashboardPage({
       dashboardFilter: filter,
       limit: DASHBOARD_PAGE_SIZE,
       page,
+      ...organizationFilters,
       ...(search ? { search } : {}),
     };
 
-    result = !session
-      ? { envelopes: [], hasMore: false, hasAnyInScope: false }
-      : view === "all"
-        ? await listAllEnvelopesForAdmin(session.user.id, filters, database)
-        : view === "team"
-          ? await listTeamEnvelopesForUser(session.user.id, filters, database)
-          : await listEnvelopesForUser(session.user.id, filters, database);
+    if (session) {
+      const list =
+        view === "all"
+          ? listAllEnvelopesForAdmin
+          : view === "team"
+            ? listTeamEnvelopesForUser
+            : listEnvelopesForUser;
+      [result, organizationChoices] = await Promise.all([
+        list(session.user.id, filters, database),
+        listEnvelopeOrganizationForUser(session.user.id, database),
+      ]);
+    } else {
+      result = { envelopes: [], hasMore: false, hasAnyInScope: false };
+    }
     initialState = dashboardInitialState({
       envelopeCount: result.envelopes.length,
       filter,
       hasAnyInScope: result.hasAnyInScope,
       page,
       search,
+      ...organizationFilters,
     });
   } catch {
     initialState = "error";
   }
 
+  const urlFilters = { search, view, filter, ...organizationFilters };
+
   return (
     <DashboardShell
       // A new search, filter, view, or page starts with the submitted search.
-      key={JSON.stringify([view, search, filter, page])}
+      key={JSON.stringify([urlFilters, page])}
       filter={filter}
       envelopes={result?.envelopes}
       initialSearch={search}
       initialState={initialState}
+      {...organizationChoices}
+      {...organizationFilters}
       pagination={{
         newerHref:
           page > 1
-            ? dashboardPageHref({ page: page - 1, search, view, filter })
+            ? dashboardPageHref({ ...urlFilters, page: page - 1 })
             : undefined,
         olderHref: result?.hasMore
-          ? dashboardPageHref({ page: page + 1, search, view, filter })
+          ? dashboardPageHref({ ...urlFilters, page: page + 1 })
           : undefined,
       }}
       view={views.length > 1 ? view : undefined}

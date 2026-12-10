@@ -20,6 +20,7 @@ import {
   envelopeDocumentPageSchema,
   pdfSha256Schema,
 } from "./envelope-document.ts";
+import { personalEnvelopeOrganizationIdSchema } from "./envelope-organization.ts";
 
 export const envelopeStatusSchema = z.enum(envelopeStatuses);
 export const dashboardEnvelopeFilterSchema = z.enum([
@@ -126,13 +127,22 @@ export const manualNudgeResponseSchema = z.object({
   signerName: z.string().trim().min(1).max(160),
 });
 
-export const envelopeListFiltersSchema = z.object({
-  status: envelopeStatusSchema.optional(),
-  dashboardFilter: dashboardEnvelopeFilterSchema.optional(),
-  search: optionalTrimmedString(160),
-  page: z.coerce.number().int().positive().default(1),
-  limit: z.coerce.number().int().positive().max(100).default(20),
+export const dashboardOrganizationFiltersSchema = z.object({
+  folderId: z
+    .union([z.literal("unfiled"), personalEnvelopeOrganizationIdSchema])
+    .optional()
+    .catch(undefined),
+  tagId: personalEnvelopeOrganizationIdSchema.optional().catch(undefined),
 });
+
+export const envelopeListFiltersSchema =
+  dashboardOrganizationFiltersSchema.extend({
+    status: envelopeStatusSchema.optional(),
+    dashboardFilter: dashboardEnvelopeFilterSchema.optional(),
+    search: optionalTrimmedString(160),
+    page: z.coerce.number().int().positive().default(1),
+    limit: z.coerce.number().int().positive().max(100).default(20),
+  });
 
 export const downloadRequestSchema = z.object({
   type: downloadFileTypeSchema,

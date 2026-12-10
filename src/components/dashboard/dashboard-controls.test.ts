@@ -114,6 +114,7 @@ test("dashboard renders the server page without applying another status or searc
           statusLabel: "Completed",
           contextLine: "Scheduled for deletion",
           createdAtLabel: "Dec 9, 2026",
+          organization: { folder: null, tags: [] },
           searchableEmails: [],
         },
       ],

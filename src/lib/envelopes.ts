@@ -18,6 +18,10 @@ import {
 } from "./retention.ts";
 import { isMultiDocumentEnvelopesEnabled } from "./multi-document-config.ts";
 import {
+  getEnvelopeOrganizationForEnvelopes,
+  type EnvelopeOrganization,
+} from "./envelope-organization.ts";
+import {
   listEnvelopeDocuments,
   documentPreview,
 } from "./envelope-documents.ts";
@@ -415,6 +419,7 @@ export type DashboardEnvelopeListItem = {
   /** Out for signature and past its deadline. */
   expired?: boolean;
   id: string;
+  organization: EnvelopeOrganization;
   searchableEmails: readonly string[];
   /** Who sent it, in a team's list or in an administrator's of all. */
   senderLabel?: string;
@@ -2354,6 +2359,31 @@ async function listEnvelopes(
     }
   }
 
+  if (parsedFilters.folderId) {
+    const folderAssignment = `SELECT 1
+      FROM personal_envelope_folder_assignments
+      WHERE user_id = $1 AND envelope_id = envelopes.id`;
+    if (parsedFilters.folderId === "unfiled") {
+      clauses.push(`NOT EXISTS (${folderAssignment})`);
+    } else {
+      clauses.push(
+        `EXISTS (${folderAssignment} AND folder_id = $${String(nextParamIndex)})`,
+      );
+      values.push(parsedFilters.folderId);
+      nextParamIndex += 1;
+    }
+  }
+
+  if (parsedFilters.tagId) {
+    clauses.push(`EXISTS (
+      SELECT 1 FROM personal_envelope_tag_assignments
+      WHERE user_id = $1 AND envelope_id = envelopes.id
+        AND tag_id = $${String(nextParamIndex)}
+    )`);
+    values.push(parsedFilters.tagId);
+    nextParamIndex += 1;
+  }
+
   if (parsedFilters.search) {
     const searchPlaceholder = `$${String(nextParamIndex)}`;
     clauses.push(
@@ -2431,12 +2461,17 @@ async function listEnvelopes(
   const hasMore = rows.length > parsedFilters.limit;
   const envelopes = rows.slice(0, parsedFilters.limit).map(mapEnvelopeRow);
   const envelopeIds = envelopes.map((envelope) => envelope.id);
-  const [signersByEnvelope, fieldsByEnvelope, copyRecipientsByEnvelope] =
-    await Promise.all([
-      listSignersForEnvelopeIds(envelopeIds, database),
-      listFieldsForEnvelopeIds(envelopeIds, database),
-      listCopyRecipientsForEnvelopeIds(envelopeIds, database),
-    ]);
+  const [
+    signersByEnvelope,
+    fieldsByEnvelope,
+    copyRecipientsByEnvelope,
+    organizationByEnvelope,
+  ] = await Promise.all([
+    listSignersForEnvelopeIds(envelopeIds, database),
+    listFieldsForEnvelopeIds(envelopeIds, database),
+    listCopyRecipientsForEnvelopeIds(envelopeIds, database),
+    getEnvelopeOrganizationForEnvelopes(viewerUserId, envelopeIds, database),
+  ]);
   const sendersById = showsSenders
     ? await listSendersById(
         envelopes.map((envelope) => envelope.userId),
@@ -2464,6 +2499,10 @@ async function listEnvelopes(
       createdAtLabel: formatShortDate(envelope.createdAt),
       expired: isEnvelopeExpired(envelope, Math.floor(Date.now() / 1000)),
       id: envelope.id,
+      organization: organizationByEnvelope.get(envelope.id) ?? {
+        folder: null,
+        tags: [],
+      },
       // The search on the server matches copy recipients too.
       searchableEmails: [
         ...signers,
