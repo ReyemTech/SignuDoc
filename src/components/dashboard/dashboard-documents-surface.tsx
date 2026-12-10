@@ -3,6 +3,7 @@ import Link from "next/link";
 import type { ChangeEventHandler, ReactNode } from "react";
 
 import { cn } from "@/lib/cn";
+import type { DashboardEnvelopeFilter } from "@/lib/schemas/envelope";
 import type { DashboardEnvelopeListItem } from "@/lib/envelopes";
 import {
   DocumentThumbnail,
@@ -11,7 +12,8 @@ import {
 import { ShellButton, StaticShellButton } from "@/components/shared/form-shell";
 import { PageHeader } from "@/components/shared/page-header";
 
-export type DashboardShellState = "default" | "empty" | "error";
+export type DashboardShellState =
+  "archive-empty" | "default" | "empty" | "error";
 
 /**
  * Whose envelopes the dashboard lists: one's own, one's teams' too, or, for
@@ -43,30 +45,24 @@ export type DashboardPagination = {
   olderHref?: string;
 };
 
+/** Labels retained for the static landing preview. */
 export type DashboardFilter =
   "All" | "Draft" | "Sent" | "Completed" | "Declined" | "Voided";
 
 type EnvelopeStatus = "draft" | "sent" | "completed" | "declined" | "voided";
 
-export const filterOptions: readonly DashboardFilter[] = [
-  "All",
-  "Draft",
-  "Sent",
-  "Completed",
-  "Declined",
-  "Voided",
+export const filterOptions: readonly {
+  value: DashboardEnvelopeFilter;
+  label: string;
+}[] = [
+  { value: "all", label: "All" },
+  { value: "draft", label: "Draft" },
+  { value: "sent", label: "Sent" },
+  { value: "completed", label: "Completed" },
+  { value: "declined", label: "Declined" },
+  { value: "voided", label: "Voided" },
+  { value: "scheduled-deletion", label: "Scheduled for deletion" },
 ];
-
-export const dashboardStatusFilterMap: Record<
-  Exclude<DashboardFilter, "All">,
-  EnvelopeStatus
-> = {
-  Completed: "completed",
-  Declined: "declined",
-  Draft: "draft",
-  Sent: "sent",
-  Voided: "voided",
-};
 
 const documentsDescription =
   "Track drafts, sent envelopes, and completed agreements in one place.";
@@ -97,16 +93,19 @@ type DashboardDocumentsHeaderProps = {
 
 type DashboardDocumentsPanelProps = {
   envelopes: readonly DashboardEnvelopeListItem[];
-  filteredEnvelopes: readonly DashboardEnvelopeListItem[];
+  /** Static landing preview compatibility; the dashboard uses envelopes directly. */
+  filteredEnvelopes?: readonly DashboardEnvelopeListItem[];
+  filter?: DashboardEnvelopeFilter;
+  initialState?: DashboardShellState;
   interactive?: boolean;
   isError?: boolean;
-  onFilterChange?: (filter: DashboardFilter) => void;
+  onFilterChange?: (filter: DashboardEnvelopeFilter) => void;
   onReset?: () => void;
   onRetry?: () => void;
   onSearchChange?: ChangeEventHandler<HTMLInputElement>;
   pagination?: DashboardPagination;
   searchValue: string;
-  selectedFilter: DashboardFilter;
+  selectedFilter?: DashboardFilter;
   view?: DashboardView;
 };
 
@@ -188,6 +187,8 @@ export function DashboardDocumentsHeader({
 export function DashboardDocumentsPanel({
   envelopes,
   filteredEnvelopes,
+  filter = "all",
+  initialState = "default",
   interactive = true,
   isError = false,
   onFilterChange,
@@ -199,7 +200,13 @@ export function DashboardDocumentsPanel({
   selectedFilter,
   view,
 }: DashboardDocumentsPanelProps) {
+  const visibleEnvelopes = interactive
+    ? envelopes
+    : (filteredEnvelopes ?? envelopes);
   const hasSeededEnvelopes = envelopes.length > 0;
+  const selectedValue = interactive
+    ? filter
+    : (selectedFilter?.toLowerCase() ?? filter);
 
   return (
     <section className="space-y-4" data-animate="enter" data-animate-delay="1">
@@ -209,38 +216,44 @@ export function DashboardDocumentsPanel({
           className="segmented self-start"
           role="group"
         >
-          {filterOptions.map((filter) => {
-            const isActive = filter === selectedFilter;
+          {filterOptions
+            .filter(
+              (option) => interactive || option.value !== "scheduled-deletion",
+            )
+            .map((option) => {
+              const isActive = option.value === selectedValue;
 
-            if (!interactive) {
+              if (!interactive) {
+                return (
+                  <span
+                    className="segmented-item"
+                    data-active={isActive}
+                    key={option.value}
+                  >
+                    {option.label}
+                  </span>
+                );
+              }
+
               return (
-                <span
+                <button
+                  aria-pressed={isActive}
                   className="segmented-item"
-                  data-active={isActive}
-                  key={filter}
+                  key={option.value}
+                  onClick={() => onFilterChange?.(option.value)}
+                  type="button"
                 >
-                  {filter}
-                </span>
+                  {option.label}
+                </button>
               );
-            }
-
-            return (
-              <button
-                aria-pressed={isActive}
-                className="segmented-item"
-                key={filter}
-                onClick={() => onFilterChange?.(filter)}
-                type="button"
-              >
-                {filter}
-              </button>
-            );
-          })}
+            })}
         </div>
 
-        {/* Typing narrows what is shown; Enter searches every envelope,
-            not only this page. */}
+        {/* Enter submits a search across every envelope in this filter. */}
         <SearchForm interactive={interactive}>
+          {interactive ? (
+            <input name="filter" type="hidden" value={filter} />
+          ) : null}
           {view && view !== "mine" ? (
             <input name="view" type="hidden" value={view} />
           ) : null}
@@ -265,16 +278,22 @@ export function DashboardDocumentsPanel({
         <ErrorBanner interactive={interactive} onRetry={onRetry} />
       ) : null}
 
-      {filteredEnvelopes.length > 0 ? (
-        <EnvelopeGrid envelopes={filteredEnvelopes} interactive={interactive} />
-      ) : hasSeededEnvelopes || searchValue || pagination?.newerHref ? (
+      {visibleEnvelopes.length > 0 ? (
+        <EnvelopeGrid envelopes={visibleEnvelopes} interactive={interactive} />
+      ) : initialState === "archive-empty" ? (
+        <ArchiveEmptyState />
+      ) : !isError &&
+        (interactive ||
+          hasSeededEnvelopes ||
+          searchValue ||
+          pagination?.newerHref) ? (
         <NoResultsState interactive={interactive} onReset={onReset} />
       ) : null}
 
       {!isError && (hasSeededEnvelopes || pagination?.newerHref) ? (
         <div className="flex flex-wrap items-center justify-between gap-3 px-1">
           <p className="text-[0.8125rem] text-(--tertiary)">
-            Showing {filteredEnvelopes.length} of {envelopes.length} envelopes
+            Showing {visibleEnvelopes.length} of {envelopes.length} envelopes
             {pagination?.newerHref || pagination?.olderHref
               ? " on this page"
               : ""}
@@ -486,6 +505,22 @@ function NoResultsState({ interactive, onReset }: NoResultsStateProps) {
             </StaticShellButton>
           )}
         </div>
+      </div>
+    </div>
+  );
+}
+
+function ArchiveEmptyState() {
+  return (
+    <div className="panel px-6 py-12 text-center">
+      <div className="mx-auto max-w-md space-y-3">
+        <h2 className="text-xl font-extrabold tracking-[-0.02em] text-(--fg)">
+          No active envelopes
+        </h2>
+        <p className="text-sm leading-6 text-(--secondary)">
+          Your archived envelopes are still available. Select Voided or
+          Scheduled for deletion above to find them.
+        </p>
       </div>
     </div>
   );

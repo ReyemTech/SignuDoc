@@ -1,6 +1,7 @@
 import { DashboardShell } from "@/components/dashboard/dashboard-shell";
 import {
   parseDashboardView,
+  type DashboardShellState,
   type DashboardView,
 } from "@/components/dashboard/dashboard-documents-surface";
 import { isAdminUser } from "@/lib/auth/admin";
@@ -12,6 +13,11 @@ import {
   listTeamEnvelopesForUser,
   type DashboardEnvelopePage,
 } from "@/lib/envelopes";
+import {
+  dashboardInitialState,
+  dashboardPageHref,
+  parseDashboardFilter,
+} from "@/lib/dashboard-filter";
 import { listTeamsForUser } from "@/lib/teams";
 
 /** Envelopes on one page of the dashboard. */
@@ -25,34 +31,6 @@ function firstValue(value: string | string[] | undefined): string {
   return (Array.isArray(value) ? value[0] : value) ?? "";
 }
 
-function buildDashboardHref({
-  page,
-  search,
-  view,
-}: {
-  page: number;
-  search: string;
-  view: DashboardView;
-}): string {
-  const params = new URLSearchParams();
-
-  if (view !== "mine") {
-    params.set("view", view);
-  }
-
-  if (search) {
-    params.set("q", search);
-  }
-
-  if (page > 1) {
-    params.set("page", String(page));
-  }
-
-  const query = params.toString();
-
-  return query ? `/dashboard?${query}` : "/dashboard";
-}
-
 export default async function DashboardPage({
   searchParams,
 }: DashboardPageProps) {
@@ -60,6 +38,7 @@ export default async function DashboardPage({
   const database = getDb();
   const params = await searchParams;
   const requestedView = parseDashboardView(firstValue(params.view));
+  const filter = parseDashboardFilter(firstValue(params.filter));
   const search = firstValue(params.q).trim().slice(0, 160);
   const requestedPage = Number.parseInt(firstValue(params.page), 10);
   const page =
@@ -67,7 +46,7 @@ export default async function DashboardPage({
       ? requestedPage
       : 1;
   let result: DashboardEnvelopePage | undefined;
-  let initialState: "default" | "empty" | "error" = "error";
+  let initialState: DashboardShellState = "error";
   // Whose envelopes can be shown: one's own, one's teams' too when one is
   // on a team, and every sent one for an administrator.
   let views: DashboardView[] = ["mine"];
@@ -89,6 +68,7 @@ export default async function DashboardPage({
     }
 
     const filters = {
+      dashboardFilter: filter,
       limit: DASHBOARD_PAGE_SIZE,
       page,
       ...(search ? { search } : {}),
@@ -101,30 +81,32 @@ export default async function DashboardPage({
         : view === "team"
           ? await listTeamEnvelopesForUser(session.user.id, filters, database)
           : await listEnvelopesForUser(session.user.id, filters, database);
-    // Nothing at all yet, as opposed to nothing that matches or nothing
-    // on this page.
-    initialState =
-      result.envelopes.length === 0 && !search && page === 1
-        ? "empty"
-        : "default";
+    initialState = dashboardInitialState({
+      envelopeCount: result.envelopes.length,
+      filter,
+      hasAnyInScope: result.hasAnyInScope,
+      page,
+      search,
+    });
   } catch {
     initialState = "error";
   }
 
   return (
     <DashboardShell
-      // A new search or view starts the shell afresh, with its own search box.
-      key={`${view}:${search}`}
+      // A new search, filter, view, or page starts with the submitted search.
+      key={JSON.stringify([view, search, filter, page])}
+      filter={filter}
       envelopes={result?.envelopes}
       initialSearch={search}
       initialState={initialState}
       pagination={{
         newerHref:
           page > 1
-            ? buildDashboardHref({ page: page - 1, search, view })
+            ? dashboardPageHref({ page: page - 1, search, view, filter })
             : undefined,
         olderHref: result?.hasMore
-          ? buildDashboardHref({ page: page + 1, search, view })
+          ? dashboardPageHref({ page: page + 1, search, view, filter })
           : undefined,
       }}
       view={views.length > 1 ? view : undefined}
