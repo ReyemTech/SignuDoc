@@ -70,6 +70,22 @@ test("dashboard search submits its selected archive filter and scope without a p
   assert.match(html, /No documents match your search/);
 });
 
+test("Everyone search omits the default All filter from the submitted fields", () => {
+  const html = renderToStaticMarkup(
+    createElement(DashboardDocumentsPanel, {
+      envelopes: [],
+      filter: "all",
+      searchValue: "member@example.com",
+      onSearchChange: () => {},
+      view: "all",
+    }),
+  );
+  assert.match(html, /<form[^>]*method="get"[^>]*>/);
+  assert.match(html, /<input[^>]*name="view"[^>]*value="all"/);
+  assert.match(html, /<input[^>]*name="q"[^>]*value="member@example.com"/);
+  assert.doesNotMatch(html, /<input[^>]*name="filter"/);
+});
+
 test("archive-only dashboard exposes archive filters without the first-run upload prompt", () => {
   const html = renderToStaticMarkup(
     createElement(DashboardShell, {

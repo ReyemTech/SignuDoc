@@ -251,7 +251,7 @@ export function DashboardDocumentsPanel({
 
         {/* Enter submits a search across every envelope in this filter. */}
         <SearchForm interactive={interactive}>
-          {interactive ? (
+          {interactive && filter !== "all" ? (
             <input name="filter" type="hidden" value={filter} />
           ) : null}
           {view && view !== "mine" ? (
