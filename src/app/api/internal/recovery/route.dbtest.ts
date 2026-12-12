@@ -109,7 +109,7 @@ test("authenticated status is read-only and a bounded POST delivers the queued c
   assert.equal((await idle.json()).processed, 0);
 });
 
-test("attention rejects an otherwise idle drain and status only exposes its allowlisted fields", async () => {
+test("attention degrades health without failing an otherwise completed drain", async () => {
   const { id } = await enqueueRecoveryJob(
     {
       kind: "email",
@@ -124,7 +124,7 @@ test("attention rejects an otherwise idle drain and status only exposes its allo
       [id, "private-fixture-provider-error recipient@example.test"],
     );
     const response = await POST(request("POST"));
-    assert.equal(response.status, 503);
+    assert.equal(response.status, 200);
     const body = await response.text();
     assert.doesNotMatch(
       body,
@@ -133,15 +133,25 @@ test("attention rejects an otherwise idle drain and status only exposes its allo
     const summary = JSON.parse(body);
     assert.equal(summary.status, "ran");
     assert.equal(summary.processed, 0);
+    assert.equal(summary.health.status, "degraded");
     assert.equal(summary.health.counts.needs_attention, 1);
     assert.deepEqual(summary.health.attention, [
       { id, kind: "email", code: "job_failed", attempts: 12 },
     ]);
     assert.equal(summary.health.pendingSigningLockAlerts, 0);
+    const unchangedJob = await database.query(
+      "SELECT state, attempts FROM recovery_jobs WHERE id = $1",
+      [id],
+    );
+    assert.deepEqual(unchangedJob.rows, [
+      { state: "needs_attention", attempts: 12 },
+    ]);
 
     const status = await GET(request("GET"));
     assert.equal(status.status, 200);
-    assert.deepEqual((await status.json()).health, summary.health);
+    const statusBody = await status.json();
+    assert.equal(statusBody.status, "degraded");
+    assert.deepEqual(statusBody.health, summary.health);
   } finally {
     await database.query("DELETE FROM recovery_jobs WHERE id = $1", [id]);
   }

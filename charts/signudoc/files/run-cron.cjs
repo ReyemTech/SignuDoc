@@ -6,6 +6,32 @@ function isCount(value) {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
+function isRecoveryHealth(health) {
+  return (
+    health &&
+    typeof health === "object" &&
+    ["ready", "degraded"].includes(health.status) &&
+    ["pending", "running", "succeeded", "needs_attention", "cancelled"].every(
+      (state) => isCount(health.counts?.[state]),
+    ) &&
+    Array.isArray(health.attention) &&
+    health.attention.every(
+      (item) =>
+        item &&
+        typeof item.id === "string" &&
+        ["email", "finalize_envelope"].includes(item.kind) &&
+        (item.code === null || typeof item.code === "string") &&
+        isCount(item.attempts),
+    ) &&
+    health.attention.length <= health.counts.needs_attention &&
+    isCount(health.pendingSigningLockAlerts) &&
+    health.status ===
+      (health.counts.needs_attention > 0 || health.pendingSigningLockAlerts > 0
+        ? "degraded"
+        : "ready")
+  );
+}
+
 function isCompletedSummary(path, summary) {
   if (
     !summary ||
@@ -25,12 +51,7 @@ function isCompletedSummary(path, summary) {
       summary.processed <= 20 &&
       summary.failed === 0 &&
       summary.budgetExhausted === false &&
-      ["pending", "running", "succeeded", "needs_attention", "cancelled"].every(
-        (state) => isCount(health?.counts?.[state]),
-      ) &&
-      health.counts.needs_attention === 0 &&
-      noFailures(health.attention) &&
-      health.pendingSigningLockAlerts === 0
+      isRecoveryHealth(health)
     );
   }
 

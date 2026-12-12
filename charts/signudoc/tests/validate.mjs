@@ -510,6 +510,7 @@ const recoveryReport = {
   failed: 0,
   budgetExhausted: false,
   health: {
+    status: "ready",
     counts: {
       pending: 0,
       running: 0,
@@ -559,6 +560,27 @@ const cases = [
     200,
     {
       ...recoveryReport,
+      health: {
+        ...recoveryReport.health,
+        status: "degraded",
+        counts: { ...recoveryReport.health.counts, needs_attention: 1 },
+        attention: [
+          {
+            id: "00000000-0000-4000-8000-000000000001",
+            kind: "email",
+            code: "provider_outcome_unknown",
+            attempts: 12,
+          },
+        ],
+      },
+    },
+    0,
+  ],
+  [
+    "recovery",
+    200,
+    {
+      ...recoveryReport,
       health: { ...recoveryReport.health, attention: ["private-body"] },
     },
     1,
@@ -568,9 +590,13 @@ const cases = [
     200,
     {
       ...recoveryReport,
-      health: { ...recoveryReport.health, pendingSigningLockAlerts: 1 },
+      health: {
+        ...recoveryReport.health,
+        status: "degraded",
+        pendingSigningLockAlerts: 1,
+      },
     },
-    1,
+    0,
   ],
   ["recovery", 200, "private-body", 1],
   ["recovery", 503, { error: "private-body" }, 1],
