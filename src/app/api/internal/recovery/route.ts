@@ -39,12 +39,25 @@ function isAuthorized(request: Request) {
   return timingSafeEqual(digest(token), digest(secret));
 }
 
+function isHealthDegraded(health: {
+  counts: { needs_attention: number };
+  pendingSigningLockAlerts: number;
+}) {
+  return (
+    health.counts.needs_attention > 0 || health.pendingSigningLockAlerts > 0
+  );
+}
+
 async function readHealth() {
   const budget = createRecoveryBudget(HEALTH_BUDGET_MS);
   try {
-    return await getRecoveryQueueHealth({
+    const health = await getRecoveryQueueHealth({
       database: createBoundedRecoveryDatabase(getDb(), budget),
     });
+    return {
+      ...health,
+      status: isHealthDegraded(health) ? "degraded" : "ready",
+    };
   } finally {
     budget.dispose();
   }
@@ -62,27 +75,31 @@ async function handle(request: Request, drain: boolean) {
   }
 
   try {
-    if (!drain)
+    if (!drain) {
+      const health = await readHealth();
       return json({
-        status: "ready",
+        status: isHealthDegraded(health) ? "degraded" : "ready",
         enabled: true,
-        health: await readHealth(),
+        health,
       });
+    }
 
     const summary = await runRecoveryJobs({
       limit: DRAIN_LIMIT,
       maxDurationMs: DRAIN_BUDGET_MS,
     });
     const health = await readHealth();
-    const healthy =
-      summary.enabled &&
-      summary.failed === 0 &&
-      !summary.budgetExhausted &&
-      health.counts.needs_attention === 0 &&
-      health.attention.length === 0 &&
-      health.pendingSigningLockAlerts === 0;
+    const completed =
+      summary.enabled && summary.failed === 0 && !summary.budgetExhausted;
 
-    return json({ status: "ran", ...summary, health }, healthy ? 200 : 503);
+    return json(
+      {
+        status: "ran",
+        ...summary,
+        health,
+      },
+      completed ? 200 : 503,
+    );
   } catch {
     // Never expose driver errors, request bodies, or job payloads to callers or logs.
     console.error(
