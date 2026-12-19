@@ -501,10 +501,29 @@ assert.equal(
   ).length,
   1,
 );
-assert.throws(
-  () => render("--set", "clientIpHeader=   "),
-  /clientIpHeader is required/,
-);
+const nullHeaderFile = join(valuesDir, "null-header.yaml");
+const nullConfigFile = join(valuesDir, "null-config.yaml");
+writeFileSync(nullHeaderFile, "clientIpHeader: null\n");
+writeFileSync(nullConfigFile, "config:\n  FOO: null\n  KEEP: yes-it-stays\n");
+// Only the values file sets the header here, since --set would override it.
+for (const options of [
+  ["--set", "clientIpHeader=   "],
+  ["--set", "clientIpHeader="],
+  ["-f", nullHeaderFile],
+]) {
+  assert.throws(
+    () => renderBare("demo", ...options),
+    /clientIpHeader is required/,
+  );
+}
+
+// A null in a values file unsets the key, so it must not render as "<nil>".
+const nulled = render("-f", nullConfigFile);
+const [nulledMigrate] = workload(nulled, "Job").spec.template.spec.containers;
+assert.deepEqual(workload(nulled, "ConfigMap").data.FOO, undefined);
+assert.deepEqual(entries(nulledMigrate, "FOO"), []);
+assert.equal(workload(nulled, "ConfigMap").data.KEEP, "yes-it-stays");
+assert.equal(envEntry(nulledMigrate, "KEEP").value, "yes-it-stays");
 
 // Azure Blob Storage.
 const azured = render(...azure);

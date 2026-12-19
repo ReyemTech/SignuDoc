@@ -87,7 +87,7 @@ Call with (list $root (list "NAME" ...)). */ -}}
   {{- $replaced = append $replaced .name -}}
 {{- end -}}
 {{- range $name, $value := .Values.config -}}
-  {{- if not (has $name $replaced) }}
+  {{- if not (or (has $name $replaced) (kindIs "invalid" $value)) }}
 - name: {{ $name }}
   value: {{ include "signudoc.envValue" $value | quote }}
   {{- end -}}
@@ -104,7 +104,7 @@ Call with (list $root (list "NAME" ...)). */ -}}
 {{- end -}}
 
 {{- define "signudoc.clientIpHeader" -}}
-{{- .Values.clientIpHeader | toString | trim | lower -}}
+{{- .Values.clientIpHeader | default "" | toString | trim | lower -}}
 {{- end -}}
 
 {{- define "signudoc.serviceAccountName" -}}

@@ -5,5 +5,8 @@ metadata:
 data:
   APP_URL: {{ required "appUrl is required" .Values.appUrl | quote }}
   {{- range $name, $value := .Values.config }}
+  {{- /* A null in a values file unsets the key. */}}
+  {{- if not (kindIs "invalid" $value) }}
   {{ $name }}: {{ include "signudoc.envValue" $value | quote }}
+  {{- end }}
   {{- end }}
