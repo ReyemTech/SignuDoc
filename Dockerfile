@@ -1,4 +1,5 @@
-ARG NODE_IMAGE=node:24-bookworm-slim
+# Digest of the multi-arch index, not of a single architecture.
+ARG NODE_IMAGE=node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 FROM ${NODE_IMAGE} AS base
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -17,7 +18,8 @@ RUN npm ci --omit=dev --no-audit --no-fund
 
 # Standalone tracing can omit notices from packages that supply runtime code.
 FROM production-dependencies AS dependency-notices
-RUN mkdir -p /app/LICENSES/npm && cd node_modules \
+WORKDIR /app/node_modules
+RUN mkdir -p /app/LICENSES/npm \
     && find . -type f \( -iname 'license*' -o -iname 'notice*' -o -iname 'copying*' \
       -o -iname 'copyright*' -o -iname 'unlicense*' -o -iname 'patents*' \) \
       -exec cp --parents -t /app/LICENSES/npm -- {} +
@@ -45,5 +47,7 @@ COPY --from=build /app/node_modules/harfbuzzjs/dist/harfbuzz-subset.wasm ./node_
 RUN mkdir -p .next/cache .data/storage && chown node:node .next/cache .data/storage
 USER node
 EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:3000/api/health/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 STOPSIGNAL SIGTERM
 CMD ["node", "server.js"]
