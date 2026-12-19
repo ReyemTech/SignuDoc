@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const chart = fileURLToPath(new URL("../", import.meta.url));
@@ -423,7 +426,8 @@ for (const [name, hint] of [
   ["APP_URL", /appUrl/],
   ["STORAGE_DRIVER", /storage\.driver/],
   ["AZURE_STORAGE_ACCOUNT_URL", /storage\.azure\.accountUrl/],
-  ["STRICT_SECRETS", /STRICT_SECRETS/],
+  ["STRICT_SECRETS", /set by the chart and cannot be changed/],
+  ["NODE_ENV", /config\.NODE_ENV is set by the chart and cannot be changed/],
   ["DATABASE_URL", /existingSecret/],
   ["BETTER_AUTH_SECRET", /existingSecret/],
   ["CRON_SECRET", /existingSecret/],
@@ -438,6 +442,69 @@ for (const name of ["CLIENT_IP_HEADER", "STRICT_SECRETS", "TRUSTED_PROXIES"]) {
     name,
   );
 }
+
+// Numbers and strings from a values file keep their plain form. --set would
+// parse numbers differently, so this goes through a file.
+const valuesDir = mkdtempSync(join(tmpdir(), "signudoc-chart-"));
+const valuesFile = join(valuesDir, "values.yaml");
+writeFileSync(
+  valuesFile,
+  [
+    "config:",
+    "  BIG: 10485760",
+    "  HUGE: 12345678901",
+    "  SMALL: 25",
+    "  HALF: 0.5",
+    "  FLAG: true",
+    "  QUOTED: 'say \"hi\" and it''s fine'",
+    "  MULTI: |",
+    "    first line",
+    "    second line",
+    "",
+  ].join("\n"),
+);
+const expectedValues = {
+  BIG: "10485760",
+  HUGE: "12345678901",
+  SMALL: "25",
+  HALF: "0.5",
+  FLAG: "true",
+  QUOTED: `say "hi" and it's fine`,
+  MULTI: "first line\nsecond line\n",
+};
+const fromFile = render("-f", valuesFile);
+const [fileMigrate] = workload(fromFile, "Job").spec.template.spec.containers;
+for (const [name, value] of Object.entries(expectedValues)) {
+  assert.equal(workload(fromFile, "ConfigMap").data[name], value, name);
+  assert.equal(envEntry(fileMigrate, name).value, value, name);
+}
+
+// CLIENT_IP_HEADER is normalized the same way for validation and for the app.
+const spaced = render("--set", "clientIpHeader= X-Forwarded-For ");
+assert.equal(
+  envEntry(
+    workload(spaced, "Deployment").spec.template.spec.containers[0],
+    "CLIENT_IP_HEADER",
+  ).value,
+  "x-forwarded-for",
+);
+assert.equal(
+  entries(
+    workload(
+      render(
+        "--set",
+        "clientIpHeader= X-Forwarded-For ,trustedProxies=10.0.0.0/8",
+      ),
+      "Deployment",
+    ).spec.template.spec.containers[0],
+    "TRUSTED_PROXIES",
+  ).length,
+  1,
+);
+assert.throws(
+  () => render("--set", "clientIpHeader=   "),
+  /clientIpHeader is required/,
+);
 
 // Azure Blob Storage.
 const azured = render(...azure);

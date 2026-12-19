@@ -88,7 +88,7 @@ spec:
             - name: STRICT_SECRETS
               value: "1"
             - name: CLIENT_IP_HEADER
-              value: {{ .Values.clientIpHeader | quote }}
+              value: {{ include "signudoc.clientIpHeader" . | quote }}
             {{- with .Values.trustedProxies }}
             - name: TRUSTED_PROXIES
               value: {{ . | quote }}

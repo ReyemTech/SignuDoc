@@ -89,9 +89,22 @@ Call with (list $root (list "NAME" ...)). */ -}}
 {{- range $name, $value := .Values.config -}}
   {{- if not (has $name $replaced) }}
 - name: {{ $name }}
-  value: {{ $value | toString | quote }}
+  value: {{ include "signudoc.envValue" $value | quote }}
   {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{- /* Whole numbers from a values file are float64 and would print as 1.048576e+07. */ -}}
+{{- define "signudoc.envValue" -}}
+{{- if and (kindIs "float64" .) (eq . (floor .)) -}}
+  {{- printf "%.0f" . -}}
+{{- else -}}
+  {{- toString . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "signudoc.clientIpHeader" -}}
+{{- .Values.clientIpHeader | toString | trim | lower -}}
 {{- end -}}
 
 {{- define "signudoc.serviceAccountName" -}}
@@ -132,10 +145,10 @@ Call with (list $root (list "NAME" ...)). */ -}}
 {{- end -}}
 
 {{- define "signudoc.validateAddress" -}}
-{{- if not .Values.clientIpHeader -}}
+{{- if not (include "signudoc.clientIpHeader" .) -}}
   {{- fail "clientIpHeader is required: set it to the header your ingress writes the visitor's address to, such as x-real-ip or x-forwarded-for (see docs/self-hosting.md)" -}}
 {{- end -}}
-{{- if and .Values.trustedProxies (ne (lower (trim .Values.clientIpHeader)) "x-forwarded-for") -}}
+{{- if and .Values.trustedProxies (ne (include "signudoc.clientIpHeader" .) "x-forwarded-for") -}}
   {{- fail "trustedProxies requires clientIpHeader=x-forwarded-for" -}}
 {{- end -}}
 {{- if not (regexMatch "^(https://[^/]|http://(localhost|127\\.0\\.0\\.1)(:[0-9]+)?(/.*)?$)" (required "appUrl is required" .Values.appUrl)) -}}
@@ -153,7 +166,11 @@ Call with (list $root (list "NAME" ...)). */ -}}
 {{- end -}}
 {{- range $name, $_ := .Values.config -}}
   {{- if hasKey $hints $name -}}
-    {{- fail (printf "config.%s is managed by the chart. Use %s instead." $name (default "no value, the chart sets it" (get $hints $name))) -}}
+    {{- $use := get $hints $name -}}
+    {{- if $use -}}
+      {{- fail (printf "config.%s is managed by the chart. Use %s instead." $name $use) -}}
+    {{- end -}}
+    {{- fail (printf "config.%s is set by the chart and cannot be changed." $name) -}}
   {{- end -}}
 {{- end -}}
 {{- range .Values.extraEnv -}}
@@ -176,4 +193,3 @@ Call with (list $root (list "NAME" ...)). */ -}}
   {{- fail "migration.mode must be helm, argocd, or disabled" -}}
 {{- end -}}
 {{- end -}}
-{{- include "signudoc.validate" . -}}
