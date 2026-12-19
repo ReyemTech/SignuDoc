@@ -41,9 +41,70 @@ capabilities:
   drop: [ALL]
 {{- end -}}
 
-{{- define "signudoc.validate" -}}
-{{- if not (has .Values.storage.driver (list "local" "blob" "s3")) -}}
-  {{- fail "storage.driver must be local, blob, or s3" -}}
+{{- define "signudoc.secretEnvNames" -}}
+{{- list "DATABASE_URL" "BETTER_AUTH_SECRET" "CRON_SECRET" "SETUP_TOKEN" | toJson -}}
+{{- end -}}
+
+{{- /* Variables the chart sets itself, with the value to use instead (or empty). */ -}}
+{{- define "signudoc.managedEnv" -}}
+{{- dict
+  "NODE_ENV" ""
+  "PORT" ""
+  "HOSTNAME" ""
+  "STRICT_SECRETS" ""
+  "STORAGE_LOCAL_DIR" ""
+  "STORAGE_DRIVER" "storage.driver"
+  "AZURE_STORAGE_ACCOUNT_URL" "storage.azure.accountUrl"
+  "AZURE_STORAGE_CONTAINER" "storage.azure.container"
+  "CLIENT_IP_HEADER" "clientIpHeader"
+  "TRUSTED_PROXIES" "trustedProxies"
+  | toJson -}}
+{{- end -}}
+
+{{- /* Env entries for chart secret variables that extraEnv does not replace.
+Call with (list $root (list "NAME" ...)). */ -}}
+{{- define "signudoc.secretEnv" -}}
+{{- $root := index . 0 -}}
+{{- $replaced := list -}}
+{{- range $root.Values.extraEnv -}}
+  {{- $replaced = append $replaced .name -}}
+{{- end -}}
+{{- range $name := index . 1 -}}
+  {{- if not (has $name $replaced) }}
+- name: {{ $name }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ required "existingSecret is required" $root.Values.existingSecret | quote }}
+      key: {{ $name }}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* Inline env entries for config, except names that extraEnv replaces. */ -}}
+{{- define "signudoc.configEnv" -}}
+{{- $replaced := list -}}
+{{- range .Values.extraEnv -}}
+  {{- $replaced = append $replaced .name -}}
+{{- end -}}
+{{- range $name, $value := .Values.config -}}
+  {{- if not (has $name $replaced) }}
+- name: {{ $name }}
+  value: {{ $value | toString | quote }}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "signudoc.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+  {{- default (include "signudoc.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+  {{- .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "signudoc.validateStorage" -}}
+{{- if not (has .Values.storage.driver (list "local" "blob" "azure")) -}}
+  {{- fail "storage.driver must be local, blob, or azure" -}}
 {{- end -}}
 {{- $strategy := include "signudoc.strategy" . -}}
 {{- if not (has $strategy (list "Recreate" "RollingUpdate")) -}}
@@ -62,15 +123,57 @@ capabilities:
 {{- else if .Values.storage.existingClaim -}}
   {{- fail "storage.existingClaim requires local storage" -}}
 {{- end -}}
+{{- if and (eq .Values.storage.driver "azure") (not .Values.storage.azure.accountUrl) -}}
+  {{- fail "storage.azure.accountUrl is required with storage.driver=azure" -}}
+{{- end -}}
 {{- if and .Values.cron.backup.enabled (ne .Values.storage.driver "blob") -}}
   {{- fail "backup requires blob storage" -}}
 {{- end -}}
-{{- if not (has .Values.migration.mode (list "helm" "argocd" "disabled")) -}}
-  {{- fail "migration.mode must be helm, argocd, or disabled" -}}
+{{- end -}}
+
+{{- define "signudoc.validateAddress" -}}
+{{- if not .Values.clientIpHeader -}}
+  {{- fail "clientIpHeader is required: set it to the header your ingress writes the visitor's address to, such as x-real-ip or x-forwarded-for (see docs/self-hosting.md)" -}}
+{{- end -}}
+{{- if and .Values.trustedProxies (ne (lower (trim .Values.clientIpHeader)) "x-forwarded-for") -}}
+  {{- fail "trustedProxies requires clientIpHeader=x-forwarded-for" -}}
+{{- end -}}
+{{- if not (regexMatch "^(https://[^/]|http://(localhost|127\\.0\\.0\\.1)(:[0-9]+)?(/.*)?$)" (required "appUrl is required" .Values.appUrl)) -}}
+  {{- fail "appUrl must use https (http is allowed only for localhost and 127.0.0.1)" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "signudoc.validateEnv" -}}
+{{- $managed := include "signudoc.managedEnv" . | fromJson -}}
+{{- $secrets := include "signudoc.secretEnvNames" . | fromJsonArray -}}
+{{- $hints := deepCopy $managed -}}
+{{- $_ := set $hints "APP_URL" "appUrl" -}}
+{{- range $secrets -}}
+  {{- $_ := set $hints . "existingSecret (or extraEnv with a secretKeyRef)" -}}
+{{- end -}}
+{{- range $name, $_ := .Values.config -}}
+  {{- if hasKey $hints $name -}}
+    {{- fail (printf "config.%s is managed by the chart. Use %s instead." $name (default "no value, the chart sets it" (get $hints $name))) -}}
+  {{- end -}}
 {{- end -}}
 {{- range .Values.extraEnv -}}
-  {{- if has .name (list "NODE_ENV" "PORT" "HOSTNAME" "STORAGE_DRIVER" "STORAGE_LOCAL_DIR" "CRON_SECRET") -}}
+  {{- if hasKey $managed .name -}}
     {{- fail (printf "%s is managed by the chart and cannot be set via extraEnv" .name) -}}
   {{- end -}}
 {{- end -}}
+{{- range $label, $_ := .Values.podLabels -}}
+  {{- if has $label (list "app.kubernetes.io/name" "app.kubernetes.io/instance") -}}
+    {{- fail (printf "podLabels must not set %s: it is a selector label" $label) -}}
+  {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "signudoc.validate" -}}
+{{- include "signudoc.validateStorage" . -}}
+{{- include "signudoc.validateAddress" . -}}
+{{- include "signudoc.validateEnv" . -}}
+{{- if not (has .Values.migration.mode (list "helm" "argocd" "disabled")) -}}
+  {{- fail "migration.mode must be helm, argocd, or disabled" -}}
+{{- end -}}
+{{- end -}}
+{{- include "signudoc.validate" . -}}

@@ -1,18 +1,45 @@
 image:
-  repository: signudoc
+  repository: ghcr.io/nyllon-software/signudoc
   tag: "" # Defaults to appVersion.
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
+# Public address of the app. Must be https, except http://localhost and
+# http://127.0.0.1 (with or without a port) for local tests.
 appUrl: https://signudoc.example.com
+# Secret with DATABASE_URL, BETTER_AUTH_SECRET, CRON_SECRET and SETUP_TOKEN.
+# A missing key keeps the pod from starting. Its other keys become env too.
 existingSecret: signudoc-env
-# Additional nonsecret application environment variables.
+# Required. The request header your ingress writes the visitor's address to,
+# replacing what the visitor sent. Use x-real-ip with ingress-nginx. Use
+# x-forwarded-for, together with trustedProxies, behind Traefik or a cloud load
+# balancer in front of the ingress. Without it a visitor can forge the address
+# that rate limits and the audit trail record.
+clientIpHeader: ""
+# Addresses or CIDR ranges of the proxies in front of the app, comma separated.
+# Only valid with clientIpHeader=x-forwarded-for. A single proxy hop works
+# without it.
+trustedProxies: ""
+# Additional nonsecret application environment variables. The chart manages
+# APP_URL, CLIENT_IP_HEADER, TRUSTED_PROXIES, STORAGE_DRIVER, the Azure storage
+# variables and the four secret variables, and refuses them here.
 config: {}
 # Added to both the app and the migration Job. Referenced objects must exist
-# before the migration hook runs. Use secretKeyRef for credentials.
+# before the migration hook runs. Use secretKeyRef for credentials. An entry
+# named DATABASE_URL, BETTER_AUTH_SECRET, CRON_SECRET or SETUP_TOKEN replaces
+# the reference to existingSecret everywhere the chart sets that variable. An
+# entry with the same name as a config key wins over it.
 extraEnv: []
 extraVolumes: []
 extraVolumeMounts: []
+
+# Labels added to the app pods only. The selector labels cannot be replaced.
+# For Azure Workload Identity use {"azure.workload.identity/use": "true"}.
+podLabels: {}
+serviceAccount:
+  create: false # Create an account for the app pods.
+  name: "" # Defaults to the release name when created. Else an existing account.
+  annotations: {} # For example azure.workload.identity/client-id.
 
 replicaCount: 1
 strategy: "" # Recreate for local, RollingUpdate for object storage.
@@ -48,7 +75,10 @@ autoscaling:
   targetCPUUtilizationPercentage: 80
 
 storage:
-  driver: local # local, blob, or s3 (requires an S3-capable image).
+  driver: local # local, blob (Vercel Blob), or azure (Azure Blob Storage).
+  azure: # Used with driver azure. Authenticate with Workload Identity.
+    accountUrl: "" # For example https://<account>.blob.core.windows.net
+    container: signudoc
   existingClaim: "" # A pre-existing ReadWriteOnce PVC. Local only.
   storageClassName: null # null uses the cluster default. "" selects no class.
   size: 5Gi
@@ -68,8 +98,8 @@ migration:
     repository: "" # Defaults to the app image repository.
     tag: "" # Defaults to the app image tag with -migrate appended.
     pullPolicy: IfNotPresent
-  activeDeadlineSeconds: 240
-  backoffLimit: 1
+  activeDeadlineSeconds: 600
+  backoffLimit: 4
   resources:
     requests:
       cpu: 50m
@@ -80,8 +110,11 @@ migration:
 cron:
   timeZone: Etc/UTC
   retention:
-    enabled: false # Also sends reminders and deadline notices.
-    schedule: "15 3 * * *"
+    enabled: true # Also sends reminders and deadline notices.
+    schedule: "0 9 * * *"
+  webhooks:
+    enabled: true # Delivers queued webhook events.
+    schedule: "20 * * * *"
   backup:
     enabled: false # Vercel Blob only.
     schedule: "15 4 * * *"

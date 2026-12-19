@@ -4,6 +4,6 @@ metadata:
   name: {{ include "signudoc.fullname" . | quote }}
 data:
   APP_URL: {{ required "appUrl is required" .Values.appUrl | quote }}
-  {{- range $name, $value := omit .Values.config "APP_URL" }}
+  {{- range $name, $value := .Values.config }}
   {{ $name }}: {{ $value | toString | quote }}
   {{- end }}

@@ -37,10 +37,17 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ required "existingSecret is required" .Values.existingSecret | quote }}
-          {{- with .Values.extraEnv }}
+          # The ConfigMap does not exist yet during a pre-install hook, so config is inlined.
           env:
+            {{- with (include "signudoc.configEnv" . | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with (include "signudoc.secretEnv" (list . (list "DATABASE_URL")) | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
           {{- with .Values.extraVolumeMounts }}
           volumeMounts:
             {{- toYaml . | nindent 12 }}

@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
-import { createServer } from "node:http";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const chart = fileURLToPath(new URL("../", import.meta.url));
-const s3 = [
+const scaledBlob = [
   "--set",
-  "storage.driver=s3,replicaCount=3,autoscaling.enabled=true",
+  "storage.driver=blob,replicaCount=3,autoscaling.enabled=true",
 ];
+const azure = [
+  "--set",
+  "storage.driver=azure,storage.azure.accountUrl=https://signudoc.blob.core.windows.net",
+];
+// The chart refuses to render without clientIpHeader, so every case sets it.
+const baseline = ["--set", "clientIpHeader=x-forwarded-for"];
 
-function renderRelease(release, ...options) {
+function renderBare(release, ...options) {
   const yaml = execFileSync("helm", ["template", release, chart, ...options], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -22,8 +26,42 @@ function renderRelease(release, ...options) {
   return documents.trim().split("\n").map(JSON.parse);
 }
 
+function renderRelease(release, ...options) {
+  return renderBare(release, ...baseline, ...options);
+}
+
 function render(...options) {
   return renderRelease("demo", ...options);
+}
+
+function entries(container, name) {
+  return container.env.filter((entry) => entry.name === name);
+}
+
+function envEntry(container, name) {
+  const found = entries(container, name);
+  assert.equal(found.length, 1, `${name} must appear exactly once`);
+  return found[0];
+}
+
+function assertUniqueEnv(container) {
+  const names = container.env.map(({ name }) => name);
+  assert.deepEqual(names, [...new Set(names)], "env names must be unique");
+}
+
+function allContainers(objects) {
+  const templates = {
+    Deployment: ({ spec }) => spec.template,
+    Job: ({ spec }) => spec.template,
+    CronJob: ({ spec }) => spec.jobTemplate.spec.template,
+  };
+  return objects
+    .filter(({ kind }) => templates[kind])
+    .flatMap((object) => templates[object.kind](object).spec.containers);
+}
+
+function secretRef(container, name) {
+  return envEntry(container, name).valueFrom.secretKeyRef;
 }
 
 function workload(objects, kind) {
@@ -68,7 +106,9 @@ for (const path of ["/app/.next/cache", "/tmp"]) {
 }
 assert.equal(app.livenessProbe.httpGet.path, "/api/health/live");
 assert.equal(app.readinessProbe.httpGet.path, "/api/health/ready");
-assert.ok(!local.some(({ kind }) => kind === "CronJob"));
+assert.equal(localPod.serviceAccountName, undefined);
+assert.ok(!local.some(({ kind }) => kind === "ServiceAccount"));
+assert.equal(localPod.automountServiceAccountToken, false);
 assert.ok(
   !local.some(({ kind }) => kind === "Secret" || kind === "StatefulSet"),
 );
@@ -82,12 +122,12 @@ for (const [setting, error] of [
   assert.throws(() => render("--set", setting), error);
 }
 
-const external = render(...s3);
+const external = render(...scaledBlob);
 assert.ok(!external.some(({ kind }) => kind === "PersistentVolumeClaim"));
 assert.deepEqual(workload(external, "Deployment").spec.strategy, {
   type: "RollingUpdate",
 });
-const externalRecreate = render(...s3, "--set", "strategy=Recreate");
+const externalRecreate = render(...scaledBlob, "--set", "strategy=Recreate");
 assert.deepEqual(workload(externalRecreate, "Deployment").spec.strategy, {
   type: "Recreate",
   rollingUpdate: null,
@@ -99,7 +139,7 @@ assert.equal(
   3,
 );
 assert.throws(
-  () => render(...s3, "--set", "cron.backup.enabled=true"),
+  () => render(...azure, "--set", "cron.backup.enabled=true"),
   /backup requires blob storage/,
 );
 
@@ -131,7 +171,7 @@ const placement = {
 };
 const placed = render(
   "--set",
-  "storage.driver=s3,replicaCount=2",
+  "storage.driver=blob,replicaCount=2",
   ...Object.entries(placement).flatMap(([key, value]) => [
     "--set-json",
     key + "=" + JSON.stringify(value),
@@ -230,31 +270,308 @@ assert.ok(
   ),
 );
 
+// Required and validated values.
+assert.throws(() => renderBare("demo"), /clientIpHeader is required/);
+assert.throws(
+  () => render("--set", "appUrl=http://sign.example.org"),
+  /appUrl must use https/,
+);
+assert.throws(
+  () => render("--set", "appUrl=http://localhost.example.org"),
+  /appUrl must use https/,
+);
+assert.throws(
+  () => render("--set", "appUrl=http://localhost@sign.example.org"),
+  /appUrl must use https/,
+);
+for (const appUrl of [
+  "https://sign.example.org",
+  "http://localhost:3000",
+  "http://localhost",
+  "http://127.0.0.1:3000",
+]) {
+  render("--set", `appUrl=${appUrl}`);
+}
+assert.throws(
+  () => render("--set", "storage.driver=s3"),
+  /local, blob, or azure/,
+);
+assert.throws(
+  () => render("--set", "storage.driver=azure"),
+  /storage\.azure\.accountUrl is required/,
+);
+assert.throws(
+  () => render("--set", "trustedProxies=10.0.0.0/8,clientIpHeader=x-real-ip"),
+  /trustedProxies requires clientIpHeader=x-forwarded-for/,
+);
+assert.equal(
+  entries(
+    workload(render("--set", "clientIpHeader=x-real-ip"), "Deployment").spec
+      .template.spec.containers[0],
+    "TRUSTED_PROXIES",
+  ).length,
+  0,
+);
+
+// Application container: secrets, client address and strict mode.
+assert.equal(envEntry(app, "STRICT_SECRETS").value, "1");
+assert.equal(envEntry(app, "CLIENT_IP_HEADER").value, "x-forwarded-for");
+assert.equal(entries(app, "TRUSTED_PROXIES").length, 0);
+assertUniqueEnv(app);
+const secretNames = [
+  "DATABASE_URL",
+  "BETTER_AUTH_SECRET",
+  "CRON_SECRET",
+  "SETUP_TOKEN",
+];
+for (const name of secretNames) {
+  assert.deepEqual(secretRef(app, name), { name: "signudoc-env", key: name });
+}
+assert.equal(
+  envEntry(
+    workload(
+      render("--set", "trustedProxies=10.0.0.0/8\\,10.1.0.0/16"),
+      "Deployment",
+    ).spec.template.spec.containers[0],
+    "TRUSTED_PROXIES",
+  ).value,
+  "10.0.0.0/8,10.1.0.0/16",
+);
+
+// A same-named extraEnv entry replaces the secret reference everywhere the
+// chart sets the variable, so the app and the CronJobs read the same secret.
+const everywhere = ["cron.backup.enabled=true", "storage.driver=blob"].join(
+  ",",
+);
+for (const name of secretNames) {
+  const replaced = render(
+    "--set",
+    everywhere,
+    "--set",
+    `extraEnv[0].name=${name},extraEnv[0].valueFrom.secretKeyRef.name=other,extraEnv[0].valueFrom.secretKeyRef.key=custom`,
+  );
+  const containers = [
+    workload(replaced, "Deployment").spec.template.spec.containers[0],
+    ...replaced
+      .filter(({ kind }) => kind === "CronJob")
+      .map(({ spec }) => spec.jobTemplate.spec.template.spec.containers[0]),
+    workload(replaced, "Job").spec.template.spec.containers[0],
+  ];
+  let seen = 0;
+  for (const container of containers) {
+    assertUniqueEnv(container);
+    if (entries(container, name).length === 0) {
+      continue;
+    }
+    seen += 1;
+    assert.deepEqual(secretRef(container, name), {
+      name: "other",
+      key: "custom",
+    });
+  }
+  // extraEnv also reaches the migration Job. CRON_SECRET is set by all
+  // three CronJobs as well.
+  assert.equal(
+    seen,
+    name === "CRON_SECRET" ? 5 : 2,
+    `${name} replacement reaches every container that sets it`,
+  );
+  for (const other of secretNames.filter((item) => item !== name)) {
+    assert.equal(
+      secretRef(containers[0], other).name,
+      "signudoc-env",
+      `${other} keeps the default secret`,
+    );
+  }
+}
+for (const container of allContainers(local)) {
+  for (const entry of container.env ?? []) {
+    assert.equal(entry.valueFrom?.secretKeyRef?.optional, undefined);
+  }
+}
+
+// Migration Job: runs before the ConfigMap exists, so it gets config inline.
+const configured = render(
+  "--set",
+  "config.SMTP_HOST=mail.example.org,config.PORT_LIMIT=5,config.FLAG=true,config.SHARED=from-config",
+  "--set",
+  "extraEnv[0].name=SHARED,extraEnv[0].value=from-extra",
+);
+const configuredMigration = workload(configured, "Job");
+const [migrate] = configuredMigration.spec.template.spec.containers;
+assert.equal(envEntry(migrate, "SMTP_HOST").value, "mail.example.org");
+assert.equal(envEntry(migrate, "PORT_LIMIT").value, "5");
+assert.equal(envEntry(migrate, "FLAG").value, "true");
+assert.equal(envEntry(migrate, "SHARED").value, "from-extra");
+assert.deepEqual(secretRef(migrate, "DATABASE_URL"), {
+  name: "signudoc-env",
+  key: "DATABASE_URL",
+});
+assertUniqueEnv(migrate);
+assert.ok(!migrate.envFrom.some((source) => source.configMapRef));
+assert.equal(configuredMigration.spec.backoffLimit, 4);
+assert.equal(configuredMigration.spec.activeDeadlineSeconds, 600);
+assert.equal(
+  workload(configured, "ConfigMap").data.SMTP_HOST,
+  "mail.example.org",
+);
+
+// Values that the chart manages cannot be set through config.
+for (const [name, hint] of [
+  ["CLIENT_IP_HEADER", /clientIpHeader/],
+  ["TRUSTED_PROXIES", /trustedProxies/],
+  ["APP_URL", /appUrl/],
+  ["STORAGE_DRIVER", /storage\.driver/],
+  ["AZURE_STORAGE_ACCOUNT_URL", /storage\.azure\.accountUrl/],
+  ["STRICT_SECRETS", /STRICT_SECRETS/],
+  ["DATABASE_URL", /existingSecret/],
+  ["BETTER_AUTH_SECRET", /existingSecret/],
+  ["CRON_SECRET", /existingSecret/],
+  ["SETUP_TOKEN", /existingSecret/],
+]) {
+  assert.throws(() => render("--set", `config.${name}=x`), hint, name);
+}
+for (const name of ["CLIENT_IP_HEADER", "STRICT_SECRETS", "TRUSTED_PROXIES"]) {
+  assert.throws(
+    () => render("--set", `extraEnv[0].name=${name},extraEnv[0].value=x`),
+    /managed by the chart/,
+    name,
+  );
+}
+
+// Azure Blob Storage.
+const azured = render(...azure);
+const azureDeployment = workload(azured, "Deployment");
+const [azureApp] = azureDeployment.spec.template.spec.containers;
+assert.equal(envEntry(azureApp, "STORAGE_DRIVER").value, "azure");
+assert.equal(
+  envEntry(azureApp, "AZURE_STORAGE_ACCOUNT_URL").value,
+  "https://signudoc.blob.core.windows.net",
+);
+assert.equal(envEntry(azureApp, "AZURE_STORAGE_CONTAINER").value, "signudoc");
+assert.equal(entries(azureApp, "STORAGE_LOCAL_DIR").length, 0);
+assert.ok(!azured.some(({ kind }) => kind === "PersistentVolumeClaim"));
+assert.equal(azureDeployment.spec.strategy.type, "RollingUpdate");
+assert.equal(
+  workload(render(...azure, "--set", "replicaCount=3"), "Deployment").spec
+    .replicas,
+  3,
+);
+
+// Service account and pod labels (Azure Workload Identity).
+const identity = render(
+  ...azure,
+  "--set",
+  "serviceAccount.create=true",
+  "--set-json",
+  'serviceAccount.annotations={"azure.workload.identity/client-id":"1111"}',
+  "--set-json",
+  'podLabels={"azure.workload.identity/use":"true"}',
+);
+const account = workload(identity, "ServiceAccount");
+assert.equal(account.metadata.name, "demo");
+assert.equal(
+  account.metadata.annotations["azure.workload.identity/client-id"],
+  "1111",
+);
+const identityDeployment = workload(identity, "Deployment");
+const identityPod = identityDeployment.spec.template;
+assert.equal(identityPod.spec.serviceAccountName, "demo");
+assert.equal(identityPod.spec.automountServiceAccountToken, false);
+assert.equal(
+  identityPod.metadata.labels["azure.workload.identity/use"],
+  "true",
+);
+for (const [label, value] of Object.entries(
+  identityDeployment.spec.selector.matchLabels,
+)) {
+  assert.equal(identityPod.metadata.labels[label], value);
+}
+assert.equal(
+  identityDeployment.metadata.labels["azure.workload.identity/use"],
+  undefined,
+);
+assert.equal(
+  workload(identity, "Service").spec.selector["azure.workload.identity/use"],
+  undefined,
+);
+const identityJobs = identity.filter(({ kind }) =>
+  ["Job", "CronJob"].includes(kind),
+);
+assert.ok(identityJobs.length >= 3);
+assert.ok(!JSON.stringify(identityJobs).includes("serviceAccountName"));
+assert.ok(!JSON.stringify(identityJobs).includes("azure.workload.identity"));
+assert.ok(
+  !JSON.stringify(workload(identity, "Job")).includes(
+    "azure.workload.identity",
+  ),
+);
+
+const named = render(
+  "--set",
+  "serviceAccount.name=existing,serviceAccount.annotations.ignored=yes",
+);
+assert.equal(
+  workload(named, "Deployment").spec.template.spec.serviceAccountName,
+  "existing",
+);
+assert.ok(!named.some(({ kind }) => kind === "ServiceAccount"));
+assert.equal(
+  workload(
+    render("--set", "serviceAccount.create=true,serviceAccount.name=own"),
+    "ServiceAccount",
+  ).metadata.name,
+  "own",
+);
+for (const label of ["app.kubernetes.io/name", "app.kubernetes.io/instance"]) {
+  assert.throws(
+    () =>
+      render("--set-json", `podLabels=${JSON.stringify({ [label]: "other" })}`),
+    /podLabels must not set/,
+    label,
+  );
+}
+
+// Scheduled jobs.
+const defaultJobs = local.filter(({ kind }) => kind === "CronJob");
+assert.deepEqual(defaultJobs.map(({ metadata }) => metadata.name).sort(), [
+  "demo-retention",
+  "demo-webhooks",
+]);
 const scheduled = render(
   "--set",
-  "storage.driver=blob,cron.backup.enabled=true,cron.retention.enabled=true,cron.retention.schedule=15 2 * * *,existingSecret=deployment-env",
+  "storage.driver=blob,cron.backup.enabled=true,cron.retention.schedule=15 2 * * *,existingSecret=deployment-env",
 );
 const longRelease = renderRelease(
   "production.signudoc-in-a-longer-named-namespace",
   "--set",
-  "cron.retention.enabled=true",
+  "storage.driver=blob,cron.backup.enabled=true",
 );
 assert.match(
   workload(longRelease, "Service").metadata.name,
   /^[a-z][a-z0-9-]*$/,
 );
-assert.ok(workload(longRelease, "CronJob").metadata.name.length <= 52);
+for (const job of longRelease.filter(({ kind }) => kind === "CronJob")) {
+  assert.ok(job.metadata.name.length <= 52);
+}
 
 const jobs = scheduled.filter(({ kind }) => kind === "CronJob");
-assert.equal(jobs.length, 2);
-const [retention, backup] = ["retention", "backup"].map((name) =>
-  jobs.find(({ metadata }) => metadata.name.endsWith(`-${name}`)),
+assert.equal(jobs.length, 3);
+const [retention, webhooks, backup] = ["retention", "webhooks", "backup"].map(
+  (name) => jobs.find(({ metadata }) => metadata.name.endsWith(`-${name}`)),
 );
 assert.equal(retention.spec.schedule, "15 2 * * *");
-assert.notEqual(retention.spec.schedule, backup.spec.schedule);
+assert.equal(webhooks.spec.schedule, "20 * * * *");
+assert.equal(
+  defaultJobs.find(({ metadata }) => metadata.name.endsWith("-retention")).spec
+    .schedule,
+  "0 9 * * *",
+);
+assert.equal(backup.spec.schedule, "15 4 * * *");
 const service = workload(scheduled, "Service");
-for (const [job, route] of [
+for (const [job, name] of [
   [retention, "retention"],
+  [webhooks, "webhooks"],
   [backup, "backup"],
 ]) {
   assert.equal(job.spec.concurrencyPolicy, "Forbid");
@@ -263,165 +580,38 @@ for (const [job, route] of [
   assert.ok(activeDeadlineSeconds > 0);
   assert.equal(backoffLimit, 0);
   const [container] = template.spec.containers;
-  assert.deepEqual(
-    container.env.find(({ name }) => name === "CRON_SECRET"),
-    {
-      name: "CRON_SECRET",
-      valueFrom: {
-        secretKeyRef: { name: "deployment-env", key: "CRON_SECRET" },
-      },
-    },
-  );
+  assert.deepEqual(container.command, [
+    "node",
+    "scripts/container/run-job.mjs",
+    name,
+  ]);
+  assert.equal(container.args, undefined);
   assert.equal(
-    container.env.find(({ name }) => name === "JOB_URL").value,
-    `http://${service.metadata.name}:${service.spec.ports[0].port}/api/internal/${route}`,
+    envEntry(container, "JOB_BASE_URL").value,
+    `http://${service.metadata.name}:${service.spec.ports[0].port}`,
   );
-}
-
-// Execute the rendered command against an HTTP server to catch lost Bearer
-// headers or failures that Kubernetes would otherwise record as successes.
-const retentionReport = {
-  accountPurgeFailures: [],
-  accountsPurged: 0,
-  draftDeletionFailures: [],
-  draftsDeleted: 0,
-  expiredRecipientDownloadTokensDeleted: 0,
-  finishedEnvelopeDeletionFailures: [],
-  finishedEnvelopesDeleted: 0,
-  finishedEnvelopeWarningsSent: 0,
-  pendingFileDeletionsDone: 0,
-  providerSigningSessionsEnded: 0,
-  ranAt: 1770000000,
-  schedule: {
-    expiryNoticeFailures: [],
-    expiryNoticesSent: 0,
-    reminderFailures: [],
-    remindersSent: 0,
-    stoppedEarly: false,
-  },
-};
-const backupReport = {
-  databaseBackup: "private-body",
-  databaseBackupsRemoved: 0,
-  fileFailures: [],
-  filesCopied: 0,
-  filesRemoved: 0,
-  filesUnchanged: 0,
-  stoppedEarly: false,
-};
-const cases = [
-  ["retention", 200, { ...retentionReport, futureCounter: 1 }, 0],
-  ["backup", 200, { ...backupReport, futureCounter: 1 }, 0],
-  ["retention", 200, { ...retentionReport, stoppedEarly: true }, 1],
-  ["retention", 200, { ...retentionReport, status: "skipped" }, 1],
-  ["retention", 200, { ...retentionReport, status: "failed" }, 1],
-  ["retention", 200, { ranAt: 1, schedule: { stoppedEarly: false } }, 1],
-  [
-    "retention",
-    200,
-    { ...retentionReport, draftDeletionFailures: ["private-body"] },
-    1,
-  ],
-  [
-    "retention",
-    200,
-    {
-      ...retentionReport,
-      schedule: {
-        ...retentionReport.schedule,
-        reminderFailures: ["private-body"],
-      },
-    },
-    1,
-  ],
-  ["backup", 200, { ...backupReport, databaseBackup: "" }, 1],
-  ["backup", 200, { ...backupReport, databaseBackup: "  " }, 1],
-  ["backup", 200, { ...backupReport, schedule: { stoppedEarly: true } }, 1],
-  ["backup", 200, { ...backupReport, fileFailures: ["private-body"] }, 1],
-  ["backup", 200, { databaseBackup: "private-body", stoppedEarly: false }, 1],
-  ["retention", 204, undefined, 1],
-  ["retention", 200, "private-body", 1],
-  ["retention", 200, { status: "skipped", reason: "already_running" }, 1],
-  ["retention", 200, { ...retentionReport, schedule: null }, 1],
-  [
-    "retention",
-    200,
-    {
-      ...retentionReport,
-      schedule: { ...retentionReport.schedule, stoppedEarly: true },
-    },
-    1,
-  ],
-  ["backup", 200, { status: "not_configured" }, 1],
-  ["backup", 200, { ...backupReport, stoppedEarly: true }, 1],
-  ["backup", 401, { error: "private-body" }, 1],
-  ["backup", 302, undefined, 1],
-  ["retention", 500, { error: "private-body" }, 1],
-];
-let status;
-let body;
-const requests = [];
-const server = createServer((request, response) => {
-  requests.push({
-    path: request.url,
-    method: request.method,
-    auth: request.headers.authorization,
+  assert.deepEqual(secretRef(container, "CRON_SECRET"), {
+    name: "deployment-env",
+    key: "CRON_SECRET",
   });
-  response.writeHead(status, { Location: "/must-not-follow" }).end(body);
-});
-server.listen(0, "127.0.0.1");
-await once(server, "listening");
-try {
-  for (const [route, responseStatus, responseBody, expected] of cases) {
-    status = responseStatus;
-    body =
-      typeof responseBody === "string"
-        ? responseBody
-        : JSON.stringify(responseBody);
-    const [caller] = (route === "retention" ? retention : backup).spec
-      .jobTemplate.spec.template.spec.containers;
-    const command = spawn(
-      caller.command[0],
-      [...caller.command.slice(1), ...caller.args],
-      {
-        env: {
-          ...process.env,
-          CRON_SECRET: "  test-bearer  ",
-          JOB_URL: `http://127.0.0.1:${server.address().port}/api/internal/${route}`,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-    let logs = "";
-    command.stdout.on("data", (chunk) => {
-      logs += chunk;
-    });
-    command.stderr.on("data", (chunk) => {
-      logs += chunk;
-    });
-    const [code] = await once(command, "close");
-    assert.equal(
-      code,
-      expected,
-      `${route} HTTP ${status} must exit ${expected}`,
-    );
-    assert.doesNotMatch(logs, /test-bearer|private-body/);
-  }
-  assert.deepEqual(
-    requests,
-    cases.map(([route]) => ({
-      path: `/api/internal/${route}`,
-      method: "POST",
-      auth: "Bearer test-bearer",
-    })),
-  );
-} finally {
-  server.close();
+  assertUniqueEnv(container);
 }
+assert.equal(
+  render(
+    "--set",
+    "cron.retention.enabled=false,cron.webhooks.enabled=false",
+  ).filter(({ kind }) => kind === "CronJob").length,
+  0,
+);
 
-for (const options of [[], s3, ["--set", "storage.existingClaim=documents"]]) {
-  execFileSync("helm", ["lint", "--strict", chart, ...options], {
+for (const options of [
+  [],
+  scaledBlob,
+  azure,
+  ["--set", "storage.existingClaim=documents"],
+]) {
+  execFileSync("helm", ["lint", "--strict", chart, ...baseline, ...options], {
     stdio: "inherit",
   });
 }
-console.log("Chart rendering and scheduled HTTP checks passed.");
+console.log("Chart rendering checks passed.");
