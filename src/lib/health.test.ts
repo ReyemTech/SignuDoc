@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { createReadinessCheck } from "./health.ts";
+
+function setup(query: () => Promise<unknown>) {
+  const logs: string[] = [];
+  const check = createReadinessCheck({ query, log: (m) => logs.push(m) });
+  return { check, logs };
+}
+
+test("answers true when the query succeeds", async () => {
+  const { check, logs } = setup(async () => ({}));
+  assert.equal(await check(), true);
+  assert.deepEqual(logs, []);
+});
+
+test("answers false and logs the reason once while it stays the same", async () => {
+  let message = "connection refused";
+  const { check, logs } = setup(async () => {
+    throw new Error(message);
+  });
+  assert.equal(await check(), false);
+  assert.equal(await check(), false);
+  assert.equal(logs.length, 1);
+  message = "password authentication failed";
+  assert.equal(await check(), false);
+  assert.equal(logs.length, 2);
+});
+
+test("logs again after a recovery", async () => {
+  let failing = true;
+  const { check, logs } = setup(async () => {
+    if (failing) throw new Error("down");
+  });
+  await check();
+  failing = false;
+  assert.equal(await check(), true);
+  failing = true;
+  await check();
+  assert.equal(logs.length, 2);
+});
+
+test("shares one query between concurrent calls", async () => {
+  let calls = 0;
+  const { check } = setup(async () => {
+    calls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+  const results = await Promise.all(Array.from({ length: 10 }, () => check()));
+  assert.equal(calls, 1);
+  assert.deepEqual(results, Array(10).fill(true));
+});
+
+test("names a missing secret without its value", async () => {
+  const { check, logs } = setup(async () => {
+    throw new Error(
+      "BETTER_AUTH_SECRET must be at least 32 characters in production.",
+    );
+  });
+  await check();
+  assert.match(logs[0], /BETTER_AUTH_SECRET/);
+});
+
+test("does not log a connection string", async () => {
+  const { check, logs } = setup(async () => {
+    throw new Error("cannot connect to postgres://user:geheim@host/db");
+  });
+  await check();
+  assert.doesNotMatch(logs[0], /geheim/);
+  assert.doesNotMatch(logs[0], /user/);
+  assert.match(logs[0], /host\/db/);
+});
+
+test("says something useful for an AggregateError with an empty message", async () => {
+  const { check, logs } = setup(async () => {
+    const refused = Object.assign(new Error(""), { code: "ECONNREFUSED" });
+    throw Object.assign(new AggregateError([refused, refused]), {
+      code: "ECONNREFUSED",
+    });
+  });
+  assert.equal(await check(), false);
+  assert.match(logs[0], /ECONNREFUSED/);
+});
