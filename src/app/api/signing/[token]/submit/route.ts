@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 
+import { getAuthSessionFromHeaders } from "@/lib/auth/server";
 import { getDb } from "@/lib/db/connection";
 import {
   verificationRequiredResponse,
@@ -14,7 +15,7 @@ import {
 } from "@/lib/signing";
 import { logRouteError } from "@/lib/security/logging";
 import {
-  applyRateLimit,
+  applyPublicLinkRateLimit,
   buildRateLimitKey,
 } from "@/lib/security/route-controls";
 import {
@@ -33,7 +34,7 @@ export async function POST(
   context: SigningSubmitRouteContext,
 ) {
   const { token } = await context.params;
-  const rateLimitResponse = await applyRateLimit({
+  const rateLimitResponse = await applyPublicLinkRateLimit({
     category: "signing_submit",
     key: buildRateLimitKey([
       "signing-submit",
@@ -49,10 +50,15 @@ export async function POST(
     return rateLimitResponse;
   }
   const body = (await request.json().catch(() => null)) as unknown;
+  // Only for keeping a signature: signing itself never needs an account.
+  const session = await getAuthSessionFromHeaders(request.headers).catch(
+    () => null,
+  );
 
   try {
     const payload = await submitSigningForToken(token, body, {
       database: getDb(),
+      signedInAccount: session?.user ?? null,
       verifiedMethods: verifiedMethodsForRequest(token, request),
       requestMeta: {
         ipAddress: getClientIpAddress(request.headers),

@@ -7,6 +7,7 @@ import {
   templateRolesSchema,
   useTemplateSchema,
 } from "./template.ts";
+import { MAX_SIGNERS_CEILING } from "../types/domain.ts";
 
 test("a template needs a name, and its signers need different names", () => {
   assert.deepEqual(saveTemplateSchema.parse({ name: " Lease " }), {
@@ -40,12 +41,24 @@ test("a template needs a name, and its signers need different names", () => {
   assert.equal(templateRolesSchema.safeParse([]).success, false);
   assert.equal(
     templateRolesSchema.safeParse(
-      Array.from({ length: 11 }, (_, index) => ({
+      Array.from({ length: MAX_SIGNERS_CEILING + 1 }, (_, index) => ({
         id: String(index),
         name: `Signer ${String(index)}`,
       })),
     ).success,
     false,
+  );
+});
+
+test("a template can have as many roles as the ceiling allows", () => {
+  assert.equal(
+    templateRolesSchema.safeParse(
+      Array.from({ length: MAX_SIGNERS_CEILING }, (_, index) => ({
+        id: String(index),
+        name: `Signer ${String(index)}`,
+      })),
+    ).success,
+    true,
   );
 });
 
@@ -60,11 +73,23 @@ test("using a template takes a title and one person for each signer", () => {
     signers: [{ email: "A@Example.com", name: "Ann" }],
     title: "Lease",
   });
+  // Two people may share an address, such as a couple with one inbox, when
+  // their names differ. The same name at the same address is one person.
   assert.equal(
     useTemplateSchema.safeParse({
       signers: [
         { email: "a@example.com", name: "Ann" },
         { email: "A@example.com", name: "Bob" },
+      ],
+      title: "Lease",
+    }).success,
+    true,
+  );
+  assert.equal(
+    useTemplateSchema.safeParse({
+      signers: [
+        { email: "a@example.com", name: "Ann Lee" },
+        { email: "A@example.com", name: " ann  LEE " },
       ],
       title: "Lease",
     }).success,
