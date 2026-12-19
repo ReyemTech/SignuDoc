@@ -8,6 +8,30 @@ release says when it does.
 
 ## [Unreleased]
 
+### Self-hosting options
+
+- SignuDoc can run in containers. The Dockerfile builds two images: `runner`,
+  the app on Node.js 24, and `migrate`, which applies the database
+  migrations. The app answers `/api/health/live` and `/api/health/ready`. The
+  readiness check returns 204 once PostgreSQL answers `SELECT 1` and 503
+  otherwise, and the log says why it is not ready, with passwords in
+  connection URLs hidden. Nothing changes for installs on Vercel. (Dockerfile
+  and health routes in PR #128 by @mariomeyer, issue #192.)
+- A Helm chart in `charts/signudoc` installs the app on Kubernetes 1.27 or
+  later, against a PostgreSQL database you provide. It runs the migrations in
+  a Job before each install and upgrade, creates the retention and webhook
+  CronJobs (and the backup CronJob for Vercel Blob), and supports local,
+  Vercel Blob and Azure Blob document storage, an ingress, and Argo CD. A new
+  script, `scripts/container/run-job.mjs`, makes the CronJobs' requests and
+  fails them unless the run completed. CI builds both images and installs the
+  chart on a kind cluster. Build the images yourself for now; docs/kubernetes.md
+  has a quick start and covers PostgreSQL with a private CA, email, Azure
+  Blob, upload size, the client address header, updates, and backup and
+  restore. (First version of the chart in PR #128 by @mariomeyer, issue #192.)
+- docs/backup-and-restore.md says how to revoke sessions and signing links
+  after restoring a database dump of your own, with the SQL that
+  `npm run restore-backup` runs.
+
 ## [0.9.9] - 2026-12-08
 
 Thai works from end to end, senders can group checkboxes with a rule, signers

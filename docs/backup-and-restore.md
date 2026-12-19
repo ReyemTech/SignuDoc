@@ -69,6 +69,42 @@ What a restore does not bring back: anything that lets someone in. A backup hold
 
 Passwords and API keys come back as they were at the time of the backup. If someone changed a password, or an administrator revoked an API key, after the backup was made, do it again. If the restore follows a break-in, also change `BETTER_AUTH_SECRET` (everyone using two-step sign-in then sets it up again, see step 4).
 
+## Restore a database dump of your own
+
+`npm run restore-backup` ends every sign-in and signing link as part of the restore. A dump you take and restore yourself, with `pg_dump` and `pg_restore` or your database provider's tools, does not: it brings back the sessions, password reset links, emailed codes and signing links exactly as they were when the dump was made, including ones that were signed out, used or replaced since. Anyone who held one then gets in again.
+
+After every restore of such a dump, run this once in the restored database, before the app serves anyone. It runs in one transaction and changes nothing else:
+
+```sql
+BEGIN;
+
+DELETE FROM session;
+DELETE FROM verification;
+DELETE FROM rate_limits;
+
+UPDATE signers
+SET
+  signing_token_hash = NULL,
+  signing_token_expires_at = NULL,
+  email_code_hash = NULL,
+  email_code_expires_at = NULL,
+  -- The sender's reminder is how the signer gets a new link, so a
+  -- reminder sent just before the backup must not hold it back.
+  last_nudged_at = CASE
+    WHEN signing_token_hash IS NOT NULL THEN NULL
+    ELSE last_nudged_at
+  END
+WHERE signing_token_hash IS NOT NULL OR email_code_hash IS NOT NULL;
+
+UPDATE provider_signing_sessions
+SET state = 'failed', secret_data = ''
+WHERE state IN ('pending', 'signing');
+
+COMMIT;
+```
+
+Then follow the list above under "What a restore does not bring back": everyone signs in again, and signers get a new link from a reminder. Run the SQL with the schema of the SignuDoc version you restore into, which is the one the app applies its migrations to. Keep `BETTER_AUTH_SECRET` the same as before the restore.
+
 ## In a security review
 
 - **Backup frequency:** daily, at 08:00 UTC.

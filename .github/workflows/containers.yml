@@ -1,0 +1,80 @@
+name: Containers
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - package.json
+      - package-lock.json
+      - next.config.ts
+      - db/**
+      - src/app/api/health/**
+      - src/lib/health.ts
+      - scripts/container/**
+      - charts/signudoc/**
+      - .github/workflows/containers.yml
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - package.json
+      - package-lock.json
+      - next.config.ts
+      - db/**
+      - src/app/api/health/**
+      - src/lib/health.ts
+      - scripts/container/**
+      - charts/signudoc/**
+      - .github/workflows/containers.yml
+
+concurrency:
+  group: containers-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cluster-test:
+    name: Build the images and install the chart on kind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      KIND_VERSION: v0.33.0
+      KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+      HELM_VERSION: v4.3.3
+      HELM_SHA256: 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
+      KUBECTL_VERSION: v1.38.0
+      KUBECTL_SHA256: 1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install kind, kubectl and Helm
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          kind_url=https://github.com/kubernetes-sigs/kind/releases/download
+          curl -fsSLo kind "$kind_url/${KIND_VERSION}/kind-linux-amd64"
+          curl -fsSLo kubectl \
+            "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          curl -fsSLo helm.tar.gz \
+            "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          sha256sum -c - <<CHECKSUMS
+          ${KIND_SHA256}  kind
+          ${KUBECTL_SHA256}  kubectl
+          ${HELM_SHA256}  helm.tar.gz
+          CHECKSUMS
+          tar -xzf helm.tar.gz --strip-components=1 -C "$bin" linux-amd64/helm
+          install -m 0755 kind kubectl "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Build the app image
+        run: docker build --target runner -t signudoc:dev .
+      - name: Build the migration image
+        run: docker build --target migrate -t signudoc:dev-migrate .
+      - name: Install the chart on a kind cluster
+        run: bash charts/signudoc/tests/kind/smoke.sh

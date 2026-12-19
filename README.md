@@ -263,6 +263,7 @@ Your install carries your organization's name, and your organization is responsi
 ## Learn more
 
 - [Self-hosting guide](docs/self-hosting.md): deploying, first-run setup, what it costs, your own domain, updates, sign-in security and single sign-on, the EU, the seal, cleanup, rate limits, bot protection and every optional setting.
+- [Run SignuDoc on Kubernetes](docs/kubernetes.md): build the container images, try the Helm chart on a local cluster, and install it with your own PostgreSQL.
 - [API guide](docs/api.md): API keys, the `/api/v1` endpoints, webhooks and embedded signing.
 - [Backup and restore](docs/backup-and-restore.md): daily backups to a second Blob store, and restoring one.
 - [SOC 2 pack](docs/soc2/README.md) and [Part 11 validation pack](docs/part11/README.md): starting documents for an audit or a validation.
