@@ -82,3 +82,48 @@ test("says something useful for an AggregateError with an empty message", async 
   assert.equal(await check(), false);
   assert.match(logs[0], /ECONNREFUSED/);
 });
+
+test("hides a password that contains an unencoded at sign", async () => {
+  const { check, logs } = setup(async () => {
+    throw new Error("cannot connect to postgres://u:pa@ss@host/db");
+  });
+  await check();
+  assert.doesNotMatch(logs[0], /pa|ss@|u:/);
+  assert.match(logs[0], /host\/db/);
+});
+
+test("hides credentials that contain a slash, hash or second at sign", async () => {
+  const { check, logs } = setup(async () => {
+    throw new Error(
+      "cannot connect to postgres://signudoc:a@b/c#d@db:5432/signudoc",
+    );
+  });
+  await check();
+  assert.doesNotMatch(logs[0], /signudoc:|a@b|c#d/);
+  assert.match(logs[0], /db:5432\/signudoc/);
+});
+
+test("uses the first inner error of an AggregateError without an outer code", async () => {
+  const inner = Object.assign(new Error(""), { code: "ECONNREFUSED" });
+  const { check, logs } = setup(async () => {
+    throw new AggregateError([inner, inner]);
+  });
+  await check();
+  assert.match(logs[0], /ECONNREFUSED/);
+});
+
+test("uses the inner message when the inner error has no code", async () => {
+  const { check, logs } = setup(async () => {
+    throw new AggregateError([new Error("socket hang up")]);
+  });
+  await check();
+  assert.match(logs[0], /socket hang up/);
+});
+
+test("answers false when the query throws synchronously", async () => {
+  const { check, logs } = setup(() => {
+    throw new Error("BETTER_AUTH_SECRET is required.");
+  });
+  assert.equal(await check(), false);
+  assert.match(logs[0], /BETTER_AUTH_SECRET/);
+});

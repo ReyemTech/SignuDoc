@@ -3,17 +3,26 @@ type ReadinessOptions = {
   log?: (message: string) => void;
 };
 
-// Matches "scheme://user:password@" so credentials never reach the log.
-const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
+// Matches "scheme://" up to the last "@" of the same run of non-space characters, so a
+// password containing "@", "/" or "#" is hidden entirely. Hiding too much is fine.
+const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)\S*@/gi;
+
+function errorCode(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && code ? code : undefined;
+}
 
 function describeError(error: unknown): string {
   const message =
     error instanceof Error ? error.message.trim() : String(error).trim();
   if (message) return message;
   // Node reports a refused connection on IPv4 and IPv6 as an AggregateError without a message.
-  const code = (error as { code?: unknown } | null)?.code;
+  const inner = error instanceof AggregateError ? error.errors[0] : undefined;
+  const code = errorCode(error) ?? errorCode(inner);
   const name = error instanceof Error ? error.name : "Error";
-  return typeof code === "string" && code ? `${name} ${code}` : name;
+  if (code) return `${name} ${code}`;
+  const innerMessage = inner instanceof Error ? inner.message.trim() : "";
+  return innerMessage ? `${name}: ${innerMessage}` : name;
 }
 
 function redact(text: string): string {
