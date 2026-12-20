@@ -290,42 +290,54 @@ The built-in daily backup (`cron.backup`) works only with Vercel Blob and is off
 
 A custom-format dump holds the whole schema, including the table that records applied migrations. Restore it into a new, empty database next to the current one, then swap the names, so that `DATABASE_URL` stays the same and the old database remains as a way back. Restoring over the existing database does not work when the dump is older than the schema: that is the usual case after a failed upgrade.
 
-Migrations only go forward. Start the same app version as the dump's or a newer one: the migration Job brings an older dump up to date, and an older app version on a newer schema is not supported.
+Migrations only go forward. Start the same app version as the dump's or a newer one: the migrations bring an older dump up to date, and an older app version on a newer schema is not supported.
 
 The commands use the PostgreSQL pod from the quick start, `postgres-0`, with the user `signudoc`, who may create and rename databases. Your database role needs the same rights. With a managed service or a database operator, use its own tools for the new database and the rename, or an admin role.
 
-Take the dump while the app is running:
+Take the dump while the app is running. With local storage, also copy the document files into `documents/`:
 
 ```bash
 kubectl -n signudoc exec postgres-0 -- pg_dump -U signudoc -d signudoc --format=custom > signudoc.dump
+mkdir -p documents
+kubectl -n signudoc exec deploy/signudoc -- tar -C /app/.data/storage -cf - . | tar -C documents -xf -
 ```
 
-To restore, stop the app first, so that nothing writes and no connection stays open. On a new cluster, install the chart first, with the ingress off, and scale the app down at once. The install creates the claim and applies the migrations to the empty database, which the restore then replaces by name.
+To restore, stop the app first and wait until its pods are gone. A database cannot be renamed while a connection to it is open. On a new cluster, install the chart first, with the ingress off, and scale the app down at once. The install creates the claim and applies the migrations to the empty database, which the restore then replaces by name.
 
 ```bash
 kubectl -n signudoc scale deployment/signudoc --replicas=0
+kubectl -n signudoc wait --for=delete pod -l app.kubernetes.io/name=signudoc --timeout=120s
 ```
 
-Create the new database, restore the dump into it in one transaction, and revoke sessions and signing links there. A restored dump brings back every session and signing link that existed when it was made, so the SQL in [Restore a database dump of your own](backup-and-restore.md#restore-a-database-dump-of-your-own) is required. Save its statements as `revoke.sql`.
+Create the new database and restore the dump into it in one transaction, then swap the names. Run the rename from the `postgres` database.
 
 ```bash
 kubectl -n signudoc exec postgres-0 -- psql -U signudoc -d postgres \
   -v ON_ERROR_STOP=1 -c 'CREATE DATABASE signudoc_restored'
 kubectl -n signudoc exec -i postgres-0 -- pg_restore -U signudoc -d signudoc_restored \
   --no-owner --single-transaction < signudoc.dump
-kubectl -n signudoc exec -i postgres-0 -- psql -U signudoc -d signudoc_restored \
-  -v ON_ERROR_STOP=1 < revoke.sql
-```
-
-Swap the names. Run this from the `postgres` database, because a database cannot be renamed while anyone is connected to it.
-
-```bash
 kubectl -n signudoc exec postgres-0 -- psql -U signudoc -d postgres -v ON_ERROR_STOP=1 \
   -c 'ALTER DATABASE signudoc RENAME TO signudoc_before_restore' \
   -c 'ALTER DATABASE signudoc_restored RENAME TO signudoc'
 ```
 
-With local storage, put the document files back on the volume before the app starts. This pod mounts the chart's claim, and `documents/` holds the files you backed up. Use the claim name and the image of your install:
+Bring the schema up to date while the app is still off. The statements that revoke sessions and signing links, which come next, are written for the current schema and fail on a dump from an older release. This runs the chart's own migration Job, rendered with your values so that the database URL, CA mounts and settings are the same as in an upgrade. It assumes `migration.mode: helm`.
+
+```bash
+helm template signudoc ./charts/signudoc --namespace signudoc \
+  -f values-production.yaml --show-only templates/migration.yaml | kubectl -n signudoc apply -f -
+kubectl -n signudoc wait --for=condition=Complete job/signudoc-migrate --timeout=10m
+kubectl -n signudoc delete job/signudoc-migrate
+```
+
+Revoke sessions and signing links. A restored dump brings back every session and signing link that existed when it was made, so the SQL in [Restore a database dump of your own](backup-and-restore.md#restore-a-database-dump-of-your-own) is required. Save its statements as `revoke.sql`.
+
+```bash
+kubectl -n signudoc exec -i postgres-0 -- psql -U signudoc -d signudoc \
+  -v ON_ERROR_STOP=1 < revoke.sql
+```
+
+With local storage, put the document files back on the volume. This pod mounts the chart's claim. Use the claim name and the image of your install:
 
 ```bash
 kubectl -n signudoc apply -f - <<'EOF'
@@ -351,12 +363,11 @@ kubectl -n signudoc cp documents/. restore-files:/app/.data/storage
 kubectl -n signudoc delete pod restore-files
 ```
 
-Then run the `helm upgrade` you use for updates, with the image tag of the version you want to run, and start the app. The migration Job applies only the migrations that the dump lacks.
+Finally, run the `helm upgrade` you use for updates, with the image tag of the version you want to run. It starts the app again and waits until it is ready. The migration Job has nothing left to apply.
 
 ```bash
 helm upgrade signudoc ./charts/signudoc --namespace signudoc \
   -f values-production.yaml --wait --timeout 10m
-kubectl -n signudoc scale deployment/signudoc --replicas=1
 ```
 
 Keep `BETTER_AUTH_SECRET` and the seal secrets from before the restore. Check a finished document and its audit trail. The old database stays as `signudoc_before_restore`. When the restored install has proven itself and you no longer need the way back, drop it with `DROP DATABASE signudoc_before_restore`.

@@ -73,7 +73,7 @@ Passwords and API keys come back as they were at the time of the backup. If some
 
 `npm run restore-backup` ends every sign-in and signing link as part of the restore. A dump you take and restore yourself, with `pg_dump` and `pg_restore` or your database provider's tools, does not: it brings back the sessions, password reset links, emailed codes and signing links exactly as they were when the dump was made, including ones that were signed out, used or replaced since. Anyone who held one then gets in again.
 
-After every restore of such a dump, run this once in the restored database, after `pg_restore` has finished and before the app serves anyone. It runs in one transaction and changes nothing else:
+After every restore of such a dump, run this once in the restored database, after `pg_restore` has finished and before the app serves anyone. The statements are written for the current schema. If the dump is from an older SignuDoc release, apply the migrations first (`npm run db:migrate`, or the migrator your deployment uses), then run this. It runs in one transaction and changes nothing else:
 
 ```sql
 BEGIN;
