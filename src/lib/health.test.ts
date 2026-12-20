@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createReadinessCheck } from "./health.ts";
+import { readClientIpSettings } from "./security/request.ts";
 
 function setup(query: () => Promise<unknown>) {
   const logs: string[] = [];
@@ -126,4 +127,48 @@ test("answers false when the query throws synchronously", async () => {
   });
   assert.equal(await check(), false);
   assert.match(logs[0], /BETTER_AUTH_SECRET/);
+});
+
+function clientIpCheck(env: Record<string, string | undefined>) {
+  const logs: string[] = [];
+  let queries = 0;
+  const check = createReadinessCheck({
+    query: async () => {
+      queries += 1;
+    },
+    validateConfig: () => readClientIpSettings(env),
+    log: (m) => logs.push(m),
+  });
+  return { check, logs, queries: () => queries };
+}
+
+test("is not ready for an invalid TRUSTED_PROXIES and names the reason", async () => {
+  const { check, logs, queries } = clientIpCheck({
+    CLIENT_IP_HEADER: "x-forwarded-for",
+    TRUSTED_PROXIES: "proxy.internal",
+  });
+  assert.equal(await check(), false);
+  assert.equal(queries(), 0);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /TRUSTED_PROXIES.*proxy\.internal/);
+});
+
+test("is not ready for an invalid CLIENT_IP_HEADER", async () => {
+  const { check, logs } = clientIpCheck({ CLIENT_IP_HEADER: "x real ip" });
+  assert.equal(await check(), false);
+  assert.match(logs[0], /CLIENT_IP_HEADER/);
+});
+
+test("is ready for valid and for unset client address settings", async () => {
+  for (const env of [
+    { CLIENT_IP_HEADER: "x-forwarded-for", TRUSTED_PROXIES: "10.0.0.0/8" },
+    { CLIENT_IP_HEADER: "x-real-ip" },
+    {},
+    { VERCEL: "1", TRUSTED_PROXIES: "proxy.internal" },
+  ]) {
+    const { check, logs, queries } = clientIpCheck(env);
+    assert.equal(await check(), true, JSON.stringify(env));
+    assert.equal(queries(), 1);
+    assert.deepEqual(logs, []);
+  }
 });

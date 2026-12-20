@@ -1,5 +1,7 @@
 type ReadinessOptions = {
   query: () => Promise<unknown>;
+  /** Runs before the query. Throws when a setting would break requests later. */
+  validateConfig?: () => unknown;
   log?: (message: string) => void;
 };
 
@@ -42,6 +44,7 @@ export function createReadinessCheck(
 
   async function run(): Promise<boolean> {
     try {
+      options.validateConfig?.();
       await options.query();
       lastReason = null;
       return true;
