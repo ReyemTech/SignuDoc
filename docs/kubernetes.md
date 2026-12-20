@@ -95,7 +95,7 @@ The chart refuses to render, or the pod refuses to start, without these. The cha
 
 The Secret is named by `existingSecret`, `signudoc-env` by default, and must exist in the namespace before the install. A missing key keeps the pod from starting, and `kubectl describe pod` names it. All other keys in that Secret become environment variables of the app, so it is also the place for credentials such as `SMTP_PASSWORD`. Keep credentials out of Helm values, and restart the pods after changing the Secret.
 
-If you use your own PDF seal, also back up `SEAL_P12_BASE64` and `SEAL_P12_PASSWORD`. See the [self-hosting guide](self-hosting.md#signed-pdfs-and-the-seal) for seal options and the [environment reference](../.env.example) for every other setting. Nonsecret settings go into `config`, a map that becomes environment variables of the app and the migration Job. The chart manages `APP_URL`, `CLIENT_IP_HEADER`, `TRUSTED_PROXIES`, `STORAGE_DRIVER`, the Azure storage variables and the four secret variables, and refuses them in `config`.
+If you use your own PDF seal, also back up `SEAL_P12_BASE64` and `SEAL_P12_PASSWORD`. See the [self-hosting guide](self-hosting.md#signed-pdfs-and-the-seal) for seal options and the [environment reference](../.env.example) for every other setting. Nonsecret settings go into `config`, a map that becomes environment variables of the app and the migration Job. The chart manages `APP_URL`, `CLIENT_IP_HEADER`, `TRUSTED_PROXIES`, `STORAGE_DRIVER`, the Azure storage variables, the four secret variables and `DATABASE_URL_UNPOOLED`, and refuses them in `config`.
 
 ## Install on a cluster
 

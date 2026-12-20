@@ -14,9 +14,10 @@ release says when it does.
   the app on Node.js 24, and `migrate`, which applies the database
   migrations. The app answers `/api/health/live` and `/api/health/ready`. The
   readiness check returns 204 once the client address settings are valid and
-  PostgreSQL answers `SELECT 1`, and 503 otherwise, and the log says why it is not ready, with passwords in
-  connection URLs hidden. Nothing changes for installs on Vercel. (Dockerfile
-  and health routes in PR #128 by @mariomeyer, issue #192.)
+  PostgreSQL answers `SELECT 1`, and 503 otherwise. The log says why it is not
+  ready, with passwords in connection URLs hidden. Nothing changes for
+  installs on Vercel. (Dockerfile and health routes in PR #128 by
+  @mariomeyer, issue #192.)
 - A Helm chart in `charts/signudoc` installs the app on Kubernetes 1.27 or
   later, against a PostgreSQL database you provide. It runs the migrations in
   a Job before each install and upgrade, creates the retention and webhook

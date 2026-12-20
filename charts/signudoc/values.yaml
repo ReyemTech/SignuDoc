@@ -24,7 +24,8 @@ clientIpHeader: ""
 trustedProxies: ""
 # Additional nonsecret application environment variables. The chart manages
 # APP_URL, CLIENT_IP_HEADER, TRUSTED_PROXIES, STORAGE_DRIVER, the Azure storage
-# variables and the four secret variables, and refuses them here.
+# variables, the four secret variables and DATABASE_URL_UNPOOLED, and refuses
+# them here.
 config: {}
 # Added to both the app and the migration Job. Referenced objects must exist
 # before the migration hook runs. Use secretKeyRef for credentials. An entry
@@ -99,7 +100,9 @@ migration:
   mode: helm # helm, argocd, or disabled.
   image:
     repository: "" # Defaults to the app image repository.
-    tag: "" # Defaults to the app image tag with -migrate appended. Required if image.tag has a digest.
+    # Defaults to the app image tag with -migrate appended. Required if image.tag
+    # has a digest.
+    tag: ""
     pullPolicy: IfNotPresent
   activeDeadlineSeconds: 600
   backoffLimit: 4

@@ -516,6 +516,10 @@ for (const [name, hint] of [
   ["BETTER_AUTH_SECRET", /existingSecret/],
   ["CRON_SECRET", /existingSecret/],
   ["SETUP_TOKEN", /existingSecret/],
+  [
+    "DATABASE_URL_UNPOOLED",
+    /existingSecret or extraEnv.*not a ConfigMap.*password/,
+  ],
 ]) {
   assert.throws(() => render("--set", `config.${name}=x`), hint, name);
 }

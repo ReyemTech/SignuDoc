@@ -192,6 +192,8 @@ would then point the migration at another database than the app. */ -}}
 {{- $secrets := include "signudoc.secretEnvNames" . | fromJsonArray -}}
 {{- $hints := deepCopy $managed -}}
 {{- $_ := set $hints "APP_URL" "appUrl" -}}
+{{- /* Read by the migration Job from the Secret when present. */ -}}
+{{- $_ := set $hints "DATABASE_URL_UNPOOLED" "existingSecret or extraEnv with a secretKeyRef, not a ConfigMap, since it holds a password" -}}
 {{- range $secrets -}}
   {{- $_ := set $hints . "existingSecret (or extraEnv with a secretKeyRef)" -}}
 {{- end -}}
