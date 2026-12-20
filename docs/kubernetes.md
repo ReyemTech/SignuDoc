@@ -133,13 +133,16 @@ The Service is internal to the cluster. `extraEnv`, `extraVolumes` and `extraVol
 
 `DATABASE_URL` goes into the Secret. A `sslmode=require` in the URL is treated as `verify-full`: the app checks the server certificate and its host name against the CAs it knows. A database whose certificate comes from a private CA needs that CA in the pods, named in `NODE_EXTRA_CA_CERTS`. Without a TLS setting in the URL, the connection is not encrypted.
 
-This example connects to a [CloudNativePG](https://cloudnative-pg.io/) cluster named `signudoc-db` in the namespace `signudoc`. CloudNativePG keeps the generated CA in the Secret `signudoc-db-ca` under `ca.crt`, the application credentials in `signudoc-db-app`, and serves the primary at `signudoc-db-rw`. Check the names for your cluster in the [CloudNativePG documentation](https://cloudnative-pg.io/documentation/current/).
+This example connects to a [CloudNativePG](https://cloudnative-pg.io/) cluster named `signudoc-db` in the namespace `signudoc`. CloudNativePG keeps the generated CA in the Secret `signudoc-db-ca` under `ca.crt`, the application credentials in `signudoc-db-app`, and serves the primary at `signudoc-db-rw`. The same Secret also holds `ca.key`, the key that signs the server certificates, so the example mounts only `ca.crt`. Check the names for your cluster in the [CloudNativePG documentation](https://cloudnative-pg.io/documentation/current/).
 
 ```yaml
 extraVolumes:
   - name: postgres-ca
     secret:
       secretName: signudoc-db-ca
+      items:
+        - key: ca.crt
+          path: ca.crt
 extraVolumeMounts:
   - name: postgres-ca
     mountPath: /etc/postgres-ca
@@ -172,9 +175,9 @@ config:
   EMAIL_FROM: sign@example.com
 ```
 
-Add `SMTP_USERNAME` and `SMTP_PASSWORD` to the Secret. STARTTLS is required unless `SMTP_SECURE=true`. With `RESEND_API_KEY` in the Secret instead, Resend is the driver and you verify the sending domain in Resend. If both are set, `EMAIL_DRIVER=smtp` selects SMTP. See [Send email through SMTP](self-hosting.md#send-email-through-smtp) for the details and limits. This SMTP example was rendered but not run against a mail server, and the setting `PASSWORD_BREACH_CHECK` was not run in a cluster either.
+Add `SMTP_USERNAME` and `SMTP_PASSWORD` to the Secret. STARTTLS is required unless `SMTP_SECURE=true`. With `RESEND_API_KEY` in the Secret instead, Resend is the driver and you verify the sending domain in Resend. If both are set, `EMAIL_DRIVER=smtp` selects SMTP. See [Send email through SMTP](self-hosting.md#send-email-through-smtp) for the details and limits. This SMTP example was rendered but not run against a mail server.
 
-In production, the app checks new passwords against the Pwned Passwords breach list and refuses a password if it cannot reach `api.pwnedpasswords.com`. In a cluster without outbound HTTPS to that host, set `PASSWORD_BREACH_CHECK: "off"` in `config`. This turns the check off. Leave it on wherever the access exists.
+In production, the app checks new passwords against the Pwned Passwords breach list and refuses a password if it cannot reach `api.pwnedpasswords.com`. In a cluster without outbound HTTPS to that host, set `PASSWORD_BREACH_CHECK: "off"` in `config`. This turns the check off. Leave it on wherever the access exists. This setting was not run in a cluster.
 
 ## Choose document storage
 
@@ -184,7 +187,7 @@ In production, the app checks new passwords against the Pwned Passwords breach l
 | `blob`            | Vercel Blob. Set `storage.driver: blob` and add `BLOB_READ_WRITE_TOKEN` to the Secret.                                          | Several replicas and optional CPU autoscaling.                                                         |
 | `azure`           | Azure Blob Storage. Set `storage.driver: azure` and `storage.azure.accountUrl`.                                                 | Several replicas and optional CPU autoscaling.                                                         |
 
-Local storage keeps a document's first write with hard links, so the volume must support them: do not use NFS or SMB volumes. Keep one replica.
+Local storage keeps a document's first write with hard links, so the volume must support hard links. Many network file shares do not, so check yours before using one. Keep one replica.
 
 With `blob` and `azure`, no document PVC exists. Changing the driver does not copy existing PDFs. During a storage move, stop writes and verify that the existing object keys are readable in the new backend before reopening the app. Before switching a local install to object storage, verify a backup of the claim. If you use Argo CD, confirm the `Prune=false,Delete=false` annotation is on the live PVC first, because Argo CD can prune an unprotected claim when the switch removes it from the desired resources. Remove the old claim manually only after verifying the migration and backup.
 
@@ -251,7 +254,7 @@ The annotation is from the [ingress-nginx documentation](https://kubernetes.gith
 **Client address.** Rate limits and the audit trail record the visitor's address. The app reads it from the header named by `clientIpHeader` and from no other header. This is only safe when your proxy **overwrites** that header with the address it saw, and does not append to what the visitor sent. The app evaluates the header like this:
 
 - With one address in the header, that address is the visitor.
-- With a list of several addresses and no `trustedProxies`, the app does not trust the header at all and records no address. A visitor who adds a forged value to a header that your proxy only appends to therefore ends up with no recorded address, not with the forged one.
+- With a list of several addresses and no `trustedProxies`, the app does not trust the header at all and records no address, so all such requests share one rate-limit bucket (`unknown`). A visitor who adds a forged value to a header that your proxy only appends to therefore ends up with no recorded address, not with the forged one.
 - With `clientIpHeader: x-forwarded-for` and `trustedProxies` set to your proxies' addresses or CIDR ranges, the app reads the list from its end, skips the entries that match, and takes the first one left as the visitor.
 
 So pick one of these, depending on what your proxy does:
@@ -278,18 +281,71 @@ Back up the database and documents before upgrading. A pre-upgrade hook runs the
 
 Back up the two things SignuDoc keeps:
 
-- **The database.** Use your database provider or operator, and test restores. With CloudNativePG, use its backup and recovery features. A `pg_dump` also works: `pg_dump --format=custom` to a file, and `pg_restore` into a migrated, empty database.
+- **The database.** Use your database provider or operator, and test restores. With CloudNativePG, use its backup and recovery features. A `pg_dump` in custom format also works: see [Restore a dump](#restore-a-dump).
 - **The documents.** For local storage, include the PVC in your backups, for example with volume snapshots. Helm keeps a chart-created claim on uninstall, and the chart marks it for retention during Argo CD pruning and application deletion. A retained claim can leave an Argo CD application OutOfSync until you manage or remove it. Check the PVC and volume reclaim policy before removing the namespace. With object storage, use the provider's versioning and replication.
 
 The built-in daily backup (`cron.backup`) works only with Vercel Blob and is off by default. See [backup and restore](backup-and-restore.md) for what it covers.
 
-A restored dump brings back every session and signing link that existed when it was made. After every restore of a dump taken with `pg_dump`, `pg_restore` or a database operator, revoke them with the SQL in [Restore a database dump of your own](backup-and-restore.md#restore-a-database-dump-of-your-own), and keep `BETTER_AUTH_SECRET` and the seal secrets from before. In a cluster, run it while the app is scaled down or not yet installed. For example, with the database from the quick start:
+### Restore a dump
+
+A custom-format dump of the app database holds the whole schema, including the table that records applied migrations. Restore it over the existing database with `--clean --if-exists`, which drops and recreates every object in the dump. Tables the dump does not contain stay. The commands use the PostgreSQL pod from the quick start, `postgres-0`, with user and database `signudoc`. Use your own host, role and database name, and drop `--no-owner` only if your roles match the dump's.
+
+Take the dump while the app is running:
 
 ```bash
-kubectl -n signudoc exec -i postgres-0 -- psql -U signudoc -d signudoc -v ON_ERROR_STOP=1 < revoke.sql
+kubectl -n signudoc exec postgres-0 -- pg_dump -U signudoc -d signudoc --format=custom > signudoc.dump
 ```
 
-where `revoke.sql` holds the statements from that section.
+To restore, stop the app first, so nothing writes while the database changes. On a new install, do this before the first start, with the app scaled to zero.
+
+```bash
+kubectl -n signudoc scale deployment/signudoc --replicas=0
+```
+
+Restore the dump in one transaction, then revoke sessions and signing links. A restored dump brings back every session and signing link that existed when it was made, so the SQL in [Restore a database dump of your own](backup-and-restore.md#restore-a-database-dump-of-your-own) is required. Save its statements as `revoke.sql`.
+
+```bash
+kubectl -n signudoc exec -i postgres-0 -- pg_restore -U signudoc -d signudoc \
+  --clean --if-exists --no-owner --single-transaction < signudoc.dump
+kubectl -n signudoc exec -i postgres-0 -- psql -U signudoc -d signudoc \
+  -v ON_ERROR_STOP=1 < revoke.sql
+```
+
+With local storage, put the document files back on the volume before the app starts. This pod mounts the chart's claim, and `documents/` holds the files you backed up. Use the claim name and the image of your install:
+
+```bash
+kubectl -n signudoc apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: restore-files
+spec:
+  restartPolicy: Never
+  securityContext: { runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000 }
+  containers:
+    - name: files
+      image: registry.example.com/signudoc:replace-with-the-built-tag
+      command: [sleep, "3600"]
+      volumeMounts:
+        - { name: documents, mountPath: /app/.data/storage }
+  volumes:
+    - name: documents
+      persistentVolumeClaim: { claimName: signudoc-documents }
+EOF
+kubectl -n signudoc wait --for=condition=Ready pod/restore-files --timeout=120s
+kubectl -n signudoc cp documents/. restore-files:/app/.data/storage
+kubectl -n signudoc delete pod restore-files
+```
+
+Then run the `helm upgrade` you use for updates, and start the app. The migration Job applies only the migrations that the dump lacks, and the app comes up on the restored data.
+
+```bash
+helm upgrade signudoc ./charts/signudoc --namespace signudoc \
+  -f values-production.yaml --wait --timeout 10m
+kubectl -n signudoc scale deployment/signudoc --replicas=1
+```
+
+Keep `BETTER_AUTH_SECRET` and the seal secrets from before the restore.
 
 ## Scheduled maintenance
 

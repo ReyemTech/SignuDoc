@@ -176,6 +176,19 @@ helm_install() {
     -f "$TMP/values.yaml" --wait --timeout 10m "$@"
 }
 
+# The migration Job is a hook that Helm deletes after it succeeds, but the
+# events that name the pods it created stay. The database starts late (see
+# postgres.yaml), so more than one pod proves that the first attempt failed and
+# the Job tried again.
+check_migration_retried() {
+  local pods
+  pods=$(kubectl -n "$NS" get events -o json |
+    jq '[.items[] | select(.involvedObject.kind == "Job" and .involvedObject.name == "signudoc-migrate" and .reason == "SuccessfulCreate")] | length')
+  echo "migration Job created $pods pod(s)"
+  [ "$pods" -ge 2 ] ||
+    fail "the migration Job created $pods pod(s), expected a retry: its first attempt should have met a database that was not ready"
+}
+
 app_pod_uids() {
   kubectl -n "$NS" get pods -l app.kubernetes.io/name=signudoc,app.kubernetes.io/instance=signudoc -o json |
     jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.uid'
@@ -295,6 +308,7 @@ main() {
   create_secrets "$NS" yes
   kubectl -n "$NS" apply -f "$HERE/postgres.yaml"
   helm_install
+  check_migration_retried
 
   start_proxy
   log "Health and setup page"

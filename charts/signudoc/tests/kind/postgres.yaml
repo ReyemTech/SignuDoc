@@ -1,6 +1,10 @@
 # PostgreSQL for the cluster smoke test. Data is kept in an emptyDir, which is
 # enough for a cluster that lives for one run. The password comes from the
 # Secret postgres-auth, which smoke.sh creates with a random value.
+#
+# The server starts 20 seconds late on purpose. The chart's migration Job
+# starts at the same time, so its first attempt meets a database that does not
+# accept connections yet, and smoke.sh checks that the Job tried again.
 apiVersion: v1
 kind: Service
 metadata:
@@ -31,6 +35,7 @@ spec:
         - name: postgres
           image: postgres:17-alpine
           imagePullPolicy: IfNotPresent
+          command: [sh, -c, "sleep 20 && exec docker-entrypoint.sh postgres"]
           ports:
             - name: postgres
               containerPort: 5432
