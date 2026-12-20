@@ -10,6 +10,8 @@ on:
       - next.config.ts
       - db/**
       - src/app/api/health/**
+      - src/app/api/internal/**
+      - src/assets/**
       - src/lib/health.ts
       - scripts/container/**
       - charts/signudoc/**
@@ -24,6 +26,8 @@ on:
       - next.config.ts
       - db/**
       - src/app/api/health/**
+      - src/app/api/internal/**
+      - src/assets/**
       - src/lib/health.ts
       - scripts/container/**
       - charts/signudoc/**

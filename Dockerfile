@@ -30,7 +30,7 @@ COPY --from=production-dependencies /app/node_modules ./node_modules
 COPY package.json LICENSE ./
 COPY LICENSES/HarfBuzz-COPYING.txt ./LICENSES/HarfBuzz-COPYING.txt
 COPY db ./db
-USER node
+USER 1000:1000
 CMD ["node", "db/migrate.mjs"]
 
 FROM base AS runner
@@ -46,7 +46,7 @@ COPY scripts/container/run-job.mjs ./scripts/container/run-job.mjs
 COPY --from=build /app/src/assets/fonts ./src/assets/fonts
 COPY --from=build /app/node_modules/harfbuzzjs/dist/harfbuzz-subset.wasm ./node_modules/harfbuzzjs/dist/harfbuzz-subset.wasm
 RUN mkdir -p .next/cache .data/storage && chown node:node .next/cache .data/storage
-USER node
+USER 1000:1000
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:3000/api/health/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
