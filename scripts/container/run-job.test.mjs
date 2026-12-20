@@ -268,3 +268,27 @@ test("runJob: a base URL with credentials never leaks them", async () => {
     },
   );
 });
+
+test("runJob: a timeout while the body is read is reported as a timeout", async () => {
+  // Sends the headers, then stalls before the body is complete.
+  const stalled = createServer((request, response) => {
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.write('{"delivered":');
+  });
+  stalled.listen(0, "127.0.0.1");
+  await once(stalled, "listening");
+  try {
+    await assert.rejects(
+      runJob({
+        job: "webhooks",
+        baseUrl: `http://127.0.0.1:${stalled.address().port}`,
+        secret: SECRET,
+        timeoutMs: 200,
+      }),
+      /webhooks.*timed out/,
+    );
+  } finally {
+    stalled.closeAllConnections();
+    stalled.close();
+  }
+});

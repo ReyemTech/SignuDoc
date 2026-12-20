@@ -70,10 +70,13 @@ async function request(job, url, secret, timeoutMs) {
   }
 }
 
-async function readSummary(job, response) {
+async function readSummary(job, response, timeoutMs) {
   try {
     return await response.json();
-  } catch {
+  } catch (error) {
+    if (error?.name === "TimeoutError") {
+      throw new Error(`Job ${job} timed out after ${timeoutMs} ms.`);
+    }
     throw new Error(`Job ${job} did not return a JSON run summary.`);
   }
 }
@@ -104,7 +107,7 @@ export async function runJob({
     throw new Error(`Job ${job} returned HTTP ${response.status}.`);
   }
 
-  const summary = await readSummary(job, response);
+  const summary = await readSummary(job, response, timeoutMs);
   if (!isCompletedSummary(job, summary)) {
     throw new Error(
       `Job ${job} did not return a completed run summary (skipped, stopped early or reported failures).`,
