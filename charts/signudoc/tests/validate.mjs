@@ -174,7 +174,7 @@ const placement = {
 };
 const placed = render(
   "--set",
-  "storage.driver=blob,replicaCount=2",
+  "storage.driver=blob,replicaCount=2,cron.backup.enabled=true",
   ...Object.entries(placement).flatMap(([key, value]) => [
     "--set-json",
     key + "=" + JSON.stringify(value),
@@ -183,9 +183,24 @@ const placed = render(
 const placedDeployment = workload(placed, "Deployment");
 assert.equal(placedDeployment.spec.replicas, 2);
 const placedPod = placedDeployment.spec.template;
+// The Jobs need the node selection and tolerations to be scheduled on tainted
+// or pooled nodes. Affinity is about spreading the app replicas and stays off.
+const placedJobPods = [
+  workload(placed, "Job").spec.template,
+  ...placed
+    .filter(({ kind }) => kind === "CronJob")
+    .map(({ spec }) => spec.jobTemplate.spec.template),
+];
+assert.equal(placedJobPods.length, 4, "migration Job and three CronJobs");
 for (const [option, expected] of Object.entries(placement)) {
   assert.deepEqual(placedPod.spec[option], expected);
-  assert.equal(workload(placed, "Job").spec.template.spec[option], undefined);
+  for (const jobPod of placedJobPods) {
+    assert.deepEqual(
+      jobPod.spec[option],
+      option === "affinity" ? undefined : expected,
+      `${option} on a Job pod`,
+    );
+  }
 }
 const [antiAffinity] =
   placedPod.spec.affinity.podAntiAffinity
@@ -225,11 +240,6 @@ for (const pod of [
 ]) {
   const [container] = pod.containers;
   assert.deepEqual(pod.imagePullSecrets, [{ name: "registry-auth" }]);
-  assert.ok(
-    container.envFrom.some(
-      (source) => source.secretRef?.name === "deployment-env",
-    ),
-  );
   assert.deepEqual(
     container.env.find(({ name }) => name === "DATABASE_URL").valueFrom
       .secretKeyRef,
@@ -248,10 +258,14 @@ for (const pod of [
   );
 }
 assert.ok(
-  !migration.spec.template.spec.containers[0].envFrom.some(
-    (source) => source.configMapRef,
+  workload(
+    provisioned,
+    "Deployment",
+  ).spec.template.spec.containers[0].envFrom.some(
+    (source) => source.secretRef?.name === "deployment-env",
   ),
 );
+assert.equal(migration.spec.template.spec.containers[0].envFrom, undefined);
 const argo = render("--set", "migration.mode=argocd");
 const argoMigration = workload(argo, "Job");
 assert.equal(
@@ -314,6 +328,72 @@ assert.equal(
     "TRUSTED_PROXIES",
   ).length,
   0,
+);
+
+// The migration Job receives the connection strings only, not the whole Secret.
+const secretKeys = (container) =>
+  container.env
+    .filter(({ valueFrom }) => valueFrom?.secretKeyRef)
+    .map(({ name }) => name)
+    .sort();
+const migrateDefault = workload(local, "Job").spec.template.spec.containers[0];
+assert.equal(migrateDefault.envFrom, undefined);
+assert.deepEqual(secretKeys(migrateDefault), [
+  "DATABASE_URL",
+  "DATABASE_URL_UNPOOLED",
+]);
+assert.deepEqual(secretRef(migrateDefault, "DATABASE_URL_UNPOOLED"), {
+  name: "signudoc-env",
+  key: "DATABASE_URL_UNPOOLED",
+  optional: true,
+});
+assertUniqueEnv(migrateDefault);
+
+// extraEnv with DATABASE_URL: the Secret's unpooled URL would win in
+// db/migrate.mjs and point the migration at another database than the app.
+const ownUrl = workload(
+  render(
+    "--set",
+    "extraEnv[0].name=DATABASE_URL,extraEnv[0].valueFrom.secretKeyRef.name=pg,extraEnv[0].valueFrom.secretKeyRef.key=uri",
+  ),
+  "Job",
+).spec.template.spec.containers[0];
+assert.deepEqual(secretKeys(ownUrl), ["DATABASE_URL"]);
+assert.deepEqual(secretRef(ownUrl, "DATABASE_URL"), { name: "pg", key: "uri" });
+assert.equal(entries(ownUrl, "DATABASE_URL_UNPOOLED").length, 0);
+assertUniqueEnv(ownUrl);
+
+// extraEnv with DATABASE_URL_UNPOOLED wins and is rendered once.
+const ownUnpooled = workload(
+  render(
+    "--set",
+    "extraEnv[0].name=DATABASE_URL_UNPOOLED,extraEnv[0].valueFrom.secretKeyRef.name=pg,extraEnv[0].valueFrom.secretKeyRef.key=direct",
+  ),
+  "Job",
+).spec.template.spec.containers[0];
+assert.deepEqual(secretRef(ownUnpooled, "DATABASE_URL_UNPOOLED"), {
+  name: "pg",
+  key: "direct",
+});
+assert.deepEqual(secretRef(ownUnpooled, "DATABASE_URL"), {
+  name: "signudoc-env",
+  key: "DATABASE_URL",
+});
+assertUniqueEnv(ownUnpooled);
+
+// An image pinned by digest cannot take the -migrate suffix.
+const digest = `sha256:${"a".repeat(64)}`;
+const pinned = ["--set", `image.tag=0.9.9@${digest}`];
+assert.throws(() => render(...pinned), /migration\.image\.tag/);
+const pinnedMigrationImage = workload(
+  render(...pinned, "--set", `migration.image.tag=0.9.9-migrate@${digest}`),
+  "Job",
+).spec.template.spec.containers[0].image;
+assert.ok(pinnedMigrationImage.endsWith(`:0.9.9-migrate@${digest}`));
+assert.ok(
+  render(...pinned, "--set", "migration.mode=disabled").every(
+    ({ kind }) => kind !== "Job",
+  ),
 );
 
 // Application container: secrets, client address and strict mode.
@@ -389,7 +469,11 @@ for (const name of secretNames) {
 }
 for (const container of allContainers(local)) {
   for (const entry of container.env ?? []) {
-    assert.equal(entry.valueFrom?.secretKeyRef?.optional, undefined);
+    assert.equal(
+      entry.valueFrom?.secretKeyRef?.optional,
+      entry.name === "DATABASE_URL_UNPOOLED" ? true : undefined,
+      `${entry.name} optional flag`,
+    );
   }
 }
 
@@ -411,7 +495,7 @@ assert.deepEqual(secretRef(migrate, "DATABASE_URL"), {
   key: "DATABASE_URL",
 });
 assertUniqueEnv(migrate);
-assert.ok(!migrate.envFrom.some((source) => source.configMapRef));
+assert.equal(migrate.envFrom, undefined);
 assert.equal(configuredMigration.spec.backoffLimit, 4);
 assert.equal(configuredMigration.spec.activeDeadlineSeconds, 600);
 assert.equal(

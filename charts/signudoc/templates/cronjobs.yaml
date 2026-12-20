@@ -26,6 +26,9 @@ spec:
           imagePullSecrets:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- with (include "signudoc.jobScheduling" $ | trim) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           containers:
             - name: request
               image: {{ printf "%s:%s" $.Values.image.repository (include "signudoc.imageTag" $) | quote }}

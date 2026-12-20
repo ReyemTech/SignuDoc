@@ -21,6 +21,19 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- default .Chart.AppVersion .Values.image.tag -}}
 {{- end -}}
 
+{{- /* Node selection for the migration Job and the CronJobs. Affinity is not shared:
+it spreads the app replicas. */ -}}
+{{- define "signudoc.jobScheduling" -}}
+{{- with .Values.nodeSelector }}
+nodeSelector:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.tolerations }}
+tolerations:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
+
 {{- define "signudoc.strategy" -}}
 {{- default (ternary "Recreate" "RollingUpdate" (eq .Values.storage.driver "local")) .Values.strategy -}}
 {{- end -}}
@@ -77,6 +90,24 @@ Call with (list $root (list "NAME" ...)). */ -}}
       name: {{ required "existingSecret is required" $root.Values.existingSecret | quote }}
       key: {{ $name }}
   {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* The direct database URL that db/migrate.mjs prefers, read from the Secret when
+present. Not added when extraEnv sets DATABASE_URL, because the Secret's value
+would then point the migration at another database than the app. */ -}}
+{{- define "signudoc.migrationUnpooledEnv" -}}
+{{- $replaced := list -}}
+{{- range .Values.extraEnv -}}
+  {{- $replaced = append $replaced .name -}}
+{{- end -}}
+{{- if not (or (has "DATABASE_URL" $replaced) (has "DATABASE_URL_UNPOOLED" $replaced)) }}
+- name: DATABASE_URL_UNPOOLED
+  valueFrom:
+    secretKeyRef:
+      name: {{ required "existingSecret is required" .Values.existingSecret | quote }}
+      key: DATABASE_URL_UNPOOLED
+      optional: true
 {{- end -}}
 {{- end -}}
 
@@ -191,5 +222,8 @@ Call with (list $root (list "NAME" ...)). */ -}}
 {{- include "signudoc.validateEnv" . -}}
 {{- if not (has .Values.migration.mode (list "helm" "argocd" "disabled")) -}}
   {{- fail "migration.mode must be helm, argocd, or disabled" -}}
+{{- end -}}
+{{- if and (ne .Values.migration.mode "disabled") (contains "@" (include "signudoc.imageTag" .)) (not .Values.migration.image.tag) -}}
+  {{- fail "image.tag is pinned by digest, so the migration image cannot be derived from it: set migration.image.tag, for example 0.9.9-migrate@sha256:<digest>" -}}
 {{- end -}}
 {{- end -}}

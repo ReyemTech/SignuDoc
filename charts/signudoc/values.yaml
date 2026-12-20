@@ -43,7 +43,8 @@ serviceAccount:
 
 replicaCount: 1
 strategy: "" # Recreate for local, RollingUpdate for object storage.
-# Optional scheduling constraints for app pods.
+# Optional scheduling constraints. nodeSelector and tolerations apply to the app
+# pods, the migration Job and the CronJobs. affinity applies to the app pods only.
 affinity: {}
 nodeSelector: {}
 tolerations: []
@@ -96,7 +97,7 @@ migration:
   mode: helm # helm, argocd, or disabled.
   image:
     repository: "" # Defaults to the app image repository.
-    tag: "" # Defaults to the app image tag with -migrate appended.
+    tag: "" # Defaults to the app image tag with -migrate appended. Required if image.tag has a digest.
     pullPolicy: IfNotPresent
   activeDeadlineSeconds: 600
   backoffLimit: 4
