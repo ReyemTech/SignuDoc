@@ -275,7 +275,7 @@ helm upgrade signudoc ./charts/signudoc --namespace signudoc \
 
 Pass the values file on every upgrade. Avoid `--reuse-values` after a chart update: it reuses the values of the last release, including the defaults of the chart version that release was installed with, so a default that the new chart changed is not applied. `--reset-then-reuse-values` starts from the new chart's defaults and then applies the values you set for the last release. Passing the values file again does the same job explicitly.
 
-Back up the database and documents before upgrading. A pre-upgrade hook runs the migrations before the Deployment changes, and old pods can still serve while it runs, so check schema compatibility or plan a maintenance window. A Helm rollback changes workloads without undoing applied SQL. For recovery, restore a compatible database and document snapshot together and reuse the backed-up secrets.
+Back up the database and documents before upgrading. A pre-upgrade hook runs the migrations before the Deployment changes, and old pods can still serve while it runs, so check schema compatibility or plan a maintenance window. A Helm rollback changes workloads without undoing applied SQL, and migrations only go forward, so an older release cannot run on the newer schema. To go back, restore the dump you took before the upgrade (see [Restore a dump](#restore-a-dump)), together with the document snapshot, reuse the backed-up secrets, and run `helm rollback` or `helm upgrade` with the older image tag.
 
 ## Back up and restore
 
@@ -288,7 +288,11 @@ The built-in daily backup (`cron.backup`) works only with Vercel Blob and is off
 
 ### Restore a dump
 
-A custom-format dump of the app database holds the whole schema, including the table that records applied migrations. Restore it over the existing database with `--clean --if-exists`, which drops and recreates every object in the dump. Tables the dump does not contain stay. The commands use the PostgreSQL pod from the quick start, `postgres-0`, with user and database `signudoc`. Use your own host, role and database name, and drop `--no-owner` only if your roles match the dump's.
+A custom-format dump holds the whole schema, including the table that records applied migrations. Restore it into a new, empty database next to the current one, then swap the names, so that `DATABASE_URL` stays the same and the old database remains as a way back. Restoring over the existing database does not work when the dump is older than the schema: that is the usual case after a failed upgrade.
+
+Migrations only go forward. Start the same app version as the dump's or a newer one: the migration Job brings an older dump up to date, and an older app version on a newer schema is not supported.
+
+The commands use the PostgreSQL pod from the quick start, `postgres-0`, with the user `signudoc`, who may create and rename databases. Your database role needs the same rights. With a managed service or a database operator, use its own tools for the new database and the rename, or an admin role.
 
 Take the dump while the app is running:
 
@@ -296,19 +300,29 @@ Take the dump while the app is running:
 kubectl -n signudoc exec postgres-0 -- pg_dump -U signudoc -d signudoc --format=custom > signudoc.dump
 ```
 
-To restore, stop the app first, so nothing writes while the database changes. On a new install, do this before the first start, with the app scaled to zero.
+To restore, stop the app first, so that nothing writes and no connection stays open. On a new cluster, install the chart first, with the ingress off, and scale the app down at once. The install creates the claim and applies the migrations to the empty database, which the restore then replaces by name.
 
 ```bash
 kubectl -n signudoc scale deployment/signudoc --replicas=0
 ```
 
-Restore the dump in one transaction, then revoke sessions and signing links. A restored dump brings back every session and signing link that existed when it was made, so the SQL in [Restore a database dump of your own](backup-and-restore.md#restore-a-database-dump-of-your-own) is required. Save its statements as `revoke.sql`.
+Create the new database, restore the dump into it in one transaction, and revoke sessions and signing links there. A restored dump brings back every session and signing link that existed when it was made, so the SQL in [Restore a database dump of your own](backup-and-restore.md#restore-a-database-dump-of-your-own) is required. Save its statements as `revoke.sql`.
 
 ```bash
-kubectl -n signudoc exec -i postgres-0 -- pg_restore -U signudoc -d signudoc \
-  --clean --if-exists --no-owner --single-transaction < signudoc.dump
-kubectl -n signudoc exec -i postgres-0 -- psql -U signudoc -d signudoc \
+kubectl -n signudoc exec postgres-0 -- psql -U signudoc -d postgres \
+  -v ON_ERROR_STOP=1 -c 'CREATE DATABASE signudoc_restored'
+kubectl -n signudoc exec -i postgres-0 -- pg_restore -U signudoc -d signudoc_restored \
+  --no-owner --single-transaction < signudoc.dump
+kubectl -n signudoc exec -i postgres-0 -- psql -U signudoc -d signudoc_restored \
   -v ON_ERROR_STOP=1 < revoke.sql
+```
+
+Swap the names. Run this from the `postgres` database, because a database cannot be renamed while anyone is connected to it.
+
+```bash
+kubectl -n signudoc exec postgres-0 -- psql -U signudoc -d postgres -v ON_ERROR_STOP=1 \
+  -c 'ALTER DATABASE signudoc RENAME TO signudoc_before_restore' \
+  -c 'ALTER DATABASE signudoc_restored RENAME TO signudoc'
 ```
 
 With local storage, put the document files back on the volume before the app starts. This pod mounts the chart's claim, and `documents/` holds the files you backed up. Use the claim name and the image of your install:
@@ -337,7 +351,7 @@ kubectl -n signudoc cp documents/. restore-files:/app/.data/storage
 kubectl -n signudoc delete pod restore-files
 ```
 
-Then run the `helm upgrade` you use for updates, and start the app. The migration Job applies only the migrations that the dump lacks, and the app comes up on the restored data.
+Then run the `helm upgrade` you use for updates, with the image tag of the version you want to run, and start the app. The migration Job applies only the migrations that the dump lacks.
 
 ```bash
 helm upgrade signudoc ./charts/signudoc --namespace signudoc \
@@ -345,7 +359,7 @@ helm upgrade signudoc ./charts/signudoc --namespace signudoc \
 kubectl -n signudoc scale deployment/signudoc --replicas=1
 ```
 
-Keep `BETTER_AUTH_SECRET` and the seal secrets from before the restore.
+Keep `BETTER_AUTH_SECRET` and the seal secrets from before the restore. Check a finished document and its audit trail. The old database stays as `signudoc_before_restore`. When the restored install has proven itself and you no longer need the way back, drop it with `DROP DATABASE signudoc_before_restore`.
 
 ## Scheduled maintenance
 
