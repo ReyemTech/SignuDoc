@@ -18,7 +18,9 @@ existingSecret: signudoc-env
 clientIpHeader: ""
 # Addresses or CIDR ranges of the proxies in front of the app, comma separated.
 # Only valid with clientIpHeader=x-forwarded-for. A single proxy hop works
-# without it.
+# without it only when that proxy overwrites X-Forwarded-For. If it appends, a
+# visitor who sends the header gets a list of two addresses, the app then
+# records no address at all, and the visitor stays out of the audit trail.
 trustedProxies: ""
 # Additional nonsecret application environment variables. The chart manages
 # APP_URL, CLIENT_IP_HEADER, TRUSTED_PROXIES, STORAGE_DRIVER, the Azure storage

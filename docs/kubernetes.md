@@ -74,9 +74,9 @@ docker push "$image:$version"
 docker push "$image:$version-migrate"
 ```
 
-Set `image.repository` and `image.tag` in the chart values. The migration Job uses the same repository with the tag `<tag>-migrate`. Set `migration.image` if you use another repository or tag convention, and `imagePullSecrets` for a private registry.
+Set `image.repository` and `image.tag` in the chart values. The migration Job uses the same repository with the tag `<tag>-migrate`. Set `migration.image` if you use another repository or tag convention, and `imagePullSecrets` for a private registry. If `image.tag` pins a digest, as in `0.9.9@sha256:<digest>`, the chart cannot derive the migration image from it and refuses to render until you set `migration.image.tag` to the migration image's own tag and digest, for example `0.9.9-migrate@sha256:<digest>`.
 
-The images use Node.js 24 on Debian slim and run as UID/GID 1000. The runner starts the Next.js standalone server on port 3000 and includes public assets, static bundles, PDF fonts and WebAssembly. The migrator runs `node db/migrate.mjs` with the production dependencies and SQL migrations. The builds need no database or application secrets. The Docker build accepts a `NODE_IMAGE` override if you pin the base to a digest.
+The images use Node.js 24 on Debian slim and run as the numeric UID/GID 1000, so `runAsNonRoot` works without `runAsUser`. The runner starts the Next.js standalone server on port 3000 and includes public assets, static bundles, PDF fonts and WebAssembly. The migrator runs `node db/migrate.mjs` with the production dependencies and SQL migrations. The builds need no database or application secrets. The Docker build accepts a `NODE_IMAGE` override if you pin the base to a digest.
 
 All replicas of a release should run the same build. Pass the same `NEXT_DEPLOYMENT_ID` to each architecture in a multi-platform build, and change it on each release. Without the build argument, Docker generates an ID during the build. The runner handles `SIGTERM` directly, and the chart allows 30 seconds to drain requests.
 
@@ -107,7 +107,7 @@ image:
   tag: replace-with-the-built-tag
 existingSecret: signudoc-env
 appUrl: https://sign.example.com
-clientIpHeader: x-real-ip
+clientIpHeader: x-real-ip # Only right if your ingress overwrites this header.
 storage:
   driver: local
   size: 10Gi
@@ -125,15 +125,15 @@ helm upgrade --install signudoc ./charts/signudoc \
   --namespace signudoc -f values-production.yaml --wait --timeout 10m
 ```
 
-Visit `/setup` to create the first administrator. The startup and liveness probes use `/api/health/live`. The readiness probe uses `/api/health/ready`, which answers 204 after a successful `SELECT 1` and 503 while PostgreSQL is unreachable. A not-ready pod logs the reason once, with credentials in URLs hidden.
+Visit `/setup` to create the first administrator. The startup and liveness probes use `/api/health/live`. The readiness probe uses `/api/health/ready`, which answers 204 after the client address settings (`clientIpHeader`, `trustedProxies`) validate and a `SELECT 1` succeeds, and 503 otherwise, for example while PostgreSQL is unreachable or `trustedProxies` holds a host name instead of addresses. A not-ready pod logs the reason once, with credentials in URLs hidden.
 
-The Service is internal to the cluster. `extraEnv`, `extraVolumes` and `extraVolumeMounts` apply to both the app and the migration pods. Create every Secret, ConfigMap and registry credential they reference before the migration hook runs.
+The Service is internal to the cluster. `config`, `extraEnv`, `extraVolumes` and `extraVolumeMounts` apply to both the app and the migration pods. The migration Job does not load the whole Secret: it receives `DATABASE_URL` and, if the Secret has it, `DATABASE_URL_UNPOOLED`, plus the entries from `config` and `extraEnv`. It has no `BETTER_AUTH_SECRET`, `CRON_SECRET` or SMTP credentials unless you add them through `extraEnv`. Create every Secret, ConfigMap and registry credential they reference before the migration hook runs.
 
 ## Connect to PostgreSQL
 
-`DATABASE_URL` goes into the Secret. A `sslmode=require` in the URL is treated as `verify-full`: the app checks the server certificate and its host name against the CAs it knows. A database whose certificate comes from a private CA needs that CA in the pods, named in `NODE_EXTRA_CA_CERTS`. Without a TLS setting in the URL, the connection is not encrypted.
+`DATABASE_URL` goes into the Secret. A `sslmode=require` in the URL is treated as `verify-full`: the app checks the server certificate and its host name against the CAs it knows. The exception is Supabase (`*.supabase.com` and `*.supabase.co`): its certificate comes from its own authority, which Node does not trust by default, so there `require` means encrypted but not verified. To verify the certificate on Supabase, use `sslmode=verify-ca` and make Supabase's CA known to the pods, for example with `NODE_EXTRA_CA_CERTS` as below. A database whose certificate comes from a private CA needs that CA in the pods, named in `NODE_EXTRA_CA_CERTS`. Without a TLS setting in the URL, the connection is not encrypted.
 
-This example connects to a [CloudNativePG](https://cloudnative-pg.io/) cluster named `signudoc-db` in the namespace `signudoc`. CloudNativePG keeps the generated CA in the Secret `signudoc-db-ca` under `ca.crt`, the application credentials in `signudoc-db-app`, and serves the primary at `signudoc-db-rw`. The same Secret also holds `ca.key`, the key that signs the server certificates, so the example mounts only `ca.crt`. Check the names for your cluster in the [CloudNativePG documentation](https://cloudnative-pg.io/documentation/current/).
+This example connects to a [CloudNativePG](https://cloudnative-pg.io/) cluster named `signudoc-db` in the namespace `signudoc`. CloudNativePG keeps the generated CA in the Secret `signudoc-db-ca` under `ca.crt`, the application credentials in `signudoc-db-app`, and serves the primary at `signudoc-db-rw`. The `signudoc-db-app` Secret has a ready connection URL under `uri`, in the form `postgresql://app:<password>@signudoc-db-rw.signudoc:5432/app` with the password URL-encoded by the operator. Its host name is one of the names in the server certificate, which `verify-full` compares. The same Secret also holds `ca.key`, the key that signs the server certificates, so the example mounts only `ca.crt`. Check the names for your cluster in the [CloudNativePG documentation](https://cloudnative-pg.io/documentation/current/).
 
 ```yaml
 extraVolumes:
@@ -150,19 +150,16 @@ extraVolumeMounts:
 config:
   NODE_EXTRA_CA_CERTS: /etc/postgres-ca/ca.crt
 extraEnv:
-  - name: DB_USER
+  - name: DB_URI
     valueFrom:
-      secretKeyRef: { name: signudoc-db-app, key: username }
-  - name: DB_PASSWORD
-    valueFrom:
-      secretKeyRef: { name: signudoc-db-app, key: password }
+      secretKeyRef: { name: signudoc-db-app, key: uri }
   - name: DATABASE_URL
-    value: postgres://$(DB_USER):$(DB_PASSWORD)@signudoc-db-rw.signudoc.svc:5432/app?sslmode=require
+    value: $(DB_URI)?sslmode=require
 ```
 
-An `extraEnv` entry named `DATABASE_URL` replaces the reference to `existingSecret` in the app and the migration Job, so the Secret does not need that key. A variable can only use `$(NAME)` for variables defined before it in the list. The database name in the URL is the CloudNativePG default `app`. This example was rendered and checked with a server-side dry run, but not run against a CloudNativePG cluster.
+An `extraEnv` entry named `DATABASE_URL` replaces the reference to `existingSecret` in the app and the migration Job, so the Secret does not need that key. A variable can only use `$(NAME)` for variables defined before it in the list. The database and role in the URL are the CloudNativePG default `app`. This example was rendered and checked with a server-side dry run, but not run against a CloudNativePG cluster.
 
-If the database sits behind a transaction pooler, set `DATABASE_URL_UNPOOLED` to a direct connection, which the migration prefers.
+If the database sits behind a transaction pooler, set `DATABASE_URL_UNPOOLED` to a direct connection, which the migration prefers. Put it in the Secret, or in `extraEnv` if you set `DATABASE_URL` there: when `extraEnv` sets `DATABASE_URL`, the migration Job does not read `DATABASE_URL_UNPOOLED` from the Secret, so that it cannot run against a different database than the app.
 
 ## Send email
 
@@ -219,7 +216,7 @@ The built-in daily backup supports Vercel Blob only. On Azure, protect the docum
 
 ### Place replicas on separate nodes
 
-Use `affinity`, `nodeSelector` and `tolerations` to control scheduling of the app Deployment. This example requires two replicas on object storage to run on separate nodes. Change `app.kubernetes.io/instance` to the Helm release name.
+Use `nodeSelector` and `tolerations` to place the app pods, the migration Job and the CronJobs on the nodes that suit them, for example a tainted node pool. If the Job pods cannot be scheduled, the pre-install hook stays pending and the install fails. `affinity` applies to the app Deployment only. This example requires two replicas on object storage to run on separate nodes. Change `app.kubernetes.io/instance` to the Helm release name.
 
 ```yaml
 storage:
@@ -254,7 +251,7 @@ The annotation is from the [ingress-nginx documentation](https://kubernetes.gith
 **Client address.** Rate limits and the audit trail record the visitor's address. The app reads it from the header named by `clientIpHeader` and from no other header. This is only safe when your proxy **overwrites** that header with the address it saw, and does not append to what the visitor sent. The app evaluates the header like this:
 
 - With one address in the header, that address is the visitor.
-- With a list of several addresses and no `trustedProxies`, the app does not trust the header at all and records no address, so all such requests share one rate-limit bucket (`unknown`). A visitor who adds a forged value to a header that your proxy only appends to therefore ends up with no recorded address, not with the forged one.
+- With a list of several addresses and no `trustedProxies`, the app does not trust the header at all and records no address, so all such requests share one rate-limit bucket (`unknown`). A visitor who adds a forged value to a header that your proxy only appends to therefore does not get the forged address recorded, but nobody gets an address: the visitor keeps their own address out of the audit trail and shares the rate-limit bucket with everyone else in the same position.
 - With `clientIpHeader: x-forwarded-for` and `trustedProxies` set to your proxies' addresses or CIDR ranges, the app reads the list from its end, skips the entries that match, and takes the first one left as the visitor.
 
 So pick one of these, depending on what your proxy does:
@@ -262,7 +259,20 @@ So pick one of these, depending on what your proxy does:
 - It overwrites a header, such as `X-Real-IP`: set `clientIpHeader` to that header.
 - It appends to `X-Forwarded-For`, which is common: use a header your proxy overwrites instead, or set `clientIpHeader: x-forwarded-for` and list every proxy in front of the app in `trustedProxies`. Proxies you leave out are taken for the visitor.
 
-Check what your controller does in its documentation, and test it: send a request with a forged header through the ingress and look at what reaches the app, for example in the controller's access log. The chart sets `TRUSTED_PROXIES` only for `x-forwarded-for`. See [The visitor's address away from Vercel](self-hosting.md#the-visitors-address-away-from-vercel).
+Check what your controller does in its documentation, and test it on the app itself, because a proxy's access log does not show what the app receives. Send a failed sign-in through the ingress with a forged header, then read the address SignuDoc recorded. With `clientIpHeader: x-real-ip`:
+
+```bash
+curl -s -o /dev/null -X POST https://sign.example.com/api/auth/sign-in/email \
+  -H 'Content-Type: application/json' -H 'Origin: https://sign.example.com' \
+  -H 'X-Real-IP: 203.0.113.99' \
+  -d '{"email":"nobody@example.com","password":"wrong-password"}'
+```
+
+As an administrator, open Settings, scroll to Sign-in security and refresh the Site audit trail. The newest entry, "Sign-in failed", shows the recorded address after the email address. It must be your own public address, not `203.0.113.99`. If the forged value shows up, your proxy passes the header on instead of overwriting it. If no address shows, the header is missing or is a list that the app cannot read, as described above. With another `clientIpHeader`, send that header instead.
+
+**Paths to keep internal.** The ingress routes every path of the host to the app, including `/api/internal/` and `/api/health/`. The CronJobs and the probes reach the app through the cluster-internal Service and the pod, so neither path has to be public. Block both at your ingress controller, using the rule syntax in its documentation. `/api/internal/` is protected by `CRON_SECRET`, so blocking it is an additional layer, not the only protection.
+
+The chart sets `TRUSTED_PROXIES` only for `x-forwarded-for`. See [The visitor's address away from Vercel](self-hosting.md#the-visitors-address-away-from-vercel).
 
 ## Update
 
@@ -282,7 +292,7 @@ Back up the database and documents before upgrading. A pre-upgrade hook runs the
 Back up the two things SignuDoc keeps:
 
 - **The database.** Use your database provider or operator, and test restores. With CloudNativePG, use its backup and recovery features. A `pg_dump` in custom format also works: see [Restore a dump](#restore-a-dump).
-- **The documents.** For local storage, include the PVC in your backups, for example with volume snapshots. Helm keeps a chart-created claim on uninstall, and the chart marks it for retention during Argo CD pruning and application deletion. A retained claim can leave an Argo CD application OutOfSync until you manage or remove it. Check the PVC and volume reclaim policy before removing the namespace. With object storage, use the provider's versioning and replication.
+- **The documents.** For local storage, include the PVC in your backups, for example with volume snapshots. Helm keeps a chart-created claim on uninstall. Installing again with the same release name and values reuses the kept claim, and the files in it are still there. The chart marks it for retention during Argo CD pruning and application deletion. A retained claim can leave an Argo CD application OutOfSync until you manage or remove it. Check the PVC and volume reclaim policy before removing the namespace. With object storage, use the provider's versioning and replication.
 
 The built-in daily backup (`cron.backup`) works only with Vercel Blob and is off by default. See [backup and restore](backup-and-restore.md) for what it covers.
 

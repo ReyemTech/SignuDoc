@@ -13,8 +13,8 @@ release says when it does.
 - SignuDoc can run in containers. The Dockerfile builds two images: `runner`,
   the app on Node.js 24, and `migrate`, which applies the database
   migrations. The app answers `/api/health/live` and `/api/health/ready`. The
-  readiness check returns 204 once PostgreSQL answers `SELECT 1` and 503
-  otherwise, and the log says why it is not ready, with passwords in
+  readiness check returns 204 once the client address settings are valid and
+  PostgreSQL answers `SELECT 1`, and 503 otherwise, and the log says why it is not ready, with passwords in
   connection URLs hidden. Nothing changes for installs on Vercel. (Dockerfile
   and health routes in PR #128 by @mariomeyer, issue #192.)
 - A Helm chart in `charts/signudoc` installs the app on Kubernetes 1.27 or
