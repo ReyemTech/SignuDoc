@@ -1,5 +1,5 @@
-// Validation and server-error rules for the envelope upload step.
-// Kept separate from upload-shell.tsx so they can be tested without a browser.
+// Validation and server-error rules for the upload step of a new envelope,
+// and of a new template, which starts the same way. Kept separate from upload-shell.tsx so they can be tested without a browser.
 
 import { truncateToWholeCharacters } from "./text-truncate.ts";
 import { MAX_PDF_PAGES } from "./types/domain.ts";
@@ -10,6 +10,12 @@ export const ENVELOPE_TITLE_MAX_LENGTH = 160;
 export const ENVELOPE_TITLE_REQUIRED_MESSAGE = "Give the envelope a title.";
 export const ENVELOPE_TITLE_TOO_LONG_MESSAGE = `Envelope title must be ${String(ENVELOPE_TITLE_MAX_LENGTH)} characters or fewer.`;
 export const ENVELOPE_TITLE_LIMIT_REACHED_MESSAGE = `Maximum ${String(ENVELOPE_TITLE_MAX_LENGTH)} characters reached.`;
+
+// A template's name follows the same rule as an envelope's title
+// (templateNameSchema in src/lib/schemas/template.ts).
+export const TEMPLATE_NAME_MAX_LENGTH = ENVELOPE_TITLE_MAX_LENGTH;
+export const TEMPLATE_NAME_REQUIRED_MESSAGE = "Give the template a name.";
+export const TEMPLATE_NAME_TOO_LONG_MESSAGE = `Template name must be ${String(TEMPLATE_NAME_MAX_LENGTH)} characters or fewer.`;
 
 const DEFAULT_CREATE_ERROR_MESSAGE = "Something went wrong. Please try again.";
 
@@ -63,6 +69,20 @@ export function validateEnvelopeTitle(title: string): string | null {
   return null;
 }
 
+/** Returns a length error when the trimmed template name is too long. */
+export function getTemplateNameLengthError(name: string): string | null {
+  return name.trim().length > TEMPLATE_NAME_MAX_LENGTH
+    ? TEMPLATE_NAME_TOO_LONG_MESSAGE
+    : null;
+}
+
+/** Validates a template's name before its PDF is uploaded. */
+export function validateTemplateName(name: string): string | null {
+  return name.trim().length === 0
+    ? TEMPLATE_NAME_REQUIRED_MESSAGE
+    : getTemplateNameLengthError(name);
+}
+
 /** Builds a default envelope title from a PDF filename, capped to 160 chars. */
 export function suggestEnvelopeTitle(fileName: string): string {
   const normalizedName = fileName.toLowerCase();
@@ -83,6 +103,15 @@ export function suggestEnvelopeTitle(fileName: string): string {
 }
 
 function classifyTitleFailureMessage(rawMessage: string): string | null {
+  // POST /api/templates says what is wrong with a template's name in words
+  // of its own.
+  if (
+    rawMessage === TEMPLATE_NAME_REQUIRED_MESSAGE ||
+    rawMessage === TEMPLATE_NAME_TOO_LONG_MESSAGE
+  ) {
+    return rawMessage;
+  }
+
   const lower = rawMessage.toLowerCase();
 
   if (
@@ -136,9 +165,9 @@ function isFileRejectionMessage(rawMessage: string): boolean {
 }
 
 /**
- * Classifies a failed POST /api/envelopes response so the upload form only
- * clears the selected PDF when the server actually rejected the file itself
- * (issue #210).
+ * Classifies a failed POST /api/envelopes (or /api/templates) response so
+ * the upload form only clears the selected PDF when the server actually
+ * rejected the file itself (issue #210).
  */
 export function classifyEnvelopeCreateFailure(input: {
   error: string | null | undefined;

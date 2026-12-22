@@ -79,6 +79,13 @@ export const saveTemplateSchema = z.object({
     .min(1)
     .max(MAX_SIGNERS_CEILING)
     .optional(),
+  // Whether people on the sender's teams may use it. Private when left out.
+  sharedWithTeams: z.boolean().optional(),
+});
+
+/** Sharing a template with the owner's teams, or no longer. */
+export const templateSharingSchema = z.object({
+  sharedWithTeams: z.boolean(),
 });
 
 /** Starting an envelope from a template: who fills each role, in order. */
@@ -115,6 +122,9 @@ export const useTemplateSchema = z.object({
       }
     }),
   title: envelopeTitleSchema,
+  // The roles' ids in the order the form showed them, so a reorder made
+  // in the meantime is refused rather than giving people the wrong fields.
+  roleIds: z.array(idSchema).max(MAX_SIGNERS_CEILING).optional(),
 });
 
 export type TemplateRole = z.infer<typeof templateRoleSchema>;

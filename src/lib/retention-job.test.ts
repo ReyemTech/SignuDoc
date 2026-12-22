@@ -67,6 +67,8 @@ type FakeTemplateRow = {
   id: string;
   sourcePdfKey: string;
   userId: string;
+  /** Shared with the owner's teams, so handed over on closure. */
+  sharedWithTeams?: boolean;
 };
 
 type FakePendingDeletionRow = {
@@ -295,6 +297,34 @@ function createFakeRetentionPool(
       );
 
       return queryResult(keeper ? [{ id: keeper.id }] : []);
+    }
+
+    if (
+      sql.startsWith(
+        "SELECT count(*)::text AS count FROM templates WHERE user_id = $1 AND shared_with_teams",
+      )
+    ) {
+      const userId = String(values[0]);
+      const count = state.templates.filter(
+        (template) => template.userId === userId && template.sharedWithTeams,
+      ).length;
+
+      return queryResult([{ count: String(count) }]);
+    }
+
+    if (sql.startsWith("UPDATE templates t SET user_id = k.id")) {
+      const keeperId = String(values[0]);
+      const userId = String(values[1]);
+      let moved = 0;
+
+      for (const template of state.templates) {
+        if (template.userId === userId && template.sharedWithTeams) {
+          template.userId = keeperId;
+          moved += 1;
+        }
+      }
+
+      return queryResult([], moved);
     }
 
     if (sql.startsWith("UPDATE envelopes e SET user_id = k.id")) {

@@ -12,8 +12,13 @@ import {
   ENVELOPE_TITLE_REQUIRED_MESSAGE,
   ENVELOPE_TITLE_TOO_LONG_MESSAGE,
   getEnvelopeTitleLengthError,
+  getTemplateNameLengthError,
   suggestEnvelopeTitle,
+  TEMPLATE_NAME_MAX_LENGTH,
+  TEMPLATE_NAME_REQUIRED_MESSAGE,
+  TEMPLATE_NAME_TOO_LONG_MESSAGE,
   validateEnvelopeTitle,
+  validateTemplateName,
 } from "./upload-validation.ts";
 
 test("envelope title validation enforces the 160-character trimmed limit (issue #210)", () => {
@@ -198,4 +203,29 @@ test("non-file upload, direct-upload, rate-limit, and server errors keep the sel
       target: "upload",
     },
   );
+});
+
+test("a template's name follows the title's rule, in words about a template", () => {
+  assert.equal(validateTemplateName("  "), TEMPLATE_NAME_REQUIRED_MESSAGE);
+  assert.equal(validateTemplateName("Consulting agreement"), null);
+  assert.equal(
+    validateTemplateName("A".repeat(TEMPLATE_NAME_MAX_LENGTH)),
+    null,
+  );
+  assert.equal(
+    getTemplateNameLengthError("A".repeat(TEMPLATE_NAME_MAX_LENGTH + 1)),
+    TEMPLATE_NAME_TOO_LONG_MESSAGE,
+  );
+  assert.equal(TEMPLATE_NAME_MAX_LENGTH, ENVELOPE_TITLE_MAX_LENGTH);
+
+  // What POST /api/templates says about the name lands by the name.
+  for (const message of [
+    TEMPLATE_NAME_REQUIRED_MESSAGE,
+    TEMPLATE_NAME_TOO_LONG_MESSAGE,
+  ]) {
+    assert.deepEqual(
+      classifyEnvelopeCreateFailure({ error: message, status: 400 }),
+      { clearSelectedFile: false, message, target: "title" },
+    );
+  }
 });

@@ -532,6 +532,83 @@ async function handOverFinishedEnvelopes(
   return false;
 }
 
+/**
+ * A template its owner shared is one their teams work from, so on a
+ * self-hosted install it moves to the administrator who keeps the
+ * organization's records, rather than going with the account. Private
+ * templates go with it, as before. With no administrator to take them,
+ * the shared templates go too: they never hold anyone's records, so they
+ * are no reason to keep an account that is closing.
+ *
+ * As with finished envelopes, the chosen administrator can lose that role
+ * before the move holds their row. Then nothing moves to them, and another
+ * is chosen, so the templates are not deleted while an administrator is
+ * left to keep them.
+ */
+export async function handOverSharedTemplates(
+  userId: string,
+  database: DbExecutor,
+  // Who is asked to keep them. Tests stand in for it to see what happens
+  // when the one chosen is no longer an administrator.
+  chooseKeeper: (
+    userId: string,
+    database: DbExecutor,
+  ) => Promise<string | null> = findRecordKeeper,
+): Promise<void> {
+  for (let attempt = 0; attempt < MAX_KEEPER_ATTEMPTS; attempt += 1) {
+    const shared = await queryOne<{ count: string }>(
+      database,
+      `
+        SELECT count(*)::text AS count
+        FROM templates
+        WHERE user_id = $1 AND shared_with_teams
+      `,
+      [userId],
+    );
+
+    if (Number(shared?.count ?? 0) === 0) {
+      return;
+    }
+
+    const keeperId = await chooseKeeper(userId, database);
+
+    if (!keeperId) {
+      return;
+    }
+
+    // Nothing moves to someone who is no longer an administrator by the
+    // time the move holds their row.
+    const moved = await database.query(
+      `
+        UPDATE templates t
+        SET user_id = k.id
+        FROM (
+          SELECT u.id
+          FROM "user" u
+          WHERE u.id = $1
+            AND u.role = 'admin'
+            AND NOT EXISTS (
+              SELECT 1 FROM account_closure_requests c WHERE c.user_id = u.id
+            )
+          FOR SHARE OF u
+        ) k
+        WHERE t.user_id = $2 AND t.shared_with_teams
+      `,
+      [keeperId, userId],
+    );
+
+    if ((moved.rowCount ?? 0) > 0) {
+      console.info(
+        `Moved ${String(moved.rowCount)} shared templates from closed account ${userId} to ${keeperId}.`,
+      );
+
+      return;
+    }
+
+    // The keeper stopped being one in between. Look for another.
+  }
+}
+
 export class AccountPurgeDeferredError extends Error {
   constructor(userId: string) {
     super(
@@ -597,6 +674,8 @@ async function deleteAccountRows(
     if (!(await handOverFinishedEnvelopes(userId, now, database))) {
       throw new AccountPurgeDeferredError(userId);
     }
+
+    await handOverSharedTemplates(userId, database);
   }
 
   const envelopes = await listEnvelopeArtifactsForUser(userId, database);
@@ -618,7 +697,8 @@ async function deleteAccountRows(
   }
 
   // Templates go with the account: their rows with the user's row below,
-  // their documents here.
+  // their documents here. Shared ones were handed over above, on an
+  // install that keeps its records, and are no longer the account's.
   const templates = await queryMany<{ id: string; sourcePdfKey: string }>(
     database,
     `SELECT id, source_pdf_key AS "sourcePdfKey" FROM templates WHERE user_id = $1`,

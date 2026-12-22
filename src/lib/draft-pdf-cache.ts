@@ -83,6 +83,15 @@ function runDraftPdfCacheTransaction<T>(
   });
 }
 
+/**
+ * The cache key of a template's PDF. Templates and envelopes share the
+ * cache, and their ids could not collide anyway, but this keeps them
+ * apart on sight.
+ */
+export function templatePdfCacheKey(templateId: string): string {
+  return `template:${templateId}`;
+}
+
 export async function cacheDraftPdfBlob(
   envelopeId: string,
   blob: Blob,

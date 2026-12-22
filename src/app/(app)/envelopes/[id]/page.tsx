@@ -3,6 +3,7 @@ import {
   type EnvelopeDeletionNotice,
 } from "@/components/envelopes/envelope-detail-shell";
 import { isAdminUser } from "@/lib/auth/admin";
+import { listTeamsForUser } from "@/lib/teams";
 import { getAuthSession } from "@/lib/auth/server";
 import { getDb } from "@/lib/db/connection";
 import {
@@ -27,6 +28,7 @@ export default async function EnvelopeDetailPage({
     null;
   let initialState: "error" | "not-found" | undefined;
   let canDeleteFinished = false;
+  let canShareTemplates = false;
   let ownerLabel: string | undefined;
   let ownerListView: "all" | "team" = "all";
   let scheduledDeletion: EnvelopeDeletionNotice | undefined;
@@ -52,6 +54,11 @@ export default async function EnvelopeDetailPage({
     // Back to everyone's envelopes for an administrator, to the team's
     // for a teammate.
     ownerListView = canDeleteFinished ? "all" : "team";
+    // A template saved from here can be shared with the sender's teams.
+    canShareTemplates =
+      access?.viewerIsOwner === true &&
+      session !== null &&
+      (await listTeamsForUser(session.user.id, getDb())).length > 0;
 
     const scheduled = detailRecord
       ? await getScheduledEnvelopeDeletion(id, getDb())
@@ -72,6 +79,7 @@ export default async function EnvelopeDetailPage({
   return (
     <EnvelopeDetailShell
       canDeleteFinished={canDeleteFinished}
+      canShareTemplates={canShareTemplates}
       envelopeId={id}
       initialState={initialState}
       key={id}

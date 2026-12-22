@@ -20,6 +20,7 @@ import {
   replaceDraftEnvelopeSigners,
 } from "./envelopes.ts";
 import { runRetentionSweep } from "./retention.ts";
+import type { TemplateRole } from "./schemas/template.ts";
 import { buildTemplatePdfKey } from "./services/storage-keys.ts";
 import {
   createStorageService,
@@ -32,6 +33,7 @@ import {
   listTemplatesForUser,
   MAX_TEMPLATES_PER_USER,
   saveEnvelopeAsTemplate,
+  TEMPLATE_ROLES_CHANGED_MESSAGE,
   TemplateError,
 } from "./templates.ts";
 
@@ -198,8 +200,13 @@ test("a template keeps the document, the fields and the order, and no one's name
       fieldCountLabel: "6 fields",
       id: template.id,
       name: "Residential lease",
+      // Every signer has a Signature field, so it can be sent.
+      notReady: null,
+      owner: null,
       pageCountLabel: "2 pages",
       roleNames: ["Tenant", "Landlord"],
+      setUpHref: null,
+      sharedWithTeams: false,
     },
   ]);
 
@@ -789,5 +796,100 @@ test("a template saved while its account is being deleted leaves no document beh
     (await database.query(`select 1 from "user" where id = $1`, [userId]))
       .rowCount,
     0,
+  );
+});
+
+test("a batch's row is refused once the template's roles have been reordered", async () => {
+  // A bulk send matches each row's people to the roles by place, as it
+  // read them when it started. Reordering them in between would put the
+  // people in each other's places.
+  const userId = await createUser();
+  const { envelopeId: originalId } = await createPreparedDraft(userId);
+  const template = await saveEnvelopeAsTemplate(
+    userId,
+    originalId,
+    { name: "Lease" },
+    { database, storageService },
+  );
+  const stored = await database.query<{ roles: TemplateRole[] }>(
+    `select roles from templates where id = $1`,
+    [template.id],
+  );
+  const rolesAtStart = stored.rows[0]!.roles;
+  const people = {
+    signers: [
+      { email: "tess@example.test", name: "Tess Tenant" },
+      { email: "lou@example.test", name: "Lou Landlord" },
+    ],
+    title: "Lease for 4 Mill Lane",
+  };
+
+  // Unchanged: the row goes ahead.
+  await createDraftFromTemplate(userId, template.id, people, {
+    database,
+    expectedRoles: rolesAtStart,
+    storageService,
+  });
+
+  await database.query(`update templates set roles = $2::jsonb where id = $1`, [
+    template.id,
+    JSON.stringify([...rolesAtStart].reverse()),
+  ]);
+
+  await assert.rejects(
+    createDraftFromTemplate(userId, template.id, people, {
+      database,
+      expectedRoles: rolesAtStart,
+      storageService,
+    }),
+    (error: unknown) =>
+      error instanceof TemplateError &&
+      error.statusCode === 409 &&
+      error.message === TEMPLATE_ROLES_CHANGED_MESSAGE,
+  );
+});
+
+test("Use template is refused when the roles were reordered after the form opened", async () => {
+  const userId = await createUser();
+  const { envelopeId: originalId } = await createPreparedDraft(userId);
+  const template = await saveEnvelopeAsTemplate(
+    userId,
+    originalId,
+    { name: "Lease" },
+    { database, storageService },
+  );
+  const stored = await database.query<{ roles: TemplateRole[] }>(
+    `select roles from templates where id = $1`,
+    [template.id],
+  );
+  const roleIdsShown = stored.rows[0]!.roles.map((role) => role.id);
+  const people = {
+    roleIds: roleIdsShown,
+    signers: [
+      { email: "tess@example.test", name: "Tess Tenant" },
+      { email: "lou@example.test", name: "Lou Landlord" },
+    ],
+    title: "Lease for 4 Mill Lane",
+  };
+
+  await createDraftFromTemplate(userId, template.id, people, {
+    database,
+    storageService,
+  });
+
+  await database.query(`update templates set roles = $2::jsonb where id = $1`, [
+    template.id,
+    JSON.stringify([...stored.rows[0]!.roles].reverse()),
+  ]);
+
+  await assert.rejects(
+    createDraftFromTemplate(userId, template.id, people, {
+      database,
+      storageService,
+    }),
+    (error: unknown) =>
+      error instanceof TemplateError &&
+      error.statusCode === 409 &&
+      error.message === TEMPLATE_ROLES_CHANGED_MESSAGE,
   );
 });

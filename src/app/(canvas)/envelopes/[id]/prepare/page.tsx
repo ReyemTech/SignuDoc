@@ -4,6 +4,7 @@ import { PrepareLiveShell } from "@/components/envelopes/prepare-live-shell";
 import { getAuthSession } from "@/lib/auth/server";
 import { getDb } from "@/lib/db/connection";
 import { getPrepareEnvelopeDataForUser } from "@/lib/envelopes";
+import { envelopePrepareTarget } from "@/lib/prepare-target";
 
 type PrepareEnvelopePageProps = {
   params: Promise<{
@@ -45,10 +46,10 @@ export default async function PrepareEnvelopePage({
 
   return (
     <PrepareLiveShell
-      envelopeId={id}
       initialState={initialState}
       key={id}
       record={record ?? undefined}
+      target={envelopePrepareTarget(id)}
     />
   );
 }

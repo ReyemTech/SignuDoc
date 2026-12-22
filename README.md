@@ -68,7 +68,7 @@ The dashboard shows each document as a card with its first page, its status (dra
 
 ### Templates for the documents you send every week
 
-Open any envelope and choose Save as template. The template keeps the document, the fields and the signing order, with roles instead of names. Using it asks who signs this time and opens a draft ready to send. Send to many takes a CSV of names and addresses and sends one envelope per row.
+Choose New template under Templates, upload a PDF and place its fields once, or open any envelope and choose Save as template. The template keeps the document, the fields and the signing order, with roles instead of names. Using it asks who signs this time and opens a draft ready to send. Send to many takes a CSV of names and addresses and sends one envelope per row.
 
 ### Send from your other apps
 
@@ -140,7 +140,7 @@ DocuSign does more, and charges for it per user. SignuDoc does the everyday sign
 | **Signing order**                            | ✅ in order, at the same time, or mixed, up to 25 signers                                                                   | ✅ in order, at the same time, or mixed                                      |
 | **People who only get a copy**               | ✅                                                                                                                          | ✅ and more roles: approvers, editors, in-person signers                     |
 | **Field types**                              | ✅ signature, initials, date, name, text, number, checkbox, dropdown, radio, each required or optional                      | ✅ more types; dropdown, radio and signer attachments need Business Pro      |
-| **Templates**                                | ✅                                                                                                                          | ✅ from Personal, shared from Standard                                       |
+| **Templates**                                | ✅ private, or shared with your teams                                                                                       | ✅ from Personal, shared from Standard                                       |
 | **Send one template to many from a CSV**     | ✅ one envelope per row, up to 200 a batch                                                                                  | ✅ bulk send on Business Pro                                                 |
 | **Deadlines and automatic reminders**        | ✅                                                                                                                          | ✅                                                                           |
 | **Access code and emailed one-time code**    | ✅                                                                                                                          | ✅ plus SMS, phone, knowledge-based questions and ID checks, as paid add-ons |

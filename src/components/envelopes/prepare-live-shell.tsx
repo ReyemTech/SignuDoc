@@ -27,6 +27,7 @@ import {
 } from "react";
 
 import { type PrepareEnvelopeData } from "@/lib/envelopes";
+import { type PrepareTarget } from "@/lib/prepare-target";
 import {
   describeChoiceFieldProblem,
   describeSelectionRule,
@@ -96,9 +97,10 @@ type PrepareFieldType = FieldPlacement["type"];
 type FieldToolId = PrepareFieldType | "yes-no";
 
 type PrepareLiveShellProps = {
-  envelopeId: string;
   initialState?: "error";
-  record?: PrepareEnvelopeData;
+  record?: PrepareEditorRecord;
+  /** Where the fields are saved and where the buttons lead. */
+  target: PrepareTarget;
 };
 
 type PrepareField = FieldPlacement & {
@@ -122,6 +124,17 @@ type LiveFieldSource = Array<{
   x: number;
   y: number;
 }>;
+
+/**
+ * What the editor places fields on: a draft's document and its recipients,
+ * or a template's document and its roles (with no email address).
+ */
+export type PrepareEditorRecord = Pick<
+  PrepareEnvelopeData,
+  "fieldsRevision" | "pages" | "pdfUrl" | "signers" | "title"
+> & {
+  fields: LiveFieldSource | PrepareEnvelopeData["fields"];
+};
 
 type PrepareShellSigner = {
   color: string;
@@ -323,7 +336,7 @@ const genericSubmitError = "Something went wrong. Please try again.";
 const autosaveDelayMs = 450;
 
 function buildLiveSigners(
-  signers: PrepareEnvelopeData["signers"],
+  signers: PrepareEditorRecord["signers"],
 ): PrepareShellSigner[] {
   return (
     signers
@@ -456,31 +469,31 @@ async function parseJsonResponse<T>(
 }
 
 export function PrepareLiveShell({
-  envelopeId,
   initialState,
   record,
+  target,
 }: PrepareLiveShellProps) {
   if (initialState === "error" || !record) {
-    return <PrepareLiveShellError envelopeId={envelopeId} />;
+    return <PrepareLiveShellError target={target} />;
   }
 
   if (buildLiveSigners(record.signers).length === 0) {
-    return <PrepareLiveShellNoSigners envelopeId={envelopeId} />;
+    return <PrepareLiveShellNoSigners target={target} />;
   }
 
-  return <PrepareLiveShellContent envelopeId={envelopeId} record={record} />;
+  return <PrepareLiveShellContent record={record} target={target} />;
 }
 
 // Every recipient is an approver, who has no fields: there is nobody to
 // prepare the document for until a signer is added.
-function PrepareLiveShellNoSigners({ envelopeId }: { envelopeId: string }) {
+function PrepareLiveShellNoSigners({ target }: { target: PrepareTarget }) {
   return (
     <CanvasShell
-      backHref={`/envelopes/${envelopeId}/signers`}
+      backHref={target.backHref}
       backLabel="Back"
       nextDisabled
-      nextLabel="Next →"
-      stepLabel="Step 3 of 4"
+      nextLabel={target.nextLabel}
+      stepLabel={target.stepLabel}
       title='"Document"'
     >
       <div className="flex min-h-[calc(100vh-73px)] items-center justify-center p-4 sm:p-6 lg:p-8">
@@ -494,9 +507,9 @@ function PrepareLiveShellNoSigners({ envelopeId }: { envelopeId: string }) {
           </p>
           <a
             className="mt-7 inline-block text-sm font-semibold text-(--accent)"
-            href={`/envelopes/${envelopeId}/signers`}
+            href={target.backHref}
           >
-            Back to recipients
+            {target.backLinkLabel}
           </a>
         </section>
       </div>
@@ -504,14 +517,14 @@ function PrepareLiveShellNoSigners({ envelopeId }: { envelopeId: string }) {
   );
 }
 
-function PrepareLiveShellError({ envelopeId }: { envelopeId: string }) {
+function PrepareLiveShellError({ target }: { target: PrepareTarget }) {
   return (
     <CanvasShell
-      backHref={`/envelopes/${envelopeId}/signers`}
+      backHref={target.backHref}
       backLabel="Back"
       nextDisabled
-      nextLabel="Next →"
-      stepLabel="Step 3 of 4"
+      nextLabel={target.nextLabel}
+      stepLabel={target.stepLabel}
       title='"Document"'
     >
       <div className="flex min-h-[calc(100vh-73px)] items-center justify-center p-4 sm:p-6 lg:p-8">
@@ -539,12 +552,13 @@ function PrepareLiveShellError({ envelopeId }: { envelopeId: string }) {
 }
 
 function PrepareLiveShellContent({
-  envelopeId,
   record,
+  target,
 }: {
-  envelopeId: string;
-  record: PrepareEnvelopeData;
+  record: PrepareEditorRecord;
+  target: PrepareTarget;
 }) {
+  const { cacheKey, fieldsUrl } = target;
   const signers = buildLiveSigners(record.signers);
   const initialFields = buildLiveFields(record.fields);
   const [activePage, setActivePage] = useState(1);
@@ -589,7 +603,7 @@ function PrepareLiveShellContent({
 
   currentFieldsRef.current = fields;
 
-  const backHref = `/envelopes/${envelopeId}/signers`;
+  const backHref = target.backHref;
 
   const pageCount = record.pages.length;
   const pageFields = fields.filter((field) => field.page === activePage);
@@ -655,7 +669,7 @@ function PrepareLiveShellContent({
 
     async function resolvePreferredDocumentUrl() {
       try {
-        const cachedPdfBlob = await getCachedDraftPdfBlob(envelopeId);
+        const cachedPdfBlob = await getCachedDraftPdfBlob(cacheKey);
 
         if (!isActive) {
           return;
@@ -684,7 +698,7 @@ function PrepareLiveShellContent({
         URL.revokeObjectURL(localDocumentUrl);
       }
     };
-  }, [envelopeId, record.pdfUrl]);
+  }, [cacheKey, record.pdfUrl]);
 
   useEffect(() => {
     // Leaving the page before the autosave ran would drop the last change.
@@ -716,7 +730,7 @@ function PrepareLiveShellContent({
       // saves again, instead of having its next save refused.
       saveChainRef.current = saveChainRef.current.then(async () => {
         try {
-          const response = await fetch(`/api/envelopes/${envelopeId}/fields`, {
+          const response = await fetch(fieldsUrl, {
             body: JSON.stringify({
               ...buildFieldRequest(unsaved),
               expectedRevision: fieldsRevisionRef.current,
@@ -757,7 +771,7 @@ function PrepareLiveShellContent({
       // A link inside the app (the header, say) unmounts it instead.
       flushUnsavedFields();
     };
-  }, [envelopeId]);
+  }, [fieldsUrl]);
 
   useEffect(() => {
     if (!selectedFieldId) {
@@ -832,7 +846,7 @@ function PrepareLiveShellContent({
     setSaveError(null);
     setSaveState("saving");
 
-    const response = await fetch(`/api/envelopes/${envelopeId}/fields`, {
+    const response = await fetch(fieldsUrl, {
       body: JSON.stringify({
         ...buildFieldRequest(nextFields),
         expectedRevision: fieldsRevisionRef.current,
@@ -937,7 +951,7 @@ function PrepareLiveShellContent({
 
     try {
       const currentSignature = serializeFieldRequest(fields);
-      let redirectPath = `/envelopes/${envelopeId}/review`;
+      let redirectPath = target.nextHref;
 
       // Also when the fields match the saved list but a save is still on
       // its way: it may carry an edit the sender has since undone, so the
@@ -1055,11 +1069,11 @@ function PrepareLiveShellContent({
       backHref={backHref}
       backLabel="Back"
       nextDisabled={!canContinue}
-      nextLabel="Next →"
+      nextLabel={target.nextLabel}
       nextLoading={isContinuing}
       onBack={(event) => void handleBack(event)}
       onNext={handleContinue}
-      stepLabel="Step 3 of 4"
+      stepLabel={target.stepLabel}
       title={`"${record.title}"`}
     >
       <div className="grid min-h-[calc(100vh-73px)] lg:grid-cols-[272px_minmax(0,1fr)_304px]">

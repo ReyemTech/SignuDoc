@@ -144,7 +144,11 @@ export function UseTemplateShell({
 
     try {
       const response = await fetch(`/api/templates/${template.id}/use`, {
-        body: JSON.stringify({ signers: people, title }),
+        body: JSON.stringify({
+          roleIds: template.roles.map((role) => role.id),
+          signers: people,
+          title,
+        }),
         headers: { "content-type": "application/json" },
         method: "POST",
       });

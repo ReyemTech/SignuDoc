@@ -37,6 +37,7 @@ import {
   type BulkSendRequest,
 } from "./schemas/bulk-send.ts";
 import { sharedEmailAddresses } from "./schemas/signer.ts";
+import { type TemplateRole } from "./schemas/template.ts";
 import { logRouteError } from "./security/logging.ts";
 import { DocumentImportError } from "./services/document-import.ts";
 import {
@@ -134,6 +135,8 @@ type SendRowContext = {
   signatureMeaning: SignatureMeaning | null;
   storageService: StorageService;
   templateId: string;
+  /** The template's roles when the batch started. */
+  templateRoles: readonly TemplateRole[];
   userId: string;
 };
 
@@ -591,6 +594,7 @@ async function sendOneRow(
     signatureMeaning,
     storageService,
     templateId,
+    templateRoles,
     userId,
   } = context;
   const needsSignerUpdate =
@@ -641,7 +645,7 @@ async function sendOneRow(
         })),
         title: row.title,
       },
-      { database, storageService },
+      { database, expectedRoles: templateRoles, storageService },
     );
 
     progress.envelopeId = draft.envelopeId;
@@ -920,6 +924,7 @@ export async function bulkSendFromTemplate(
           signatureMeaning,
           storageService,
           templateId,
+          templateRoles: template.roles,
           userId,
         });
 

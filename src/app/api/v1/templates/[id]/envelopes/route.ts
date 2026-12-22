@@ -18,6 +18,7 @@ import {
   runIdempotently,
 } from "@/lib/api/route";
 import { deleteDraftEnvelope } from "@/lib/envelopes";
+import { recordAdminActivity } from "@/lib/services/admin-activity";
 import { createDraftFromTemplate } from "@/lib/templates";
 import { signatureMeanings } from "@/lib/types/domain";
 
@@ -122,6 +123,21 @@ export async function POST(request: Request, context: Context) {
               () => undefined,
             );
             throw error;
+          }
+
+          if (draft.template.ownerUserId !== api.actor.userId) {
+            await recordAdminActivity({
+              event: "shared_template_used",
+              metadata: {
+                apiKeyId: api.actor.apiKeyId,
+                envelopeId: draft.envelopeId,
+                ownerEmail: draft.template.ownerEmail,
+                templateId: draft.template.id,
+                templateName: draft.template.name,
+              },
+              request,
+              user: { email: api.actor.email, id: api.actor.userId },
+            });
           }
 
           await remember(draft.envelopeId);

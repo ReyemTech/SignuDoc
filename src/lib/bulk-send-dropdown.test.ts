@@ -73,7 +73,10 @@ function makeBulkSendDb(templateRow: {
       const sql = text.replace(/\s+/g, " ").trim();
       executedSql.push(sql);
 
-      if (sql.includes("FROM templates WHERE id = $1 AND user_id = $2")) {
+      if (
+        sql.includes("FROM templates JOIN") &&
+        sql.includes("WHERE templates.id = $1")
+      ) {
         return {
           command: "",
           fields: [],
