@@ -26,21 +26,32 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with (include "signudoc.jobScheduling" . | trim) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       containers:
         - name: migrate
-          image: {{ printf "%s:%s" (default .Values.image.repository .Values.migration.image.repository) (default (printf "%s-migrate" (include "signudoc.imageTag" .)) .Values.migration.image.tag) | quote }}
+          image: {{ include "signudoc.migrationImage" . | quote }}
           imagePullPolicy: {{ .Values.migration.image.pullPolicy }}
           securityContext:
             {{- include "signudoc.containerSecurityContext" . | nindent 12 }}
           resources:
             {{- toYaml .Values.migration.resources | nindent 12 }}
-          envFrom:
-            - secretRef:
-                name: {{ required "existingSecret is required" .Values.existingSecret | quote }}
-          {{- with .Values.extraEnv }}
+          # The ConfigMap does not exist yet during a pre-install hook, so config is inlined.
+          # Only the connection strings come from the Secret, not all of it.
           env:
+            {{- with (include "signudoc.configEnv" . | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with (include "signudoc.secretEnv" (list . (list "DATABASE_URL")) | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with (include "signudoc.migrationUnpooledEnv" . | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
           {{- with .Values.extraVolumeMounts }}
           volumeMounts:
             {{- toYaml . | nindent 12 }}

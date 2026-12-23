@@ -12,9 +12,12 @@ spec:
   strategy:
     {{- $strategy := include "signudoc.strategy" . }}
     type: {{ $strategy }}
-    {{- if eq $strategy "Recreate" }}
-    # Clear any server-defaulted settings on a Helm upgrade from RollingUpdate.
-    rollingUpdate: null
+    {{- if eq $strategy "RollingUpdate" }}
+    # The Kubernetes defaults, written out so that Helm owns the fields. An upgrade
+    # to Recreate then removes them: Helm 4 cannot remove fields the server added.
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
     {{- end }}
   selector:
     matchLabels:
@@ -23,9 +26,16 @@ spec:
     metadata:
       labels:
         {{- include "signudoc.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+      {{- with include "signudoc.serviceAccountName" . }}
+      serviceAccountName: {{ . | quote }}
+      {{- end }}
+      # Workload Identity injects its own token volume, so the default token stays off.
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
@@ -48,7 +58,7 @@ spec:
       {{- end }}
       containers:
         - name: app
-          image: {{ printf "%s:%s" .Values.image.repository (include "signudoc.imageTag" .) | quote }}
+          image: {{ printf "%s:%s" (include "signudoc.imageRepository" .) (include "signudoc.imageTag" .) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             {{- include "signudoc.containerSecurityContext" . | nindent 12 }}
@@ -72,13 +82,22 @@ spec:
             {{- if eq .Values.storage.driver "local" }}
             - name: STORAGE_LOCAL_DIR
               value: /app/.data/storage
+            {{- else if eq .Values.storage.driver "azure" }}
+            - name: AZURE_STORAGE_ACCOUNT_URL
+              value: {{ .Values.storage.azure.accountUrl | quote }}
+            - name: AZURE_STORAGE_CONTAINER
+              value: {{ .Values.storage.azure.container | quote }}
             {{- end }}
-            {{- if or .Values.cron.retention.enabled .Values.cron.backup.enabled }}
-            - name: CRON_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.existingSecret | quote }}
-                  key: CRON_SECRET
+            - name: STRICT_SECRETS
+              value: "1"
+            - name: CLIENT_IP_HEADER
+              value: {{ include "signudoc.clientIpHeader" . | quote }}
+            {{- with .Values.trustedProxies }}
+            - name: TRUSTED_PROXIES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with (include "signudoc.secretEnv" (list . (include "signudoc.secretEnvNames" . | fromJsonArray)) | trim) }}
+            {{- . | nindent 12 }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}

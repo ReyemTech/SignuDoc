@@ -11,6 +11,7 @@ import {
 } from "@/lib/security/route-controls";
 import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
 import { DocumentImportError } from "@/lib/services/document-import";
+import { recordAdminActivity } from "@/lib/services/admin-activity";
 import { createDraftFromTemplate, TemplateError } from "@/lib/templates";
 
 type UseTemplateRouteContext = {
@@ -47,9 +48,26 @@ export async function POST(request: Request, context: UseTemplateRouteContext) {
   const body = (await request.json().catch(() => null)) as unknown;
 
   try {
-    const draft = await createDraftFromTemplate(session.user.id, id, body, {
-      database: getDb(),
-    });
+    const { template, ...draft } = await createDraftFromTemplate(
+      session.user.id,
+      id,
+      body,
+      { database: getDb() },
+    );
+
+    if (template.ownerUserId !== session.user.id) {
+      await recordAdminActivity({
+        event: "shared_template_used",
+        metadata: {
+          envelopeId: draft.envelopeId,
+          ownerEmail: template.ownerEmail,
+          templateId: template.id,
+          templateName: template.name,
+        },
+        request,
+        user: session.user,
+      });
+    }
 
     return NextResponse.json(draft, { status: 201 });
   } catch (error) {

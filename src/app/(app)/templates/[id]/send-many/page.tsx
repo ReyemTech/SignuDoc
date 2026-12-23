@@ -1,0 +1,85 @@
+import { notFound } from "next/navigation";
+
+import { BulkSendShell } from "@/components/templates/bulk-send-shell";
+import { getAuthSession } from "@/lib/auth/server";
+import { exampleCsvForRoles, MAX_BULK_SEND_ROWS } from "@/lib/bulk-send-csv";
+import { getDb } from "@/lib/db/connection";
+import { describePart11TemplateProblem } from "@/lib/part11";
+import { getSettings } from "@/lib/settings";
+import {
+  describeUnsendableTemplate,
+  getTemplateForBulkSend,
+  TemplateError,
+} from "@/lib/templates";
+
+type BulkSendPageProps = {
+  params: Promise<{
+    id: string;
+  }>;
+};
+
+async function readPart11Mode(): Promise<boolean> {
+  try {
+    return (await getSettings()).part11Mode;
+  } catch {
+    return false;
+  }
+}
+
+export default async function BulkSendPage({ params }: BulkSendPageProps) {
+  const { id } = await params;
+  let template: Awaited<ReturnType<typeof getTemplateForBulkSend>> = null;
+  let errorMessage: string | undefined;
+  let failed = false;
+  const part11Mode = await readPart11Mode();
+
+  try {
+    const session = await getAuthSession();
+    const loaded = session
+      ? await getTemplateForBulkSend(session.user.id, id, getDb())
+      : null;
+    const unsendable = loaded
+      ? (describeUnsendableTemplate(loaded.roles, loaded.fields) ??
+        (part11Mode ? describePart11TemplateProblem(loaded.roles) : null))
+      : null;
+
+    if (unsendable) {
+      failed = true;
+      errorMessage = unsendable;
+    } else {
+      template = loaded;
+    }
+  } catch (error) {
+    failed = true;
+    errorMessage = error instanceof TemplateError ? error.message : undefined;
+  }
+
+  if (!failed && !template) {
+    notFound();
+  }
+
+  const shellTemplate = template
+    ? {
+        fieldCountLabel: template.fieldCountLabel,
+        id: template.id,
+        name: template.name,
+        pageCountLabel: template.pageCountLabel,
+        roles: template.roles,
+      }
+    : undefined;
+
+  return (
+    <BulkSendShell
+      errorMessage={errorMessage}
+      exampleCsv={
+        shellTemplate
+          ? exampleCsvForRoles(shellTemplate.roles.map((role) => role.name))
+          : ""
+      }
+      key={id}
+      maxRows={MAX_BULK_SEND_ROWS}
+      part11Mode={part11Mode}
+      template={shellTemplate}
+    />
+  );
+}

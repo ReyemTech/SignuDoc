@@ -30,6 +30,11 @@ function readPeopleList(payload: PeopleResponse): PeopleList | null {
       payload.administratorCount ??
       payload.people.filter((person) => person.role === "admin").length,
     people: payload.people,
+    stayingAdministratorCount:
+      payload.stayingAdministratorCount ??
+      payload.people.filter(
+        (person) => person.role === "admin" && !person.closing,
+      ).length,
     total: payload.total ?? payload.people.length,
   };
 }
@@ -245,6 +250,7 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
 
   const people = list?.people ?? null;
   const administratorCount = list?.administratorCount ?? 0;
+  const stayingAdministratorCount = list?.stayingAdministratorCount ?? 0;
   const searching = filter.trim().length > 0 || search.length > 0;
   const canSearch =
     list !== null && (searching || list.total >= SEARCH_FROM_TOTAL);
@@ -295,7 +301,12 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
           {people.map((person) => {
             const isAdmin = person.role === "admin";
             const isYou = person.id === you;
-            const isLastAdmin = isAdmin && administratorCount === 1;
+            // The last administrator who is staying keeps the role, even
+            // while one whose account is closing still has it (#208).
+            const isLastAdmin =
+              isAdmin &&
+              (administratorCount <= 1 ||
+                (!person.closing && stayingAdministratorCount <= 1));
 
             return (
               <li
@@ -483,7 +494,9 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
                     onClick={() => void changeRole(person, "user")}
                     title={
                       isLastAdmin
-                        ? "There has to be at least one administrator."
+                        ? administratorCount <= 1
+                          ? "There has to be at least one administrator."
+                          : "There has to be at least one administrator whose account is staying. Make someone else an administrator first."
                         : undefined
                     }
                     type="button"

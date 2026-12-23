@@ -18,7 +18,7 @@ import { PageHeader } from "@/components/shared/page-header";
 import { StepIndicator } from "@/components/shared/step-indicator";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
-import { cacheDraftPdfBlob } from "@/lib/draft-pdf-cache";
+import { cacheDraftPdfBlob, templatePdfCacheKey } from "@/lib/draft-pdf-cache";
 import {
   renderPdfThumbnail,
   uploadEnvelopeThumbnail,
@@ -28,9 +28,65 @@ import {
   PREVIEW_UNAVAILABLE_MESSAGE,
 } from "@/lib/pdf-preview-error";
 import { assertPdfPreviewRenderable } from "@/lib/pdfjs-client";
-import { type CreateEnvelopeResponse } from "@/lib/schemas/envelope";
+import {
+  classifyEnvelopeCreateFailure,
+  ENVELOPE_TITLE_LIMIT_REACHED_MESSAGE,
+  ENVELOPE_TITLE_MAX_LENGTH,
+  getEnvelopeTitleLengthError,
+  getTemplateNameLengthError,
+  suggestEnvelopeTitle,
+  validateEnvelopeTitle,
+  validateTemplateName,
+} from "@/lib/upload-validation";
 
-const envelopeSteps = ["Upload", "Signers", "Place fields", "Review"];
+/**
+ * What is being started from the PDF: an envelope, or a template, which
+ * is set up the same way but names roles instead of people and is not
+ * sent.
+ */
+export type UploadKind = "envelope" | "template";
+
+type UploadCopy = {
+  busyDescription: string;
+  description: string;
+  endpoint: string;
+  /** The key the name is sent under. */
+  labelKey: "name" | "title";
+  nameLabel: string;
+  namePlaceholder: string;
+  steps: string[];
+  title: string;
+};
+
+const uploadCopy: Record<UploadKind, UploadCopy> = {
+  envelope: {
+    busyDescription: "Validating the PDF before you continue to signer setup.",
+    description: "Step 1 of 4 - Upload document",
+    endpoint: "/api/envelopes",
+    labelKey: "title",
+    nameLabel: "Envelope title",
+    namePlaceholder: "e.g., NDA - Client Bravo",
+    steps: ["Upload", "Signers", "Place fields", "Review"],
+    title: "New envelope",
+  },
+  template: {
+    busyDescription: "Validating the PDF before you name who signs.",
+    description: "Step 1 of 3 - Upload document",
+    endpoint: "/api/templates",
+    labelKey: "name",
+    nameLabel: "Template name",
+    namePlaceholder: "e.g., Consulting agreement",
+    steps: ["Upload", "Signers", "Place fields"],
+    title: "New template",
+  },
+};
+
+/** What POST /api/envelopes or /api/templates answers. */
+type CreatedFromUpload = {
+  envelopeId?: string;
+  redirectPath: string;
+  templateId?: string;
+};
 const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024;
 
 type UploadErrorCode = "invalid-type" | "preview-unavailable" | "too-large";
@@ -47,12 +103,6 @@ const errorMessageMap: Record<UploadErrorCode, string> = {
   "too-large": "This file exceeds the 20 MB limit.",
 };
 
-const knownTitleSuggestions: Record<string, string> = {
-  "nda-clientbravo-2026.pdf": "NDA - Client Bravo",
-  "nda-client-bravo-2026.pdf": "NDA - Client Bravo",
-  "vendor-agreement-two-signer.pdf": "Vendor agreement - two signer flow",
-};
-
 function formatFileSize(sizeInBytes: number) {
   const sizeInMegabytes = sizeInBytes / (1024 * 1024);
 
@@ -61,26 +111,6 @@ function formatFileSize(sizeInBytes: number) {
   }
 
   return `${Math.max(1, Math.round(sizeInBytes / 1024))} KB`;
-}
-
-function makeTitleSuggestion(fileName: string) {
-  return fileName
-    .replace(/\.pdf$/i, "")
-    .replace(/([a-z])([A-Z])/g, "$1 $2")
-    .replace(/[_-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function getTitleSuggestion(fileName: string): string {
-  const normalizedName = fileName.toLowerCase();
-  const knownTitleSuggestion = knownTitleSuggestions[normalizedName];
-
-  if (knownTitleSuggestion) {
-    return knownTitleSuggestion;
-  }
-
-  return makeTitleSuggestion(fileName);
 }
 
 function isClientVisiblePdf(file: File): boolean {
@@ -93,6 +123,7 @@ function isClientVisiblePdf(file: File): boolean {
 }
 
 function UploadShellLayout({
+  copy,
   canContinue,
   errorMessage,
   isBusy,
@@ -106,7 +137,10 @@ function UploadShellLayout({
   previewUrl,
   summary,
   title,
+  titleError,
+  titleHelper,
 }: {
+  copy: UploadCopy;
   canContinue: boolean;
   errorMessage: string | null;
   isBusy: boolean;
@@ -120,6 +154,8 @@ function UploadShellLayout({
   previewUrl: string | null;
   summary: UploadSummary | null;
   title: string;
+  titleError: string | null;
+  titleHelper: string | null;
 }) {
   const dropzoneClasses = isBusy
     ? "border-(--accent) bg-(--accent-softer)"
@@ -133,15 +169,21 @@ function UploadShellLayout({
     <div className="space-y-5">
       <PageHeader
         action={
-          <Link className="btn-quiet min-h-11 px-4" href="/templates">
-            Start from a template
-          </Link>
+          copy.labelKey === "title" ? (
+            <Link className="btn-quiet min-h-11 px-4" href="/templates">
+              Start from a template
+            </Link>
+          ) : (
+            <Link className="btn-quiet min-h-11 px-4" href="/templates">
+              Back to templates
+            </Link>
+          )
         }
-        description="Step 1 of 4 - Upload document"
-        title="New envelope"
+        description={copy.description}
+        title={copy.title}
       />
 
-      <StepIndicator current={1} steps={envelopeSteps} />
+      <StepIndicator current={1} steps={copy.steps} />
 
       <section
         className="panel p-5 sm:p-8"
@@ -150,9 +192,16 @@ function UploadShellLayout({
       >
         <div className="space-y-6">
           <FieldShell
-            label="Envelope title"
+            disabled={isBusy}
+            error={titleError ?? undefined}
+            helper={titleHelper ?? undefined}
+            label={copy.nameLabel}
+            maxLength={ENVELOPE_TITLE_MAX_LENGTH}
+            name={
+              copy.labelKey === "title" ? "envelope-title" : "template-name"
+            }
             onChange={onTitleChange}
-            placeholder="e.g., NDA - Client Bravo"
+            placeholder={copy.namePlaceholder}
             readOnly={false}
             value={title}
           />
@@ -187,7 +236,7 @@ function UploadShellLayout({
                       Uploading...
                     </p>
                     <p className="text-sm leading-6 text-(--secondary)">
-                      Validating the PDF before you continue to signer setup.
+                      {copy.busyDescription}
                     </p>
                   </div>
                 </>
@@ -283,7 +332,8 @@ function UploadShellLayout({
 
 // Sends the PDF straight to Vercel Blob with a signed URL from /api/uploads,
 // then tells the app where it is. The Blob SDK is loaded only when used.
-async function createDraftFromDirectUpload(input: {
+async function createFromDirectUpload(input: {
+  copy: UploadCopy;
   file: File;
   title: string;
   uploadPrefix: string;
@@ -297,10 +347,10 @@ async function createDraftFromDirectUpload(input: {
     handleUploadUrl: "/api/uploads",
   });
 
-  return fetch("/api/envelopes", {
+  return fetch(input.copy.endpoint, {
     body: JSON.stringify({
       filename: input.file.name,
-      title: input.title,
+      [input.copy.labelKey]: input.title,
       uploadKey,
     }),
     headers: { "content-type": "application/json" },
@@ -308,13 +358,17 @@ async function createDraftFromDirectUpload(input: {
   });
 }
 
-async function createDraftFromForm(input: { file: File; title: string }) {
+async function createFromForm(input: {
+  copy: UploadCopy;
+  file: File;
+  title: string;
+}) {
   const formData = new FormData();
 
   formData.append("file", input.file);
-  formData.append("title", input.title);
+  formData.append(input.copy.labelKey, input.title);
 
-  return fetch("/api/envelopes", {
+  return fetch(input.copy.endpoint, {
     body: formData,
     method: "POST",
   });
@@ -326,13 +380,21 @@ type UploadShellProps = {
    * null when uploads go through the app.
    */
   directUploadPrefix?: string | null;
+  kind?: UploadKind;
 };
 
-export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
+export function UploadShell({
+  directUploadPrefix = null,
+  kind = "envelope",
+}: UploadShellProps) {
+  const copy = uploadCopy[kind];
+  const validateName =
+    kind === "template" ? validateTemplateName : validateEnvelopeTitle;
   const router = useRouter();
   const [title, setTitle] = useState("");
   const [summary, setSummary] = useState<UploadSummary | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [serverTitleError, setServerTitleError] = useState<string | null>(null);
   const [isCreatingDraft, setIsCreatingDraft] = useState(false);
   const [autoFilledTitle, setAutoFilledTitle] = useState<string | null>(null);
   const [isDragActive, setIsDragActive] = useState(false);
@@ -426,7 +488,7 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
 
     startThumbnail(file);
 
-    const titleSuggestion = getTitleSuggestion(file.name);
+    const titleSuggestion = suggestEnvelopeTitle(file.name);
 
     setSummary({
       file,
@@ -438,6 +500,7 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
     if (title.trim().length === 0) {
       setTitle(titleSuggestion);
       setAutoFilledTitle(titleSuggestion);
+      setServerTitleError(null);
     }
   }
 
@@ -464,6 +527,7 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
   function handleTitleChange(event: ChangeEvent<HTMLInputElement>) {
     const nextTitle = event.target.value;
     setTitle(nextTitle);
+    setServerTitleError(null);
 
     if (autoFilledTitle && nextTitle !== autoFilledTitle) {
       setAutoFilledTitle(null);
@@ -486,12 +550,20 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
   }
 
   async function handleContinue() {
-    if (isCreatingDraft || !summary || title.trim().length === 0) {
+    if (isCreatingDraft || !summary) {
+      return;
+    }
+
+    const clientTitleError = validateName(title);
+
+    if (clientTitleError) {
+      setServerTitleError(clientTitleError);
       return;
     }
 
     setIsCreatingDraft(true);
     setErrorMessage(null);
+    setServerTitleError(null);
 
     // Taken now, with the file. The file can still be removed and another
     // chosen while the draft is being created, and that one's picture must
@@ -511,21 +583,28 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
         return;
       }
 
-      const draftInput = { file: summary.file, title: title.trim() };
+      const draftInput = { copy, file: summary.file, title: title.trim() };
       const response = directUploadPrefix
-        ? await createDraftFromDirectUpload({
+        ? await createFromDirectUpload({
             ...draftInput,
             uploadPrefix: directUploadPrefix,
           })
-        : await createDraftFromForm(draftInput);
-      const payload = await parseResponse<CreateEnvelopeResponse>(response);
+        : await createFromForm(draftInput);
+      const payload = await parseResponse<CreatedFromUpload>(response);
 
       if (!payload.data || payload.error) {
-        setErrorMessage(
-          payload.error ?? "Something went wrong. Please try again.",
-        );
+        const failure = classifyEnvelopeCreateFailure({
+          error: payload.error,
+          status: response.status,
+        });
 
-        if (response.status === 400) {
+        if (failure.target === "title") {
+          setServerTitleError(failure.message);
+        } else {
+          setErrorMessage(failure.message);
+        }
+
+        if (failure.clearSelectedFile) {
           setSummary(null);
           startThumbnail(null);
         }
@@ -534,23 +613,36 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
         return;
       }
 
-      try {
-        await cacheDraftPdfBlob(payload.data.envelopeId, summary.file);
-      } catch (error) {
-        console.error(
-          "Failed to cache the uploaded PDF for local preview.",
-          error,
-        );
+      const createdEnvelopeId = payload.data.envelopeId;
+      const createdTemplateId = payload.data.templateId;
+      // The field editor draws the PDF from this copy, rather than fetch it
+      // back from the server.
+      const cacheKey = createdEnvelopeId
+        ? createdEnvelopeId
+        : createdTemplateId
+          ? templatePdfCacheKey(createdTemplateId)
+          : null;
+
+      if (cacheKey) {
+        try {
+          await cacheDraftPdfBlob(cacheKey, summary.file);
+        } catch (error) {
+          console.error(
+            "Failed to cache the uploaded PDF for local preview.",
+            error,
+          );
+        }
       }
 
       // Not waited for: the dashboard draws one later if this is lost.
-      const createdEnvelopeId = payload.data.envelopeId;
-
-      void thumbnailForDraft?.then((thumbnail) =>
-        thumbnail
-          ? uploadEnvelopeThumbnail(createdEnvelopeId, thumbnail)
-          : false,
-      );
+      // Templates have no thumbnail.
+      if (createdEnvelopeId) {
+        void thumbnailForDraft?.then((thumbnail) =>
+          thumbnail
+            ? uploadEnvelopeThumbnail(createdEnvelopeId, thumbnail)
+            : false,
+        );
+      }
 
       const redirectPath = payload.data.redirectPath;
 
@@ -563,8 +655,16 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
     }
   }
 
+  const titleError =
+    (kind === "template"
+      ? getTemplateNameLengthError(title)
+      : getEnvelopeTitleLengthError(title)) ?? serverTitleError;
+  const titleHelper =
+    !titleError && title.length >= ENVELOPE_TITLE_MAX_LENGTH
+      ? ENVELOPE_TITLE_LIMIT_REACHED_MESSAGE
+      : null;
   const canContinue =
-    !isCreatingDraft && summary != null && title.trim().length > 0;
+    !isCreatingDraft && summary != null && validateName(title) === null;
 
   return (
     <div
@@ -595,6 +695,7 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
       />
       <UploadShellLayout
         canContinue={canContinue}
+        copy={copy}
         errorMessage={errorMessage}
         isBusy={isCreatingDraft}
         isDragActive={isDragActive}
@@ -607,6 +708,8 @@ export function UploadShell({ directUploadPrefix = null }: UploadShellProps) {
         previewUrl={previewUrl}
         summary={summary}
         title={title}
+        titleError={titleError}
+        titleHelper={titleHelper}
       />
     </div>
   );

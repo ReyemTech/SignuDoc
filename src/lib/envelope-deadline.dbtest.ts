@@ -65,9 +65,11 @@ function unixNow() {
 
 /** An envelope out for signature, waiting on its one signer. */
 async function createSentEnvelope({
+  delivery = "email",
   expiresAt,
   status = "sent",
 }: {
+  delivery?: "email" | "embedded";
   expiresAt: number | null;
   status?: "draft" | "sent";
 }) {
@@ -88,14 +90,15 @@ async function createSentEnvelope({
   await database.query(
     `
       insert into envelopes (
-        id, user_id, title, status, source_pdf_key, source_pdf_filename,
+        id, user_id, title, status, delivery, source_pdf_key, source_pdf_filename,
         source_pdf_size_bytes, page_count, source_pdf_hash, sent_at, expires_at
-      ) values ($1, $2, 'Lease', $3, $4, 'lease.pdf', 10, 1, $5, $6, $7)
+      ) values ($1, $2, 'Lease', $3, $4, $5, 'lease.pdf', 10, 1, $6, $7, $8)
     `,
     [
       envelopeId,
       userId,
       status,
+      delivery,
       `test/${envelopeId}.pdf`,
       "a".repeat(64),
       status === "sent" ? sentAt : null,
@@ -347,6 +350,46 @@ test("the daily job tells the sender once that a deadline passed", async () => {
   assert.equal((await verifyAuditChain(expired.envelopeId, database)).ok, true);
 });
 
+test("expiry notices for embedded envelopes explain requesting a fresh link instead of reusing an expired one (issue #247)", async () => {
+  const now = unixNow();
+  const embedded = await createSentEnvelope({
+    delivery: "embedded",
+    expiresAt: now - 60,
+  });
+  const emailed = await createSentEnvelope({
+    delivery: "email",
+    expiresAt: now - 60,
+  });
+  const { sent, service } = recordingEmailService();
+
+  const summary = await runEnvelopeSchedule({
+    database,
+    emailService: service,
+    now,
+  });
+
+  assert.equal(summary.expiryNoticeFailures.length, 0);
+
+  const embeddedNotice = sent.find((message) =>
+    message.to.startsWith(embedded.userId),
+  );
+  const emailedNotice = sent.find((message) =>
+    message.to.startsWith(emailed.userId),
+  );
+
+  assert.ok(embeddedNotice);
+  assert.ok(emailedNotice);
+  assert.doesNotMatch(
+    embeddedNotice.textBody,
+    /The signing link that was already sent will work again\./,
+  );
+  assert.match(embeddedNotice.textBody, /request a fresh signing link/);
+  assert.match(
+    emailedNotice.textBody,
+    /The signing link that was already sent will work again\./,
+  );
+});
+
 test("a notice whose email fails is tried again on the next run", async () => {
   const now = unixNow();
   const { envelopeId, userId } = await createSentEnvelope({
@@ -550,7 +593,7 @@ test("a deadline moved while a signer submits reaches the next signer", async ()
       fields: [
         {
           fieldId,
-          imageDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+          imageDataUrl: DRAWN_SIGNATURE,
           inputMethod: "drawn",
           type: "signature",
         },
@@ -848,4 +891,114 @@ test("a reminder with no email provider is refused before the signer's link is r
     before.rows[0]?.signing_token_hash,
   );
   assert.deepEqual(await auditEvents(envelopeId), []);
+});
+
+/** Runs `run` with no email provider set, as an install whose email setup was removed. */
+async function withoutEmailProvider<T>(
+  run: () => Promise<T>,
+  extra: Record<string, string> = {},
+) {
+  const names = ["EMAIL_DRIVER", "RESEND_API_KEY", ...Object.keys(extra)];
+  const settingsBefore = names.map(
+    (name) => [name, process.env[name]] as const,
+  );
+
+  delete process.env.EMAIL_DRIVER;
+  delete process.env.RESEND_API_KEY;
+  Object.assign(process.env, extra);
+
+  try {
+    return await run();
+  } finally {
+    for (const [name, value] of settingsBefore) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
+}
+
+test("the last signer completes the envelope when no email provider is set (issue #96)", async () => {
+  const envelope = await createSignableEnvelope();
+
+  try {
+    await withoutEmailProvider(() =>
+      submitSigningForToken(
+        envelope.token,
+        {
+          clientTimezoneOffsetMinutes: 0,
+          fields: [
+            {
+              fieldId: envelope.fieldId,
+              imageDataUrl: DRAWN_SIGNATURE,
+              inputMethod: "drawn",
+              type: "signature",
+            },
+          ],
+        },
+        { database, storageService: envelope.storageService },
+      ),
+    );
+
+    const state = await database.query<{
+      signed_pdf_key: string | null;
+      signer_status: string;
+      status: string;
+      values: string;
+    }>(
+      `
+        select e.status, e.signed_pdf_key, s.status as signer_status,
+          (select count(*) from fields f
+            where f.id = $2 and f.submitted_at is not null)::text as values
+        from envelopes e join signers s on s.envelope_id = e.id
+        where e.id = $1
+      `,
+      [envelope.envelopeId, envelope.fieldId],
+    );
+
+    assert.equal(state.rows[0]?.status, "completed");
+    assert.equal(state.rows[0]?.signer_status, "signed");
+    assert.ok(state.rows[0]?.signed_pdf_key);
+    assert.equal(state.rows[0]?.values, "1");
+
+    const events = await auditEvents(envelope.envelopeId);
+
+    assert.equal(events.filter((event) => event === "signed").length, 1);
+    assert.equal(events.filter((event) => event === "completed").length, 1);
+    assert.equal(
+      (await verifyAuditChain(envelope.envelopeId, database)).ok,
+      true,
+    );
+  } finally {
+    await rm(envelope.storageDir, { force: true, recursive: true });
+  }
+});
+
+test("a signer can decline when no email provider is set (issue #96)", async () => {
+  const envelope = await createSignableEnvelope();
+
+  try {
+    const declined = await withoutEmailProvider(
+      () =>
+        declineSigningForToken(
+          envelope.token,
+          { reason: "Not what we agreed." },
+          { database },
+        ),
+      { STORAGE_DRIVER: "local", STORAGE_LOCAL_DIR: envelope.storageDir },
+    );
+
+    assert.equal(declined.state, "declined");
+
+    const envelopeRow = await database.query<{ status: string }>(
+      `select status from envelopes where id = $1`,
+      [envelope.envelopeId],
+    );
+
+    assert.equal(envelopeRow.rows[0]?.status, "declined");
+  } finally {
+    await rm(envelope.storageDir, { force: true, recursive: true });
+  }
 });

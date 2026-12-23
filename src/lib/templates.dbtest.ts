@@ -20,6 +20,7 @@ import {
   replaceDraftEnvelopeSigners,
 } from "./envelopes.ts";
 import { runRetentionSweep } from "./retention.ts";
+import type { TemplateRole } from "./schemas/template.ts";
 import { buildTemplatePdfKey } from "./services/storage-keys.ts";
 import {
   createStorageService,
@@ -32,6 +33,7 @@ import {
   listTemplatesForUser,
   MAX_TEMPLATES_PER_USER,
   saveEnvelopeAsTemplate,
+  TEMPLATE_ROLES_CHANGED_MESSAGE,
   TemplateError,
 } from "./templates.ts";
 
@@ -134,6 +136,7 @@ async function createPreparedDraft(userId: string) {
         field(riley!, "dropdown", 0.25, { options: ["Monthly", "Yearly"] }),
         field(casey!, "radio", 0.3, { groupId, label: "Furnished" }),
         field(casey!, "radio", 0.35, { groupId, label: "Unfurnished" }),
+        field(riley!, "date", 0.4, { dateFormat: "date_time" }),
       ],
     },
     database,
@@ -194,11 +197,16 @@ test("a template keeps the document, the fields and the order, and no one's name
       createdAtLabel: (await listTemplatesForUser(userId, database))[0]!
         .createdAtLabel,
       // The two radio buttons are one question.
-      fieldCountLabel: "5 fields",
+      fieldCountLabel: "6 fields",
       id: template.id,
       name: "Residential lease",
+      // Every signer has a Signature field, so it can be sent.
+      notReady: null,
+      owner: null,
       pageCountLabel: "2 pages",
       roleNames: ["Tenant", "Landlord"],
+      setUpHref: null,
+      sharedWithTeams: false,
     },
   ]);
 
@@ -207,6 +215,44 @@ test("a template keeps the document, the fields and the order, and no one's name
   assert.deepEqual(
     form?.roles.map((role) => role.name),
     ["Tenant", "Landlord"],
+  );
+});
+
+test("a meaning given for a signer is kept on the draft made from a template", async () => {
+  // Part 11 installs need one for each signer before sending, and the API
+  // gives them here so it can send the draft at once.
+  const userId = await createUser();
+  const { envelopeId: originalId } = await createPreparedDraft(userId);
+  const template = await saveEnvelopeAsTemplate(
+    userId,
+    originalId,
+    { name: "Lease" },
+    { database, storageService },
+  );
+  const made = await createDraftFromTemplate(
+    userId,
+    template.id,
+    {
+      signers: [
+        {
+          email: "tess@example.test",
+          name: "Tess Tenant",
+          signatureMeaning: "approval",
+        },
+        { email: "lou@example.test", name: "Lou Landlord" },
+      ],
+      title: "Lease for 4 Mill Lane",
+    },
+    { database, storageService },
+  );
+  const saved = await database.query<{ signature_meaning: string | null }>(
+    `select signature_meaning from signers where envelope_id = $1 order by sign_order`,
+    [made.envelopeId],
+  );
+
+  assert.deepEqual(
+    saved.rows.map((row) => row.signature_meaning),
+    ["approval", null],
   );
 });
 
@@ -254,6 +300,7 @@ test("a draft made from a template has the fields on the people named for it", a
   const [tess, lou] = draft.signers.map((signer) => signer.id);
   const summary = draft.fields
     .map((placed) => ({
+      dateFormat: placed.dateFormat,
       label: placed.label,
       options: placed.options,
       page: placed.page,
@@ -269,6 +316,16 @@ test("a draft made from a template has the fields on the people named for it", a
 
   assert.deepEqual(summary, [
     {
+      dateFormat: "date_time",
+      label: undefined,
+      options: undefined,
+      page: 1,
+      required: true,
+      signer: "tess",
+      type: "date",
+    },
+    {
+      dateFormat: undefined,
       label: undefined,
       options: ["Monthly", "Yearly"],
       page: 1,
@@ -277,6 +334,7 @@ test("a draft made from a template has the fields on the people named for it", a
       type: "dropdown",
     },
     {
+      dateFormat: undefined,
       label: "Furnished",
       options: undefined,
       page: 1,
@@ -285,6 +343,7 @@ test("a draft made from a template has the fields on the people named for it", a
       type: "radio",
     },
     {
+      dateFormat: undefined,
       label: "Unfurnished",
       options: undefined,
       page: 1,
@@ -293,6 +352,7 @@ test("a draft made from a template has the fields on the people named for it", a
       type: "radio",
     },
     {
+      dateFormat: undefined,
       label: undefined,
       options: undefined,
       page: 1,
@@ -301,6 +361,7 @@ test("a draft made from a template has the fields on the people named for it", a
       type: "signature",
     },
     {
+      dateFormat: undefined,
       label: undefined,
       options: undefined,
       page: 2,
@@ -309,6 +370,7 @@ test("a draft made from a template has the fields on the people named for it", a
       type: "signature",
     },
     {
+      dateFormat: undefined,
       label: "Unit number",
       options: undefined,
       page: 1,
@@ -432,11 +494,13 @@ test("what a template is given is checked", async () => {
     use({ signers: [{ email: "a@example.test", name: "A" }], title: "Lease" }),
     assertTemplateError(400),
   );
+  // One person twice: the same address and the same name, whatever the case.
+  // (Two people may share an address under different names.)
   await assert.rejects(
     use({
       signers: [
         { email: "a@example.test", name: "A" },
-        { email: "A@example.test", name: "B" },
+        { email: "A@example.test", name: "a" },
       ],
       title: "Lease",
     }),
@@ -732,5 +796,100 @@ test("a template saved while its account is being deleted leaves no document beh
     (await database.query(`select 1 from "user" where id = $1`, [userId]))
       .rowCount,
     0,
+  );
+});
+
+test("a batch's row is refused once the template's roles have been reordered", async () => {
+  // A bulk send matches each row's people to the roles by place, as it
+  // read them when it started. Reordering them in between would put the
+  // people in each other's places.
+  const userId = await createUser();
+  const { envelopeId: originalId } = await createPreparedDraft(userId);
+  const template = await saveEnvelopeAsTemplate(
+    userId,
+    originalId,
+    { name: "Lease" },
+    { database, storageService },
+  );
+  const stored = await database.query<{ roles: TemplateRole[] }>(
+    `select roles from templates where id = $1`,
+    [template.id],
+  );
+  const rolesAtStart = stored.rows[0]!.roles;
+  const people = {
+    signers: [
+      { email: "tess@example.test", name: "Tess Tenant" },
+      { email: "lou@example.test", name: "Lou Landlord" },
+    ],
+    title: "Lease for 4 Mill Lane",
+  };
+
+  // Unchanged: the row goes ahead.
+  await createDraftFromTemplate(userId, template.id, people, {
+    database,
+    expectedRoles: rolesAtStart,
+    storageService,
+  });
+
+  await database.query(`update templates set roles = $2::jsonb where id = $1`, [
+    template.id,
+    JSON.stringify([...rolesAtStart].reverse()),
+  ]);
+
+  await assert.rejects(
+    createDraftFromTemplate(userId, template.id, people, {
+      database,
+      expectedRoles: rolesAtStart,
+      storageService,
+    }),
+    (error: unknown) =>
+      error instanceof TemplateError &&
+      error.statusCode === 409 &&
+      error.message === TEMPLATE_ROLES_CHANGED_MESSAGE,
+  );
+});
+
+test("Use template is refused when the roles were reordered after the form opened", async () => {
+  const userId = await createUser();
+  const { envelopeId: originalId } = await createPreparedDraft(userId);
+  const template = await saveEnvelopeAsTemplate(
+    userId,
+    originalId,
+    { name: "Lease" },
+    { database, storageService },
+  );
+  const stored = await database.query<{ roles: TemplateRole[] }>(
+    `select roles from templates where id = $1`,
+    [template.id],
+  );
+  const roleIdsShown = stored.rows[0]!.roles.map((role) => role.id);
+  const people = {
+    roleIds: roleIdsShown,
+    signers: [
+      { email: "tess@example.test", name: "Tess Tenant" },
+      { email: "lou@example.test", name: "Lou Landlord" },
+    ],
+    title: "Lease for 4 Mill Lane",
+  };
+
+  await createDraftFromTemplate(userId, template.id, people, {
+    database,
+    storageService,
+  });
+
+  await database.query(`update templates set roles = $2::jsonb where id = $1`, [
+    template.id,
+    JSON.stringify([...stored.rows[0]!.roles].reverse()),
+  ]);
+
+  await assert.rejects(
+    createDraftFromTemplate(userId, template.id, people, {
+      database,
+      storageService,
+    }),
+    (error: unknown) =>
+      error instanceof TemplateError &&
+      error.statusCode === 409 &&
+      error.message === TEMPLATE_ROLES_CHANGED_MESSAGE,
   );
 });

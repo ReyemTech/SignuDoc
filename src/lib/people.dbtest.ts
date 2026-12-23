@@ -10,6 +10,7 @@ import type pg from "pg";
 import { openTestDatabase } from "./db/test-database.ts";
 import { listPeople, PeopleError, setPersonRole } from "./people.ts";
 import { runRetentionSweep } from "./retention.ts";
+import { listSystemAuditEvents } from "./services/system-audit.ts";
 import { createStorageService } from "./services/storage.ts";
 
 // Administrator roles against a real Postgres: there is always at least
@@ -419,11 +420,13 @@ test("an administrator whose account is closing does not count as the one that s
     refusedWith(409, /at least one administrator/),
   );
 
-  const person = (await listPeople({}, database)).people.find(
-    (entry) => entry.id === leaving,
-  );
+  const list = await listPeople({}, database);
+  const person = list.people.find((entry) => entry.id === leaving);
 
   assert.equal(person?.closing, true);
+  // What Settings uses to keep the button off for the one who stays (#208).
+  assert.equal(list.administratorCount, 2);
+  assert.equal(list.stayingAdministratorCount, 1);
 });
 
 test("only a confirmed account that is staying can become an administrator", async () => {
@@ -527,5 +530,42 @@ test("an account past the end of the list can still be found and made an adminis
   assert.equal(
     (await setPersonRole(administrator, last, "admin", database)).role,
     "admin",
+  );
+});
+
+test("a role change records where the administrator made it from", async () => {
+  await resetRoles();
+
+  const administrator = await createUser({ role: "admin" });
+  const member = await createUser();
+
+  await setPersonRole(administrator, member, "admin", database, {
+    ipAddress: "203.0.113.41",
+    userAgent: "people dbtest",
+  });
+  await setPersonRole(administrator, member, "user", database, {
+    ipAddress: "203.0.113.41",
+    userAgent: "people dbtest",
+  });
+
+  const recorded = (await listSystemAuditEvents({ limit: 1000 }, database))
+    .filter(
+      (event) =>
+        event.event === "role_changed" && event.targetUserId === member,
+    )
+    .map((event) => ({
+      ipAddress: event.ipAddress,
+      to: event.metadata?.to,
+      userAgent: event.userAgent,
+    }));
+
+  assert.deepEqual(
+    recorded.sort((left, right) =>
+      String(left.to).localeCompare(String(right.to)),
+    ),
+    [
+      { ipAddress: "203.0.113.41", to: "admin", userAgent: "people dbtest" },
+      { ipAddress: "203.0.113.41", to: "user", userAgent: "people dbtest" },
+    ],
   );
 });
