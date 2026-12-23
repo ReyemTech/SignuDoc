@@ -305,19 +305,69 @@ Migrations only go forward. Start the same app version as the dump's or a newer 
 
 The commands use the PostgreSQL pod from the quick start, `postgres-0`, with the user `signudoc`, who may create and rename databases. Your database role needs the same rights. With a managed service or a database operator, use its own tools for the new database and the rename, or an admin role.
 
-Take the dump while the app is running. With local storage, also copy the document files. The command blocks in this section are chained with `&&`, so each stops at the first command that fails. Run what is left, not the whole block again, after you have fixed the cause.
+The block takes the dump first and, with local storage, the document files second. The command blocks in this section are chained with `&&`, so each stops at the first command that fails. Run what is left, not the whole block again, after you have fixed the cause.
+
+While the app runs, the two copies can disagree. A document that is deleted between them, by the retention job or by a user who deletes a draft, is still in the dump, but its files are no longer in the archive. A restore then brings back a document without its PDF, and the checks at the end of the block cannot see that. For two copies that agree, stop the app and the CronJobs first, as described after the block.
 
 ```bash
 backup="$HOME/signudoc-backups/$(date +%Y-%m-%d-%H%M%S)" &&
 mkdir -p -m 700 "$backup" &&
 kubectl -n signudoc exec postgres-0 -- pg_dump -U signudoc -d signudoc --format=custom > "$backup/signudoc.dump" &&
-kubectl -n signudoc exec deploy/signudoc -- tar -C /app/.data/storage -cf - . > "$backup/documents.tar" &&
+kubectl -n signudoc exec "${documents_pod:-deploy/signudoc}" -- tar -C /app/.data/storage -cf - . > "$backup/documents.tar" &&
 kubectl -n signudoc exec -i postgres-0 -- pg_restore -f /dev/null < "$backup/signudoc.dump" &&
 tar -tf "$backup/documents.tar" > /dev/null &&
 echo "Backup complete and readable: $backup"
 ```
 
 The last two commands read the whole dump and the whole archive, so a copy that was cut off is refused. Only the `Backup complete` line means the backup is good. Skip the `documents.tar` lines with object storage.
+
+The archive comes from a running app pod, or from the pod in `documents_pod` when that is set, as described next.
+
+**With the app stopped.** SignuDoc is unavailable for the few minutes this takes. The first block pauses the two CronJobs that the chart creates by default, stops the app and starts a pod that mounts the documents volume read-only. If your values turn a CronJob off or on, name the ones your install has, in this block and in the block that starts everything again. With another release name than `signudoc`, the Deployment, the CronJobs and the claim are named after it. Use the claim name and the image of your install, as for putting the files back further down, and add the `imagePullSecrets` or the security context that your registry or namespace requires. Run the blocks in one terminal, since the backup block uses `$documents_pod`. Do not run `helm upgrade` or `helm rollback` until everything runs again: either one starts the app.
+
+```bash
+kubectl -n signudoc patch cronjob signudoc-retention signudoc-webhooks \
+  -p '{"spec":{"suspend":true}}' &&
+kubectl -n signudoc scale deployment/signudoc --replicas=0 &&
+kubectl -n signudoc wait --for=delete pod -l app.kubernetes.io/name=signudoc --timeout=120s &&
+kubectl -n signudoc apply -f - <<'EOF' &&
+apiVersion: v1
+kind: Pod
+metadata:
+  name: backup-files
+spec:
+  restartPolicy: Never
+  securityContext: { runAsUser: 1000, runAsGroup: 1000 }
+  containers:
+    - name: files
+      image: registry.example.com/signudoc:replace-with-the-built-tag
+      command: [sleep, "3600"]
+      volumeMounts:
+        - { name: documents, mountPath: /app/.data/storage, readOnly: true }
+  volumes:
+    - name: documents
+      persistentVolumeClaim: { claimName: signudoc-documents, readOnly: true }
+EOF
+kubectl -n signudoc wait --for=condition=Ready pod/backup-files --timeout=120s &&
+documents_pod=pod/backup-files &&
+echo "App stopped, backup pod ready"
+```
+
+The app stops before the pod starts, because a volume that only one node can mount at a time is free only then. A CronJob run that was already under way when the app stopped ends with an error.
+
+After the `App stopped` line, run the backup block above. Then start everything again with the next block, also when the backup or the first block failed:
+
+```bash
+kubectl -n signudoc delete pod backup-files --ignore-not-found &&
+unset documents_pod &&
+kubectl -n signudoc scale deployment/signudoc --replicas=1 &&
+kubectl -n signudoc rollout status deployment/signudoc --timeout=5m &&
+kubectl -n signudoc patch cronjob signudoc-retention signudoc-webhooks \
+  -p '{"spec":{"suspend":false}}' &&
+echo "App and CronJobs running again"
+```
+
+The CronJobs are resumed only once the app is ready. A CronJob that missed a scheduled run while it was paused runs once right then. They stay paused until this block has run through, and the chart does not resume them on the next `helm upgrade`: without the `App and CronJobs running again` line, fix the cause and run the rest of the block. With local storage, the chart runs exactly one replica, so the block starts one.
 
 To restore, check the dump, then stop the app and wait until its pods are gone. A database cannot be renamed while a connection to it is open. On a new cluster, install the chart first, with the ingress off, and scale the app down at once. The install creates the claim and applies the migrations to the empty database, which the restore then replaces by name. Replace `<folder>` with the name of the backup folder. Run the restore blocks in one terminal, since later blocks use `$backup`. In a new terminal, set it again.
 
