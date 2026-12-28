@@ -135,6 +135,7 @@ type EnvelopeGridProps = {
 type NoResultsStateProps = {
   interactive: boolean;
   onReset?: () => void;
+  searching: boolean;
 };
 
 type ErrorBannerProps = {
@@ -376,7 +377,11 @@ export function DashboardDocumentsPanel({
           hasSeededEnvelopes ||
           searchValue ||
           pagination?.newerHref) ? (
-        <NoResultsState interactive={interactive} onReset={onReset} />
+        <NoResultsState
+          interactive={interactive}
+          onReset={onReset}
+          searching={Boolean(searchValue)}
+        />
       ) : null}
 
       {!isError && (hasSeededEnvelopes || pagination?.newerHref) ? (
@@ -621,12 +626,12 @@ function UploadCard({ interactive }: { interactive: boolean }) {
   );
 }
 
-function NoResultsState({ interactive, onReset }: NoResultsStateProps) {
+function NoResultsState({ interactive, onReset, searching }: NoResultsStateProps) {
   return (
     <div className="panel px-6 py-12 text-center">
       <div className="mx-auto max-w-md space-y-3">
         <h2 className="text-xl font-extrabold tracking-[-0.02em] text-(--fg)">
-          No documents match your search
+          {searching ? "No documents match your search" : "No envelopes match this filter"}
         </h2>
         <p className="text-sm leading-6 text-(--secondary)">
           Try a different title, signer email, or status filter.

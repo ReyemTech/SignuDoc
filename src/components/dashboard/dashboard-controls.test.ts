@@ -133,7 +133,7 @@ test("an empty status bucket offers reset filters instead of a first-run state",
       initialState: "default",
     }),
   );
-  assert.match(html, /No documents match your search/);
+  assert.match(html, /No envelopes match this filter/);
   assert.match(html, /Reset filters/);
   assert.doesNotMatch(html, /No documents yet/);
 });
