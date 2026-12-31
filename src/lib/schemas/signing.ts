@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { selectionRules } from "../field-choices.ts";
 import { signatureMeanings } from "../types/domain.ts";
 import { envelopePageSchema } from "./envelope.ts";
 import { fieldInputMethodSchema, fieldTypeSchema } from "./field.ts";
@@ -13,16 +14,20 @@ import {
   optionalTrimmedString,
   unixTimestampSchema,
 } from "./common.ts";
+import { dateFormats } from "../signing-date.ts";
 
 export const signingUnavailableStateSchema = z.enum([
   "expired",
   "already-signed",
+  "completed",
   "voided",
   "declined",
 ]);
 
 const signingFieldBaseSchema = z.object({
-  /** The group a radio button belongs to. */
+  /** What a date field stamps. Left out, the day. */
+  dateFormat: z.enum(dateFormats).optional(),
+  /** The group a radio button or a checkbox belongs to. */
   groupId: z.string().trim().min(1).optional(),
   height: normalizedSizeSchema,
   id: idSchema,
@@ -31,6 +36,9 @@ const signingFieldBaseSchema = z.object({
   options: z.array(z.string().trim().min(1)).optional(),
   page: z.number().int().positive(),
   required: z.boolean(),
+  /** How many boxes of a checkbox group must be ticked. */
+  selectionCount: z.number().int().positive().optional(),
+  selectionRule: z.enum(selectionRules).optional(),
   signerId: idSchema,
   type: fieldTypeSchema,
   width: normalizedSizeSchema,
@@ -52,9 +60,16 @@ export const signingVisibleFieldSchema = signingFieldBaseSchema.extend({
 });
 
 export const signingDisclosureSchema = z.object({
+  /**
+   * The install asks for the agreement in the Finish dialog instead of
+   * before the document opens. The page still asks first for approvers,
+   * Part 11 envelopes and certificate signatures.
+   */
+  atFinish: z.boolean().default(false),
   sections: z.array(
     z.object({
-      heading: z.string().trim().min(1),
+      // Empty when the section is a plain paragraph with no heading.
+      heading: z.string().trim(),
       text: z.string().trim().min(1),
     }),
   ),
@@ -68,6 +83,8 @@ export const signingPayloadSchema = z.object({
   currentSignerFields: z.array(signingCurrentFieldSchema),
   disclosure: signingDisclosureSchema,
   declineUrl: z.string().trim().min(1),
+  /** Checks, as the signer types, that an answer fits its box. */
+  fieldFitUrl: z.string().trim().min(1),
   documentUrl: z.string().trim().min(1),
   envelopeId: idSchema,
   envelopeTitle: envelopeTitleSchema,
@@ -103,7 +120,11 @@ export const signingPayloadSchema = z.object({
     id: idSchema,
     name: nameSchema,
     order: z.number().int().positive(),
+    // An approver approves or rejects; there are no fields to fill in.
+    role: z.enum(["signer", "approver"]).optional(),
   }),
+  /** Where an approver's approval is sent. */
+  approveUrl: z.string().trim().min(1).optional(),
   state: z.literal("ready"),
   submitUrl: z.string().trim().min(1),
   visibleFields: z.array(signingVisibleFieldSchema),
@@ -150,8 +171,19 @@ export const signerCheckRequestSchema = z.discriminatedUnion("method", [
   }),
 ]);
 
+/** What the signer has typed so far in one field, to check it fits. */
+export const signingFieldFitRequestSchema = z.object({
+  fieldId: idSchema,
+  value: z.string().max(5000),
+});
+
 export const signerConsentRequestSchema = z.object({
   disclosureVersion: z.string().trim().min(1).max(40),
+});
+
+/** An approver's approval. There is nothing else to send. */
+export const approvalSubmissionSchema = z.object({
+  clientTimezoneOffsetMinutes: z.number().int().min(-840).max(840),
 });
 
 export type SigningVerificationState = {

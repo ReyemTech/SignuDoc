@@ -9,6 +9,7 @@ import {
   buildRateLimitKey,
 } from "@/lib/security/route-controls";
 import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
+import { recordAdminActivity } from "@/lib/services/admin-activity";
 import { saveEnvelopeAsTemplate, TemplateError } from "@/lib/templates";
 
 type EnvelopeTemplateRouteContext = {
@@ -50,6 +51,21 @@ export async function POST(
     const template = await saveEnvelopeAsTemplate(session.user.id, id, body, {
       database: getDb(),
     });
+
+    if (
+      (body as { sharedWithTeams?: unknown } | null)?.sharedWithTeams === true
+    ) {
+      await recordAdminActivity({
+        event: "template_sharing_changed",
+        metadata: {
+          shared: true,
+          templateId: template.id,
+          templateName: template.name,
+        },
+        request,
+        user: session.user,
+      });
+    }
 
     return NextResponse.json(
       { name: template.name, templateId: template.id },

@@ -6,7 +6,12 @@ import {
   getAddressDomain,
   isResendTestSender,
 } from "./services/email-addresses.ts";
-import { resolveEmailDriver } from "./services/email.ts";
+import {
+  isCaptureEmailDriverAllowed,
+  resolveEmailDriver,
+} from "./services/email.ts";
+import { currentSmtpRoute, readSmtpSettings } from "./services/email-smtp.ts";
+import { ServiceConfigurationError } from "./services/service-config.ts";
 import {
   getSettings,
   markEmailReady,
@@ -36,8 +41,14 @@ export type EmailDnsRecord = {
 };
 
 export type EmailStatus =
-  /** Development: messages are written to disk, not sent. */
+  /** Development (or a local production build on localhost): messages are written to disk, not sent. */
   | { state: "capture" }
+  /**
+   * EMAIL_DRIVER=capture is configured in a deployed environment (production
+   * with a non-loopback URL, or Vercel), where the capture driver is refused
+   * because it drops every email.
+   */
+  | { state: "capture_refused"; onVercel: boolean }
   /**
    * No Resend API key, so nothing can be sent. On Vercel the steps to fix it
    * are Vercel's, which the page spells out.
@@ -63,6 +74,19 @@ export type EmailStatus =
       senderAddress: string;
     }
   | { state: "ready"; domain: string; senderAddress: string }
+  /**
+   * EMAIL_DRIVER=smtp: mail goes to an SMTP server, which keeps its own list
+   * of allowed senders. Only a test email that arrives proves it works;
+   * `verified` says whether one has through this server, login and sender.
+   */
+  /** EMAIL_DRIVER=smtp, but a setting it needs (SMTP_HOST) is missing. */
+  | { state: "smtp_incomplete"; missing: string[] }
+  | {
+      state: "smtp";
+      host: string;
+      senderAddress: string;
+      verified: boolean;
+    }
   | { state: "error"; message: string; senderAddress: string };
 
 /** The parts of the Resend SDK used here. Replaced by a fake in tests. */
@@ -179,7 +203,12 @@ async function defaultRecordReady(
   ready: boolean,
   settings: ResolvedSettings,
 ): Promise<void> {
-  if (ready === (settings.emailReadyAt !== null)) {
+  // A mark earned through SMTP names its route; a Resend check that passes
+  // replaces it, so the mark says Resend was seen working.
+  if (
+    ready === (settings.emailReadyAt !== null) &&
+    !(ready && settings.emailReadyVia !== null)
+  ) {
     return;
   }
 
@@ -385,7 +414,50 @@ async function inspectEmail({
       client: null,
       domainId: null,
       markReady: noop,
-      status: { state: "capture" },
+      status: isCaptureEmailDriverAllowed(env)
+        ? { state: "capture" }
+        : {
+            onVercel: readEnv(env, "VERCEL") === "1",
+            state: "capture_refused",
+          },
+    };
+  }
+
+  if (!domainsClient && resolveEmailDriver(env) === "smtp") {
+    let host: string;
+
+    try {
+      host = readSmtpSettings(env).host;
+    } catch (error) {
+      return {
+        client: null,
+        domainId: null,
+        markReady: noop,
+        status: {
+          missing:
+            error instanceof ServiceConfigurationError
+              ? [...error.variableNames]
+              : ["SMTP_HOST"],
+          state: "smtp_incomplete",
+        },
+      };
+    }
+
+    const resolvedSettings = settings ?? (await getSettings(env));
+    const senderAddress = extractEmailAddress(
+      buildEmailAddresses(resolvedSettings).senderAddress,
+    );
+
+    return {
+      client: null,
+      domainId: null,
+      markReady: noop,
+      status: {
+        host,
+        senderAddress,
+        state: "smtp",
+        verified: isSmtpRouteTested(resolvedSettings, env, senderAddress),
+      },
     };
   }
 
@@ -551,18 +623,49 @@ export async function recheckEmailDomain(
   );
 }
 
+/**
+ * Whether a test email got through the SMTP route set up now. A mark left by
+ * another driver or another server does not count.
+ */
+function isSmtpRouteTested(
+  settings: ResolvedSettings,
+  env: EnvSource,
+  senderAddress: string,
+): boolean {
+  const route = currentSmtpRoute(env, senderAddress);
+
+  return (
+    settings.emailReadyAt !== null &&
+    route !== null &&
+    settings.emailReadyVia === route
+  );
+}
+
 /** True when an administrator should be told that email still needs work. */
 export function emailNeedsAttention(
   settings: ResolvedSettings,
   env: EnvSource = process.env,
 ): boolean {
   try {
-    if (resolveEmailDriver(env) === "capture") {
-      return false;
+    const driver = resolveEmailDriver(env);
+
+    if (driver === "capture") {
+      return !isCaptureEmailDriverAllowed(env);
+    }
+
+    if (driver === "smtp") {
+      return !isSmtpRouteTested(
+        settings,
+        env,
+        extractEmailAddress(buildEmailAddresses(settings).senderAddress),
+      );
     }
   } catch {
     return true;
   }
 
-  return settings.emailReadyAt === null;
+  // A mark earned through SMTP (it names the route) says nothing about
+  // Resend, so an install that moved back to Resend is warned until Resend
+  // itself is seen working.
+  return settings.emailReadyAt === null || settings.emailReadyVia !== null;
 }

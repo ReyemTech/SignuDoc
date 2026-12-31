@@ -9,6 +9,8 @@ A SignuDoc install keeps its records in two places: the Postgres database (accou
 
 So the daily backup is worth turning on for any install whose documents matter. It is optional, and you set it up by hand.
 
+The daily backup works with Vercel Blob only. On Azure Blob Storage (`STORAGE_DRIVER=azure`), leave `BACKUP_BLOB_READ_WRITE_TOKEN` unset; see [Azure Blob Storage](self-hosting.md#azure-blob-storage) for what protects its documents instead.
+
 ## Turn on the daily backup
 
 The backup copies the install, once a day, to a second Blob store that you keep apart from the first.
@@ -58,6 +60,50 @@ You need a computer with Node.js 24 and a copy of this repository at the same ve
 5. Sign in, open a finished document, and check its audit trail and download.
 
 What a restore brings back: everything in the database at the time of the backup, and every file as of the last run. A document sent after the last backup is not in it. The hash chains in both audit trails come back exactly as they were, so they still verify.
+
+What a restore does not bring back: anything that lets someone in. A backup holds sign-ins and links as they were when it was made, including ones that were signed out, used or replaced since, so the restore ends them all:
+
+- Everyone signs in again, and password reset links and emailed codes from before the restore stop working.
+- Every signing link stops working. For each envelope still out for signature, send a reminder from its page: that emails the signer a new link. The usual wait between reminders starts over with the restore, so you can send one at once. Embedded envelopes get no reminders: the app that shows them asks for a new link through the API's [embed-link endpoint](api.md#embedded-signing).
+- A signature that was under way at a signing provider has to be started again.
+
+Passwords and API keys come back as they were at the time of the backup. If someone changed a password, or an administrator revoked an API key, after the backup was made, do it again. If the restore follows a break-in, also change `BETTER_AUTH_SECRET` (everyone using two-step sign-in then sets it up again, see step 4).
+
+## Restore a database dump of your own
+
+`npm run restore-backup` ends every sign-in and signing link as part of the restore. A dump you take and restore yourself, with `pg_dump` and `pg_restore` or your database provider's tools, does not: it brings back the sessions, password reset links, emailed codes and signing links exactly as they were when the dump was made, including ones that were signed out, used or replaced since. Anyone who held one then gets in again.
+
+After every restore of such a dump, run this once in the restored database, after `pg_restore` has finished and before the app serves anyone. The statements are written for the current schema. If the dump is from an older SignuDoc release, apply the migrations first (`npm run db:migrate`, or the migrator your deployment uses), then run this. It runs in one transaction and changes nothing else:
+
+```sql
+BEGIN;
+
+DELETE FROM session;
+DELETE FROM verification;
+DELETE FROM rate_limits;
+
+UPDATE signers
+SET
+  signing_token_hash = NULL,
+  signing_token_expires_at = NULL,
+  email_code_hash = NULL,
+  email_code_expires_at = NULL,
+  -- The sender's reminder is how the signer gets a new link, so a
+  -- reminder sent just before the backup must not hold it back.
+  last_nudged_at = CASE
+    WHEN signing_token_hash IS NOT NULL THEN NULL
+    ELSE last_nudged_at
+  END
+WHERE signing_token_hash IS NOT NULL OR email_code_hash IS NOT NULL;
+
+UPDATE provider_signing_sessions
+SET state = 'failed', secret_data = ''
+WHERE state IN ('pending', 'signing');
+
+COMMIT;
+```
+
+Then follow the list above under "What a restore does not bring back": everyone signs in again, and signers get a new link from a reminder. Run the SQL with the schema of the SignuDoc version you restore into, which is the one the app applies its migrations to. Keep `BETTER_AUTH_SECRET` the same as before the restore.
 
 ## In a security review
 

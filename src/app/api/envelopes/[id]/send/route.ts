@@ -94,6 +94,7 @@ export async function POST(
         reminderIntervalDays: options.data.reminderIntervalDays,
         signatureLevel: options.data.signatureLevel,
         ipAddress,
+        offerSignNow: true,
         senderEmail: session.user.email,
         senderName:
           typeof session.user.name === "string" && session.user.name.trim()
@@ -106,7 +107,11 @@ export async function POST(
       },
     );
 
-    return NextResponse.json(result, { status: 200 });
+    // The result can carry the sender's own signing link.
+    return NextResponse.json(result, {
+      headers: { "cache-control": "private, no-store" },
+      status: 200,
+    });
   } catch (error) {
     if (error instanceof EnvelopeMutationError) {
       return NextResponse.json(

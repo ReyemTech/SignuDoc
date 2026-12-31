@@ -9,7 +9,20 @@ type SigningInvitationEmailInput = {
   envelopeTitle: string;
   /** The envelope's deadline, when it has one. */
   expiresAt?: number | null;
+  /**
+   * Sent in Part 11 mode: the signer opens it with their own account, so
+   * the email must not say no account is needed.
+   */
+  part11?: boolean;
+  /** An approver is asked to approve, not to sign. A signer by default. */
+  role?: "approver" | "signer";
   senderName: string;
+  /**
+   * Another signer of the envelope has the same email address, such as a
+   * couple with one inbox. The email then names who it is for, in its
+   * subject and its text, so each person opens their own link.
+   */
+  sharedAddress?: boolean;
   signerEmail: string;
   signerName: string;
   signingUrl: string;
@@ -24,30 +37,101 @@ export function buildDeadlineLine(
     : null;
 }
 
+/** What the person is asked to do, in the invitation and the reminders. */
+export function describeRequestedAction(
+  role: "approver" | "signer" = "signer",
+) {
+  return role === "approver"
+    ? {
+        accountLine: "approve",
+        linkText: "Review and approve or reject the document",
+        noun: "approval",
+        verb: "approve",
+      }
+    : {
+        accountLine: "sign",
+        linkText: "Review and sign the document",
+        noun: "signature",
+        verb: "sign",
+      };
+}
+
+/**
+ * The line about accounts. An ordinary envelope needs none. A Part 11
+ * envelope is opened with the signer's own account (docs/part11, SIG-01).
+ */
+export function buildAccountLine(
+  productName: string,
+  accountLine: string,
+  part11 = false,
+): string {
+  return part11
+    ? `You will be asked for the email address and password of your own ${productName} account to ${accountLine}.`
+    : `You do not need a ${productName} account to ${accountLine}.`;
+}
+
+/**
+ * A subject that starts with the person's name when their address is
+ * shared with another signer, so each finds their own email in the inbox.
+ */
+export function subjectForSigner(
+  subject: string,
+  signerName: string,
+  sharedAddress = false,
+): string {
+  return sharedAddress ? `For ${signerName}: ${subject}` : subject;
+}
+
+/** Tells people who share an address which link is whose, or nothing. */
+export function buildSharedAddressLine(
+  signerName: string,
+  sharedAddress = false,
+): string | null {
+  return sharedAddress
+    ? `This link is for ${signerName} only. Anyone else who shares this email address gets their own link.`
+    : null;
+}
+
 export function buildSigningInvitationEmail(
   input: SigningInvitationEmailInput,
 ): TransactionalEmailMessage {
   const { productName } = input.branding;
-  const subject = `${input.senderName} requested your signature on "${input.envelopeTitle}"`;
+  const action = describeRequestedAction(input.role);
+  const subject = subjectForSigner(
+    `${input.senderName} requested your ${action.noun} on "${input.envelopeTitle}"`,
+    input.signerName,
+    input.sharedAddress,
+  );
+  const sharedAddressLine = buildSharedAddressLine(
+    input.signerName,
+    input.sharedAddress,
+  );
   const deadlineLine = buildDeadlineLine(input.expiresAt);
+  const accountLine = buildAccountLine(
+    productName,
+    action.accountLine,
+    input.part11,
+  );
   const textBody = [
     `Hi ${input.signerName},`,
     "",
     `${input.senderName} sent you "${input.envelopeTitle}" through ${productName}.`,
     "",
-    "Review and sign the document here:",
+    `${action.linkText} here:`,
     input.signingUrl,
+    ...(sharedAddressLine ? ["", sharedAddressLine] : []),
     ...(deadlineLine ? ["", deadlineLine] : []),
     "",
-    `You do not need a ${productName} account to sign.`,
+    accountLine,
     "If you receive a newer invitation or reminder link, use the newest one.",
   ].join("\n");
   const htmlBody = [
     `<p>Hi ${escapeHtml(input.signerName)},</p>`,
     `<p>${escapeHtml(input.senderName)} sent you &ldquo;${escapeHtml(input.envelopeTitle)}&rdquo; through ${escapeHtml(productName)}.</p>`,
-    `<p><a href="${escapeHtml(input.signingUrl)}">Review and sign the document</a></p>`,
+    `<p><a href="${escapeHtml(input.signingUrl)}">${escapeHtml(action.linkText)}</a></p>`,
+    sharedAddressLine ? `<p>${escapeHtml(sharedAddressLine)}</p>` : "",
     deadlineLine ? `<p>${escapeHtml(deadlineLine)}</p>` : "",
-    `<p>You do not need a ${escapeHtml(productName)} account to sign.</p>`,
+    `<p>${escapeHtml(accountLine)}</p>`,
     "<p>If you receive a newer invitation or reminder link, use the newest one.</p>",
   ].join("");
   const legalFooter = withUserEmailLegalFooter(

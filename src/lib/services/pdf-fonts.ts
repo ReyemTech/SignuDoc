@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import fontkit from "@pdf-lib/fontkit";
+import { PDFHexString } from "pdf-lib";
 import type { Color, PDFDocument, PDFFont, PDFPage } from "pdf-lib";
 
 // Fonts for the text SignuDoc draws into finished PDFs: field values on the
@@ -20,31 +21,23 @@ import type { Color, PDFDocument, PDFFont, PDFPage } from "pdf-lib";
 // Not handled: right-to-left scripts (Arabic, Hebrew) and scripts that need
 // glyph shaping (Thai, the Indic scripts). Those draw as "\uFFFD".
 
-// Each path is spelled out so that Next.js file tracing copies the file into
-// the deployed function.
-const FONT_PATHS = {
-  bold: path.join(process.cwd(), "src", "assets", "fonts", "NotoSans-Bold.ttf"),
-  cjk: path.join(
-    process.cwd(),
-    "src",
-    "assets",
-    "fonts",
-    "NotoSansCJKjp-Regular.ttf",
-  ),
-  regular: path.join(
-    process.cwd(),
-    "src",
-    "assets",
-    "fonts",
-    "NotoSans-Regular.ttf",
-  ),
-  signature: path.join(
-    process.cwd(),
-    "src",
-    "assets",
-    "fonts",
-    "GreatVibes-Regular.ttf",
-  ),
+const FONT_DIRECTORY = path.join(process.cwd(), "src", "assets", "fonts");
+
+// Each file is read by its own call, with its name written out, so the
+// build can work out the path and copy just that file into a deployed
+// function. A path looked up at run time makes it copy the entire project
+// instead.
+const FONT_READERS = {
+  bold: () => fs.readFile(path.join(FONT_DIRECTORY, "NotoSans-Bold.ttf")),
+  cjk: () =>
+    fs.readFile(path.join(FONT_DIRECTORY, "NotoSansCJKjp-Regular.ttf")),
+  regular: () => fs.readFile(path.join(FONT_DIRECTORY, "NotoSans-Regular.ttf")),
+  signature: () =>
+    fs.readFile(path.join(FONT_DIRECTORY, "GreatVibes-Regular.ttf")),
+  thai: () =>
+    fs.readFile(path.join(FONT_DIRECTORY, "NotoSansThai-Regular.ttf")),
+  thaiBold: () =>
+    fs.readFile(path.join(FONT_DIRECTORY, "NotoSansThai-Bold.ttf")),
 } as const;
 
 const SUBSETTER_PATH = path.join(
@@ -55,7 +48,7 @@ const SUBSETTER_PATH = path.join(
   "harfbuzz-subset.wasm",
 );
 
-type FontName = keyof typeof FONT_PATHS;
+type FontName = keyof typeof FONT_READERS;
 
 type LoadedFont = {
   bytes: Uint8Array;
@@ -68,7 +61,7 @@ function loadFont(name: FontName): Promise<LoadedFont> {
   let loaded = loadedFonts.get(name);
 
   if (!loaded) {
-    loaded = fs.readFile(FONT_PATHS[name]).then((buffer) => {
+    loaded = FONT_READERS[name]().then((buffer) => {
       const bytes = new Uint8Array(buffer);
 
       return {
@@ -267,6 +260,11 @@ export function toDrawableText(value: string): string {
   return drawable;
 }
 
+/** The Thai block: letters, vowels, tone marks, digits. */
+function isThai(codePoint: number): boolean {
+  return codePoint >= 0x0e00 && codePoint <= 0x0e7f;
+}
+
 /** Drawn in place of a character that none of the fonts has. */
 const REPLACEMENT_CHARACTER = 0xfffd;
 
@@ -352,12 +350,123 @@ export function includeLaidOutGlyphs(font: PDFFont): PDFFont {
 type FaceFont = {
   characters: ReadonlySet<number>;
   font: PDFFont;
+  /** Draw with the glyph positions from the font's layout (Thai marks). */
+  positioned?: boolean;
 };
 
 export type TextRun = {
   font: PDFFont;
+  positioned?: boolean;
   text: string;
 };
+
+type PositionedEmbedderInternals = Omit<CustomFontEmbedderInternals, "font"> & {
+  font: {
+    layout(
+      text: string,
+      features?: unknown,
+    ): {
+      glyphs: readonly LaidOutGlyph[];
+      positions: readonly { xOffset: number; yOffset: number }[];
+    };
+    unitsPerEm: number;
+  };
+};
+
+/**
+ * Draws text the way the font's layout says, mark by mark.
+ *
+ * pdf-lib draws a run of glyphs one after another by their advance widths and
+ * drops the offsets the font's GPOS table gives them. A Thai tone mark or
+ * vowel above or below a letter has no width of its own and relies on that
+ * offset to sit on the letter, so without it ที่, ปู่ and น้ำ draw with the
+ * marks beside or on top of each other. Glyphs without an offset are drawn
+ * together; each one with an offset is drawn on its own, moved into place.
+ */
+function drawPositionedText(
+  page: PDFPage,
+  font: PDFFont,
+  text: string,
+  options: { color?: Color; size: number; x: number; y: number },
+): void {
+  const embedder = (
+    font as unknown as { embedder?: PositionedEmbedderInternals }
+  ).embedder;
+
+  if (
+    !embedder ||
+    typeof embedder.encodeText !== "function" ||
+    typeof embedder.font?.layout !== "function"
+  ) {
+    page.drawText(text, { ...options, font });
+
+    return;
+  }
+
+  // Lays the text out once through the font's own encoder, which lists every
+  // glyph for the font's width table and ToUnicode map (see
+  // includeLaidOutGlyphs).
+  const encodeText = embedder.encodeText.bind(embedder);
+
+  encodeText(text);
+
+  const { glyphs, positions } = embedder.font.layout(
+    text,
+    embedder.fontFeatures,
+  );
+  const scale = options.size / embedder.font.unitsPerEm;
+  let cursor = options.x;
+  let pending: number[] = [];
+  let pendingStart = cursor;
+  let pendingY = options.y;
+
+  const draw = (ids: number[], x: number, y: number) => {
+    embedder.encodeText = () =>
+      PDFHexString.of(
+        ids.map((id) => id.toString(16).padStart(4, "0")).join(""),
+      );
+
+    try {
+      page.drawText(".", {
+        color: options.color,
+        font,
+        size: options.size,
+        x,
+        y,
+      });
+    } finally {
+      embedder.encodeText = encodeText;
+    }
+  };
+  const flush = () => {
+    if (pending.length > 0) {
+      draw(pending, pendingStart, pendingY);
+      pending = [];
+    }
+  };
+
+  glyphs.forEach((glyph, index) => {
+    const position = positions[index];
+    const xOffset = (position?.xOffset ?? 0) * scale;
+    const yOffset = (position?.yOffset ?? 0) * scale;
+
+    if (xOffset === 0 && yOffset === 0) {
+      if (pending.length === 0) {
+        pendingStart = cursor;
+        pendingY = options.y;
+      }
+
+      pending.push(glyph.id);
+    } else {
+      flush();
+      draw([glyph.id], cursor + xOffset, options.y + yOffset);
+    }
+
+    cursor += glyph.advanceWidth * scale;
+  });
+
+  flush();
+}
 
 /** A font with fallbacks: each character is drawn by the first font that has it. */
 export class TextFace {
@@ -395,7 +504,11 @@ export class TextFace {
       }
 
       if (current && next !== current && buffer) {
-        runs.push({ font: current.font, text: buffer });
+        runs.push({
+          font: current.font,
+          positioned: current.positioned,
+          text: buffer,
+        });
         buffer = "";
       }
 
@@ -404,7 +517,11 @@ export class TextFace {
     }
 
     if (current && buffer) {
-      runs.push({ font: current.font, text: buffer });
+      runs.push({
+        font: current.font,
+        positioned: current.positioned,
+        text: buffer,
+      });
     }
 
     return runs;
@@ -425,13 +542,22 @@ export class TextFace {
     let x = options.x;
 
     for (const run of this.runs(value)) {
-      page.drawText(run.text, {
-        color: options.color,
-        font: run.font,
-        size: options.size,
-        x,
-        y: options.y,
-      });
+      if (run.positioned) {
+        drawPositionedText(page, run.font, run.text, {
+          color: options.color,
+          size: options.size,
+          x,
+          y: options.y,
+        });
+      } else {
+        page.drawText(run.text, {
+          color: options.color,
+          font: run.font,
+          size: options.size,
+          x,
+          y: options.y,
+        });
+      }
       x += run.font.widthOfTextAtSize(run.text, options.size);
     }
   }
@@ -524,8 +650,21 @@ export async function embedTextFaces(
     options.bold ? loadFont("bold") : null,
     options.signature ? loadFont("signature") : null,
   ]);
+  // Thai is checked first, so that Thai text does not also pull in the CJK
+  // font, which is 14 MB.
+  const needsThai = [...codePoints].some(
+    (codePoint) => isThai(codePoint) && !regular.characters.has(codePoint),
+  );
+  const [thai, thaiBold] = needsThai
+    ? await Promise.all([
+        loadFont("thai"),
+        options.bold ? loadFont("thaiBold") : null,
+      ])
+    : [null, null];
   const needsCjk = [...codePoints].some(
-    (codePoint) => !regular.characters.has(codePoint),
+    (codePoint) =>
+      !regular.characters.has(codePoint) &&
+      !(thai?.characters.has(codePoint) ?? false),
   );
   const cjk = needsCjk ? await loadFont("cjk") : null;
   let subset = options.subset ?? null;
@@ -579,8 +718,18 @@ export async function embedTextFaces(
   const boldFont = bold
     ? ((await embed(bold)) ?? (await embed(bold, { whole: true }))!)
     : regularFont;
+  const embedThai = async (loaded: LoadedFont | null) => {
+    const embedded = loaded ? await embed(loaded, { whole: true }) : null;
+
+    return embedded ? { ...embedded, positioned: true } : null;
+  };
+  const thaiFont = await embedThai(thai);
+  const thaiBoldFont = await embedThai(thaiBold);
   const cjkFont = cjk && subset ? await embed(cjk) : null;
-  const fallbacks = cjkFont ? [cjkFont] : [];
+  const fallbacks = [
+    ...(thaiFont ? [thaiFont] : []),
+    ...(cjkFont ? [cjkFont] : []),
+  ];
   // The script font is embedded whole, as it always was: a typed signature
   // should look the same in every document.
   const signatureFont = signature
@@ -588,7 +737,12 @@ export async function embedTextFaces(
     : null;
 
   return {
-    bold: new TextFace([boldFont, regularFont, ...fallbacks]),
+    bold: new TextFace([
+      boldFont,
+      regularFont,
+      ...(thaiBoldFont ? [thaiBoldFont] : []),
+      ...fallbacks,
+    ]),
     regular: new TextFace([regularFont, ...fallbacks]),
     signature: new TextFace([
       ...(signatureFont ? [signatureFont] : []),

@@ -12,6 +12,9 @@
 !tsconfig.json
 !db/
 !db/**
+!scripts/
+!scripts/container/
+!scripts/container/run-job.mjs
 !public/
 !public/**
 !src/

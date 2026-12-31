@@ -7,9 +7,11 @@ import {
   withTransaction,
 } from "./db/connection.ts";
 import { SIGNUDOC_NAME } from "./branding.ts";
+import { namesMatch } from "./name-match.ts";
 import { createEmailService, type EmailService } from "./services/email.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
 import { getBranding, getSettings } from "./settings.ts";
+import { hasSharedSigningStep } from "./signing-steps.ts";
 import { type SignatureMeaning } from "./types/domain.ts";
 
 // Part 11 mode: the controls 21 CFR Part 11 asks of a system that keeps
@@ -33,6 +35,46 @@ import { type SignatureMeaning } from "./types/domain.ts";
 
 export const MAX_SIGNING_PASSWORD_ATTEMPTS = 5;
 
+/**
+ * Approvers are not offered in Part 11 mode. An approval there would be an
+ * electronic signature under 21 CFR 11 (11.50 lists approval as a meaning),
+ * with the account, password and manifestation that go with one, and the
+ * Part 11 validation (docs/part11) covers signers only.
+ */
+export const PART11_APPROVER_MESSAGE =
+  "Part 11 mode has no approvers. Make each approver a signer with the meaning Approval, so they sign with their account and password.";
+
+export const PART11_SHARED_STEP_MESSAGE =
+  "Part 11 mode signs one signer after another. Give each signer their own step in the signing order.";
+
+/**
+ * Outside Part 11 mode two signers may share an email address, such as a
+ * couple with one inbox. A Part 11 signer signs with their own account,
+ * found by that address, so each needs an address of their own.
+ */
+export const PART11_SHARED_EMAIL_MESSAGE =
+  "Part 11 mode signs with each signer's own account, found by their email address. Give each signer their own email address.";
+
+/**
+ * Why a template's roles can't go out in Part 11 mode, or null. A template
+ * saved before Part 11 mode was turned on can have approvers or signers who
+ * sign at the same time, and sending would refuse every envelope made from it.
+ */
+export function describePart11TemplateProblem(
+  roles: readonly { kind?: string; step?: number }[],
+): string | null {
+  if (roles.some((role) => role.kind === "approver")) {
+    return PART11_APPROVER_MESSAGE;
+  }
+
+  const signers = roles.map((role, index) => ({
+    signOrder: index + 1,
+    signingStep: role.step ?? null,
+  }));
+
+  return hasSharedSigningStep(signers) ? PART11_SHARED_STEP_MESSAGE : null;
+}
+
 export {
   parseSignatureMeaning,
   SIGNATURE_MEANING_DETAILS,
@@ -53,6 +95,20 @@ export class Part11Error extends Error {
 export async function isPart11ModeOn(): Promise<boolean> {
   return (await getSettings()).part11Mode;
 }
+
+/**
+ * When an administrator confirmed who an account's holder is, as long as
+ * the account still has the name and email address they confirmed, or
+ * null. A confirmation is of a person: once the account's name or address
+ * changes it no longer says who signs with it. `u` is the "user" row.
+ */
+export const CURRENT_IDENTITY_VERIFIED_AT_SQL = `
+  CASE
+    WHEN u.identity_verified_name IS NOT DISTINCT FROM u.name
+      AND lower(u.identity_verified_email) = lower(u.email)
+    THEN u.identity_verified_at
+  END
+`;
 
 export type Part11SignerAccount = {
   email: string;
@@ -80,7 +136,7 @@ export async function findSignerAccounts(
         u.email,
         u.name,
         u."emailVerified" AS "emailVerified",
-        u.identity_verified_at AS "identityVerifiedAt",
+        ${CURRENT_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
         u.signing_locked_at AS "signingLockedAt"
       FROM "user" u
       WHERE lower(u.email) = ANY($1)
@@ -113,6 +169,12 @@ export function describePart11SignerProblem(
 
   if (account.identityVerifiedAt === null) {
     return `An administrator has to confirm ${signer.name}'s identity under Settings, People before they can sign.`;
+  }
+
+  // The signature is shown and recorded under the confirmed person's name,
+  // so the envelope has to be sent to that person, not under another name.
+  if (!namesMatch(signer.name, account.name)) {
+    return `The account for ${signer.email} is confirmed as ${account.name}. Part 11 signatures are made in the confirmed name, so use that name for this signer.`;
   }
 
   if (account.signingLockedAt !== null) {
@@ -221,12 +283,14 @@ export async function setIdentityVerification(
           identity_verified_at = $1,
           identity_verified_by = $2,
           identity_verification_note = $3,
+          identity_verified_name = $4,
+          identity_verified_email = $5,
           "updatedAt" = now()
-        WHERE id = $4
+        WHERE id = $6
       `,
       input.verified
-        ? [now, actor.userId, note, targetUserId]
-        : [null, null, null, targetUserId],
+        ? [now, actor.userId, note, target.name, target.email, targetUserId]
+        : [null, null, null, null, null, targetUserId],
     );
     await recordSystemAuditEvent(
       {
@@ -311,18 +375,46 @@ async function defaultPasswordVerifier(input: {
   return context.password.verify(input);
 }
 
-export type SigningPasswordResult =
-  | { ok: true }
-  | {
-      attemptsLeft: number;
-      /**
-       * An administrator took back the identity confirmation, or the email
-       * address is no longer confirmed, since the envelope was sent.
-       */
-      identityNotConfirmed?: true;
-      locked: boolean;
-      ok: false;
-    };
+export type SigningPasswordFailure = {
+  attemptsLeft: number;
+  /**
+   * An administrator took back the identity confirmation, or the email
+   * address is no longer confirmed, since the envelope was sent.
+   */
+  identityNotConfirmed?: true;
+  locked: boolean;
+  ok: false;
+  /**
+   * The account's identity is confirmed, but under a different name than the
+   * one this envelope was sent to (for example, after a name change and
+   * re-confirmation).
+   */
+  signerNameMismatch?: true;
+};
+
+export type SigningPasswordResult = { ok: true } | SigningPasswordFailure;
+
+/**
+ * Plain-English explanation shown on the signing page when a Part 11 account
+ * check or signature re-authentication is refused.
+ */
+export function describeSigningCredentialFailure(
+  result: Omit<SigningPasswordFailure, "ok">,
+): string {
+  if (result.identityNotConfirmed) {
+    return "Your account cannot sign this document right now: an administrator has to confirm your identity, and your email address must be confirmed. Ask the sender or an administrator.";
+  }
+
+  if (result.signerNameMismatch) {
+    return "This signing link was sent under a different name than your account's confirmed name. Part 11 signatures are made in the confirmed name, so this invitation cannot be signed. Ask the sender to void this envelope with a reason and send a new one in your confirmed name.";
+  }
+
+  if (result.locked) {
+    return `This account is locked for signing after ${MAX_SIGNING_PASSWORD_ATTEMPTS} wrong passwords. Ask an administrator to unlock it.`;
+  }
+
+  return `That email address or password is not right. ${result.attemptsLeft} ${result.attemptsLeft === 1 ? "try is" : "tries are"} left before the account is locked for signing.`;
+}
 
 /**
  * The two parts of a Part 11 signature: the account's email address (its
@@ -335,6 +427,12 @@ export async function checkSigningCredentials(
     email: string;
     ipAddress?: string | null;
     password: string;
+    /**
+     * The name the signature is made in. It has to be the confirmed
+     * person's: a confirmation of someone else, made after the envelope was
+     * sent, does not count for it.
+     */
+    signerName?: string;
     userAgent?: string | null;
     userId: string;
   },
@@ -366,7 +464,7 @@ export async function checkSigningCredentials(
           u.signing_failed_attempts AS "failedAttempts",
           u.signing_locked_at AS "lockedAt",
           u."emailVerified" AS "emailVerified",
-          u.identity_verified_at AS "identityVerifiedAt",
+          ${CURRENT_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
           (
             SELECT a.password FROM account a
             WHERE a."userId" = u.id AND a."providerId" = 'credential'
@@ -398,6 +496,21 @@ export async function checkSigningCredentials(
         identityNotConfirmed: true as const,
         locked: false,
         ok: false as const,
+      };
+    }
+
+    if (
+      input.signerName !== undefined &&
+      !namesMatch(input.signerName, account.name)
+    ) {
+      return {
+        attemptsLeft: Math.max(
+          0,
+          MAX_SIGNING_PASSWORD_ATTEMPTS - account.failedAttempts,
+        ),
+        locked: false,
+        ok: false as const,
+        signerNameMismatch: true as const,
       };
     }
 
@@ -476,6 +589,9 @@ export async function checkSigningCredentials(
       : {}),
     locked: outcome.locked,
     ok: false,
+    ...("signerNameMismatch" in outcome && outcome.signerNameMismatch
+      ? { signerNameMismatch: true as const }
+      : {}),
   };
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, X509Certificate } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
@@ -9,20 +9,33 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 import forge from "node-forge";
-import { PDFDocument, StandardFonts } from "pdf-lib";
+import {
+  PDFDict,
+  PDFDocument,
+  PDFHexString,
+  PDFName,
+  PDFString,
+  StandardFonts,
+} from "pdf-lib";
 
 import {
   buildCadesSignature,
   createSelfSignedSealIdentity,
+  isReadableCertificatePem,
+  pdfLiteralText,
   saveSealedPdf,
   SEAL_TEST_OIDS,
   sealIdentityFromPkcs12,
   type SealIdentity,
 } from "./pdf-seal.ts";
+import { sealForTheLongTerm } from "./seal-identity.ts";
 
 const run = promisify(execFile);
 
-function makeIdentity(): SealIdentity {
+function makeIdentity(
+  commonName = "Test seal",
+  organization = "Harbour & Finch",
+): SealIdentity {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", {
     modulusLength: 2048,
     privateKeyEncoding: { format: "pem", type: "pkcs8" },
@@ -30,12 +43,24 @@ function makeIdentity(): SealIdentity {
   });
 
   return createSelfSignedSealIdentity({
-    commonName: "Test seal",
-    organization: "Harbour & Finch",
+    commonName,
+    organization,
     privateKeyPem: privateKey,
     publicKeyPem: publicKey,
   });
 }
+
+test("a long seal name is cut without splitting an emoji", () => {
+  const name = `${"a".repeat(63)}😀`;
+  const certificate = new X509Certificate(
+    makeIdentity(name, name).certificateChainPem[0]!,
+  );
+
+  assert.equal(
+    certificate.subject,
+    `CN=${"a".repeat(63)}\nO=${"a".repeat(63)}`,
+  );
+});
 
 async function makePdf(): Promise<PDFDocument> {
   const pdf = await PDFDocument.create();
@@ -180,9 +205,13 @@ test("a sealed PDF verifies, and any change to it is detected", async (t) => {
 // A stand-in time-stamping service. It answers "granted" with a token
 // shaped like a real one (ContentInfo > SignedData > TSTInfo) that echoes
 // the request's hash and nonce, or a wrong hash when told to. The token's
-// own signature is not made: readers check that, not this code.
+// own signature is not made: readers check that, not this code. `padding`
+// adds that many bytes to the token's certificates, as a long chain would.
 async function withTimestampServer(
-  { wrongImprint = false }: { wrongImprint?: boolean },
+  {
+    padding = 0,
+    wrongImprint = false,
+  }: { padding?: number; wrongImprint?: boolean },
   run: (url: string, seen: { contentType?: string }) => Promise<void>,
 ) {
   const a = forge.asn1;
@@ -245,6 +274,18 @@ async function withTimestampServer(
                 ),
               ]),
             ]),
+            ...(padding > 0
+              ? [
+                  a.create(a.Class.CONTEXT_SPECIFIC, 0, true, [
+                    a.create(
+                      a.Class.UNIVERSAL,
+                      a.Type.OCTETSTRING,
+                      false,
+                      "\u0000".repeat(padding),
+                    ),
+                  ]),
+                ]
+              : []),
           ]),
         ]),
       ]);
@@ -301,6 +342,37 @@ test("a timestamp token for some other request is refused", async () => {
   });
 });
 
+test("a timestamp too large for the seal's slot falls back to a seal without one", async (t) => {
+  const identity = makeIdentity();
+  const logged = t.mock.method(console, "error", () => {});
+
+  // With this much in the token, the signature no longer fits its slot.
+  await withTimestampServer({ padding: 30_000 }, async (timestampUrl) => {
+    const sealed = await sealForTheLongTerm(await makePdf(), identity, {
+      name: "Test seal",
+      reason: "Testing",
+      timestampUrl,
+    });
+
+    verifyByteRange(sealed);
+    assert.ok(
+      !Buffer.from(sealed)
+        .toString("latin1")
+        .includes(
+          Buffer.from(
+            forge.asn1.oidToDer(SEAL_TEST_OIDS.timeStampToken).getBytes(),
+            "binary",
+          ).toString("hex"),
+        ),
+      "the seal has no timestamp token",
+    );
+    assert.match(
+      String(logged.mock.calls[0]?.arguments[0]),
+      /Timestamping failed; sealing without it/,
+    );
+  });
+});
+
 test("a PKCS#12 bundle from a certificate authority can be used", () => {
   const identity = makeIdentity();
   const key = forge.pki.privateKeyFromPem(identity.privateKeyPem);
@@ -318,4 +390,53 @@ test("a PKCS#12 bundle from a certificate authority can be used", () => {
   assert.equal(parsed.certificateChainPem.length, 1);
   assert.match(parsed.privateKeyPem, /PRIVATE KEY/);
   assert.throws(() => sealIdentityFromPkcs12(bytes, "wrong"));
+});
+
+test("a Thai or accented seal name is kept in the certificate", () => {
+  for (const name of ["ทดสอบ ภาษาไทย", "Łukasz Sp. z o.o."]) {
+    const pem = makeIdentity(`${name} document seal`, name)
+      .certificateChainPem[0]!;
+    const certificate = new X509Certificate(pem);
+
+    assert.equal(certificate.subject, `CN=${name} document seal\nO=${name}`);
+    assert.equal(isReadableCertificatePem(pem), true);
+  }
+
+  assert.equal(isReadableCertificatePem("not a certificate"), false);
+});
+
+test("pdfLiteralText escapes what would end a PDF string early", () => {
+  assert.equal(pdfLiteralText("Acme (UK) \\ Ltd"), "Acme \\(UK\\) \\\\ Ltd");
+  // UTF-16BE behind a byte-order mark; a "(" in it is escaped as well.
+  assert.equal(pdfLiteralText("ก"), "\xfe\xff\x0e\x01");
+  assert.equal(pdfLiteralText("(ก"), "\xfe\xff\x00\\(\x0e\x01");
+});
+
+test("a sealed PDF keeps a Thai signer name and reason readable", async () => {
+  const identity = makeIdentity("ทดสอบ document seal", "ทดสอบ");
+  const name = "บริษัท ทดสอบ (ไทย) จำกัด";
+  const reason = "Signed with SignuDoc: ที่ น้ำ ปู่";
+  const sealed = await saveSealedPdf(await makePdf(), identity, {
+    contactInfo: "support@example.com",
+    name,
+    reason,
+  });
+  const reloaded = await PDFDocument.load(sealed, { updateMetadata: false });
+  let found: { name?: string; reason?: string } | undefined;
+
+  for (const [, object] of reloaded.context.enumerateIndirectObjects()) {
+    if (
+      object instanceof PDFDict &&
+      object.get(PDFName.of("Type")) === PDFName.of("Sig")
+    ) {
+      const text = (key: string) =>
+        object
+          .lookupMaybe(PDFName.of(key), PDFString, PDFHexString)
+          ?.decodeText();
+
+      found = { name: text("Name"), reason: text("Reason") };
+    }
+  }
+
+  assert.deepEqual(found, { name, reason });
 });

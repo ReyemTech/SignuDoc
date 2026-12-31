@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { isBackupStoreTheAppStore, readBackupSettings } from "./backup.ts";
+import {
+  isBackupStoreTheAppStore,
+  readBackupSettings,
+  revokeRestoredCredentials,
+} from "./backup.ts";
 
 test("backups are off until a backup store token is set", () => {
   assert.equal(readBackupSettings({}), null);
@@ -45,4 +50,37 @@ test("a backup token for the app's own store is caught", () => {
     }),
     false,
   );
+});
+
+function normalizeSql(sql: string): string {
+  return sql.replace(/--.*$/gm, "").replace(/\s+/g, " ").trim();
+}
+
+test("the SQL in the restore guide matches what a restore runs", async () => {
+  const guide = readFileSync(
+    new URL("../../docs/backup-and-restore.md", import.meta.url),
+    "utf8",
+  );
+  const heading = guide.indexOf("## Restore a database dump of your own");
+  const block = /```sql\n([\s\S]*?)```/.exec(guide.slice(heading))?.[1];
+
+  assert.ok(block, "the guide has a SQL block in that section");
+
+  const documented = normalizeSql(block)
+    .split(";")
+    .map((statement) => statement.trim())
+    .filter(
+      (statement) =>
+        statement && statement !== "BEGIN" && statement !== "COMMIT",
+    );
+  const run: string[] = [];
+
+  await revokeRestoredCredentials({
+    query: (text: string) => {
+      run.push(normalizeSql(text));
+      return Promise.resolve({ rowCount: 0 });
+    },
+  } as never);
+
+  assert.deepEqual(documented, run);
 });

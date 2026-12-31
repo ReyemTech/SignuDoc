@@ -8,6 +8,7 @@ import {
   PDFNumber,
   PDFRawStream,
   PDFRef,
+  PDFStream,
   PDFString,
   decodePDFRawStream,
   type PDFObject,
@@ -21,8 +22,10 @@ import {
 //
 // This handles the files SignuDoc itself writes: a classic cross-reference
 // table (pdf-lib saved with object streams off), possibly followed by
-// earlier updates of the same kind. A file whose last section is a
-// cross-reference stream is refused.
+// earlier updates of the same kind. It also takes a file whose last section
+// is a cross-reference stream, which is how most programs save a PDF they
+// have signed: the update is a classic section that points back at it with
+// /Prev, and readers follow the chain.
 
 export class PdfUpdateError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
@@ -49,6 +52,21 @@ export type Trailer = {
 
 const BYTE_RANGE_PLACEHOLDER =
   "/ByteRange [0 0000000000 0000000000 0000000000]";
+
+// A whole PDF can be tens of megabytes, and a function's memory is limited
+// and billed. So the file is never copied or turned into one big string
+// here: it is searched through a Buffer view of the same memory, and only
+// the short pieces that are parsed are decoded.
+
+/** A Buffer over the same memory, for its search and string methods. */
+function bufferView(bytes: Uint8Array): Buffer {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/** A plain Uint8Array over a Buffer's memory, without copying it. */
+function plainView(buffer: Buffer): Uint8Array {
+  return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+}
 
 function parseRef(text: string | undefined): ObjectRef | null {
   const match = text ? /^(\d+)\s+(\d+)\s+R$/.exec(text.trim()) : null;
@@ -85,6 +103,22 @@ function dictionaryAt(text: string, start: number): string {
   throw new PdfUpdateError("The PDF trailer is not closed.");
 }
 
+/**
+ * pdf-lib does not count a file's cross-reference streams and object
+ * streams as objects, so a new object it registers can take one of their
+ * numbers, which strict readers refuse. Objects added for an update start
+ * at the file's /Size instead.
+ */
+export function reserveObjectNumbers(
+  document: PDFDocument,
+  trailer: Trailer,
+): void {
+  document.context.largestObjectNumber = Math.max(
+    document.context.largestObjectNumber,
+    trailer.size - 1,
+  );
+}
+
 export function readTrailer(bytes: Uint8Array): Trailer {
   // Only the end of the file is needed, and a trailer is short.
   const tailStart = Math.max(0, bytes.length - 4096);
@@ -96,15 +130,19 @@ export function readTrailer(bytes: Uint8Array): Trailer {
     throw new PdfUpdateError("The PDF has no cross-reference offset.");
   }
 
-  const text = Buffer.from(bytes).toString("latin1");
+  // From the last cross-reference section to the end: the xref table and
+  // the trailer, not the document.
+  const text = bufferView(bytes).toString("latin1", startxref);
 
-  if (!text.startsWith("xref", startxref)) {
-    throw new PdfUpdateError(
-      "The PDF uses a cross-reference stream, which cannot be updated here.",
-    );
+  // A cross-reference stream is an object whose dictionary holds what a
+  // classic section's trailer does.
+  const isStream = !text.startsWith("xref") && /^\d+\s+\d+\s+obj\b/.test(text);
+
+  if (!isStream && !text.startsWith("xref")) {
+    throw new PdfUpdateError("The PDF has no cross-reference section.");
   }
 
-  const trailerAt = text.indexOf("trailer", startxref);
+  const trailerAt = isStream ? 0 : text.indexOf("trailer");
   const dictionaryStart = text.indexOf("<<", trailerAt);
 
   if (trailerAt === -1 || dictionaryStart === -1) {
@@ -147,7 +185,7 @@ export function appendIncrementalUpdate(
   }
 
   const trailer = readTrailer(bytes);
-  const parts: Buffer[] = [Buffer.from(bytes)];
+  const parts: Buffer[] = [bufferView(bytes)];
   let position = bytes.length;
   const offsets = new Map<number, { generation: number; offset: number }>();
   const push = (part: Buffer) => {
@@ -211,7 +249,8 @@ export function appendIncrementalUpdate(
     `startxref\n${String(xrefOffset)}\n%%EOF\n`;
   push(Buffer.from(xref, "latin1"));
 
-  return new Uint8Array(Buffer.concat(parts));
+  // The one copy an update needs: the file, now longer, in new memory.
+  return plainView(Buffer.concat(parts, position));
 }
 
 /** A signature dictionary's /ByteRange and /Contents, to fill in later. */
@@ -222,9 +261,23 @@ export function signaturePlaceholder(contentsBytes: number): string {
 export type PreparedSignedUpdate = {
   /** The file with the update appended, its byte range set, its slot empty. */
   bytes: Uint8Array;
-  /** What the signature covers: the file without the signature slot. */
-  signedContent: Buffer;
+  /**
+   * What the signature covers: the file before and after the signature
+   * slot, as views into `bytes`. Hash them in turn.
+   */
+  signedRanges: readonly [Uint8Array, Uint8Array];
 };
+
+/** SHA-256 of what a signature covers, from its ranges. */
+export function digestOfRanges(ranges: readonly Uint8Array[]): Buffer {
+  const hash = createHash("sha256");
+
+  for (const range of ranges) {
+    hash.update(range);
+  }
+
+  return hash.digest();
+}
 
 /**
  * Appends an update whose objects include one signature dictionary written
@@ -236,17 +289,23 @@ export function prepareSignedUpdate(
   bytes: Uint8Array,
   objects: readonly UpdatedObject[],
 ): PreparedSignedUpdate {
-  const updated = Buffer.from(appendIncrementalUpdate(bytes, objects));
-  const text = updated.toString("latin1");
-  const rangeAt = text.indexOf(BYTE_RANGE_PLACEHOLDER, bytes.length);
-  const contentsAt = text.indexOf("/Contents <", rangeAt);
+  const prepared = appendIncrementalUpdate(bytes, objects);
+  const updated = bufferView(prepared);
+  // The placeholder is in the update, so only that is searched.
+  const rangeAt = updated.indexOf(
+    BYTE_RANGE_PLACEHOLDER,
+    bytes.length,
+    "latin1",
+  );
+  const contentsAt =
+    rangeAt === -1 ? -1 : updated.indexOf("/Contents <", rangeAt, "latin1");
 
   if (rangeAt === -1 || contentsAt === -1) {
     throw new PdfUpdateError("The update has no signature placeholder.");
   }
 
   const open = contentsAt + "/Contents ".length;
-  const close = text.indexOf(">", open);
+  const close = updated.indexOf(">", open, "latin1");
   const range = [0, open, close + 1, updated.length - close - 1];
   const rangeText = `/ByteRange [${range.join(" ")}]`;
 
@@ -261,40 +320,46 @@ export function prepareSignedUpdate(
   );
 
   return {
-    bytes: new Uint8Array(updated),
-    signedContent: Buffer.concat([
-      updated.subarray(0, open),
-      updated.subarray(close + 1),
-    ]),
+    bytes: prepared,
+    signedRanges: [prepared.subarray(0, open), prepared.subarray(close + 1)],
   };
 }
 
-/** Puts a signature into the empty slot of the file's last signature. */
-export function fillSignature(
+/** "0", which an empty signature slot is filled with. */
+const ZERO = 0x30;
+
+/** fillSignature, writing into `prepared` itself. */
+function fillSignatureInPlace(
   prepared: Uint8Array,
   signature: Buffer,
 ): Uint8Array {
-  const updated = Buffer.from(prepared);
-  const text = updated.toString("latin1");
-  const rangeAt = text.lastIndexOf("/ByteRange [");
-  const match = /^\/ByteRange \[0 (\d+) (\d+) (\d+)\s*\]/.exec(
-    text.slice(rangeAt, rangeAt + BYTE_RANGE_PLACEHOLDER.length + 1),
-  );
+  const updated = bufferView(prepared);
+  const rangeAt = updated.lastIndexOf("/ByteRange [", undefined, "latin1");
+  const match =
+    rangeAt === -1
+      ? null
+      : /^\/ByteRange \[0 (\d+) (\d+) (\d+)\s*\]/.exec(
+          updated.toString(
+            "latin1",
+            rangeAt,
+            rangeAt + BYTE_RANGE_PLACEHOLDER.length + 1,
+          ),
+        );
 
-  if (rangeAt === -1 || !match) {
+  if (!match) {
     throw new PdfUpdateError("The PDF has no signature slot to fill.");
   }
 
   const open = Number(match[1]);
   const close = Number(match[2]) - 1;
   const [, , resume, rest] = match.map(Number) as number[];
+  let empty = updated[open] === 0x3c && updated[close] === 0x3e;
 
-  if (
-    text[open] !== "<" ||
-    text[close] !== ">" ||
-    resume! + rest! !== updated.length ||
-    /[^0]/.test(text.slice(open + 1, close))
-  ) {
+  for (let index = open + 1; empty && index < close; index += 1) {
+    empty = updated[index] === ZERO;
+  }
+
+  if (!empty || resume! + rest! !== updated.length) {
     throw new PdfUpdateError("The signature slot is not empty, or has moved.");
   }
 
@@ -308,7 +373,20 @@ export function fillSignature(
 
   updated.write(hex, open + 1, "latin1");
 
-  return new Uint8Array(updated);
+  return prepared;
+}
+
+/**
+ * Puts a signature into the empty slot of the file's last signature. The
+ * file passed in is left as it was; the signed file is a copy.
+ */
+export function fillSignature(
+  prepared: Uint8Array,
+  signature: Buffer,
+): Uint8Array {
+  // new Uint8Array() copies; a Buffer's slice() would be a view of the same
+  // memory.
+  return fillSignatureInPlace(new Uint8Array(prepared), signature);
 }
 
 /**
@@ -319,11 +397,115 @@ export function fillSignature(
 export async function appendSignedUpdate(
   bytes: Uint8Array,
   objects: readonly UpdatedObject[],
-  sign: (signedContent: Buffer) => Promise<Buffer>,
+  sign: (signedRanges: readonly Uint8Array[]) => Promise<Buffer>,
 ): Promise<Uint8Array> {
   const prepared = prepareSignedUpdate(bytes, objects);
 
-  return fillSignature(prepared.bytes, await sign(prepared.signedContent));
+  // The update was made here, so it can be signed in place.
+  return fillSignatureInPlace(
+    prepared.bytes,
+    await sign(prepared.signedRanges),
+  );
+}
+
+// --- What an edit changed ------------------------------------------------
+
+function serialize(object: PDFObject): Buffer {
+  const buffer = new Uint8Array(object.sizeInBytes());
+
+  object.copyBytesInto(buffer, 0);
+
+  return Buffer.from(buffer);
+}
+
+export type Snapshot = Map<string, { object: PDFObject; text: string | null }>;
+
+/** How every object looks before an edit, to find what the edit changed. */
+export function snapshot(document: PDFDocument): Snapshot {
+  const result: Snapshot = new Map();
+
+  for (const [ref, object] of document.context.enumerateIndirectObjects()) {
+    result.set(ref.tag, {
+      object,
+      // Streams are compared by identity: pdf-lib never edits one in place.
+      text:
+        object instanceof PDFStream
+          ? object.dict.toString()
+          : object.toString(),
+    });
+  }
+
+  return result;
+}
+
+/** The object numbers reachable from the catalog. */
+function reachable(document: PDFDocument, root: PDFRef): Set<string> {
+  const seen = new Set<string>();
+  const stack: PDFObject[] = [root];
+
+  while (stack.length > 0) {
+    const value = stack.pop()!;
+
+    if (value instanceof PDFRef) {
+      if (seen.has(value.tag)) {
+        continue;
+      }
+
+      seen.add(value.tag);
+
+      const target = document.context.lookup(value);
+
+      if (target) {
+        stack.push(target);
+      }
+    } else if (value instanceof PDFDict) {
+      for (const [, entry] of value.entries()) {
+        stack.push(entry);
+      }
+    } else if (value instanceof PDFArray) {
+      for (let index = 0; index < value.size(); index += 1) {
+        stack.push(value.get(index));
+      }
+    } else if (value instanceof PDFStream) {
+      stack.push(value.dict);
+    }
+  }
+
+  return seen;
+}
+
+/** The objects an edit added or changed that the document still uses. */
+export function changedObjects(
+  document: PDFDocument,
+  before: Snapshot,
+  root: PDFRef,
+): UpdatedObject[] {
+  const used = reachable(document, root);
+  const objects: UpdatedObject[] = [];
+
+  for (const [ref, object] of document.context.enumerateIndirectObjects()) {
+    if (!used.has(ref.tag)) {
+      continue;
+    }
+
+    const previous = before.get(ref.tag);
+    const changed =
+      !previous ||
+      previous.object !== object ||
+      previous.text !==
+        (object instanceof PDFStream
+          ? object.dict.toString()
+          : object.toString());
+
+    if (changed) {
+      objects.push({
+        body: serialize(object),
+        ref: { generation: ref.generationNumber, number: ref.objectNumber },
+      });
+    }
+  }
+
+  return objects;
 }
 
 // --- Reading what is already there ---------------------------------------
@@ -343,19 +525,72 @@ function withoutPadding(slot: Buffer): Buffer {
 
   const first = slot[1]!;
   const lengthBytes = first < 0x80 ? 0 : first & 0x7f;
+
+  // A damaged slot (in a file someone else signed) can name a length that
+  // cannot be read. It is returned whole rather than stopping the caller.
+  if (lengthBytes > 4 || 2 + lengthBytes > slot.length) {
+    return slot;
+  }
+
   const length = lengthBytes === 0 ? first : slot.readUIntBE(2, lengthBytes);
 
-  return slot.subarray(0, 2 + lengthBytes + length);
+  return slot.subarray(0, Math.min(slot.length, 2 + lengthBytes + length));
+}
+
+/** Long enough for "/ByteRange [a b c d]" with any spacing a writer uses. */
+const BYTE_RANGE_WINDOW = 160;
+
+/**
+ * Whether the file holds at least one signature or document timestamp: a
+ * /ByteRange whose second range starts at a hex string's opening "<" and
+ * whose third ends just after its ">". Stops at the first, and decodes
+ * nothing, so an upload full of fake byte ranges costs one pass.
+ */
+export function hasSignature(bytes: Uint8Array): boolean {
+  const pdf = bufferView(bytes);
+  const pattern = /^\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/;
+
+  for (
+    let at = pdf.indexOf("/ByteRange", 0, "latin1");
+    at !== -1;
+    at = pdf.indexOf("/ByteRange", at + 1, "latin1")
+  ) {
+    const match = pattern.exec(
+      pdf.toString("latin1", at, at + BYTE_RANGE_WINDOW),
+    );
+
+    if (
+      match &&
+      pdf[Number(match[2])] === 0x3c &&
+      pdf[Number(match[3]) - 1] === 0x3e
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /** Every signature and document timestamp in the file, oldest first. */
 export function findSignatures(bytes: Uint8Array): PdfSignature[] {
-  const text = Buffer.from(bytes).toString("latin1");
-  const pattern = /\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g;
+  const pdf = bufferView(bytes);
+  const pattern = /^\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/;
   const found: PdfSignature[] = [];
   const seen = new Set<number>();
 
-  for (const match of text.matchAll(pattern)) {
+  for (
+    let at = pdf.indexOf("/ByteRange", 0, "latin1");
+    at !== -1;
+    at = pdf.indexOf("/ByteRange", at + 1, "latin1")
+  ) {
+    const match = pattern.exec(
+      pdf.toString("latin1", at, at + BYTE_RANGE_WINDOW),
+    );
+
+    if (!match) {
+      continue;
+    }
+
     const range = match.slice(1, 5).map(Number) as [
       number,
       number,
@@ -364,21 +599,25 @@ export function findSignatures(bytes: Uint8Array): PdfSignature[] {
     ];
     const [, length, resume] = range;
 
-    if (seen.has(length) || text[length] !== "<" || text[resume - 1] !== ">") {
+    if (seen.has(length) || pdf[length] !== 0x3c || pdf[resume - 1] !== 0x3e) {
       continue;
     }
 
     seen.add(length);
 
     // The /SubFilter sits in the same dictionary, before or after.
-    const dictionaryStart = text.lastIndexOf("<<", match.index);
-    const around = text.slice(dictionaryStart, resume + 200);
+    const dictionaryStart = pdf.lastIndexOf("<<", at, "latin1");
+    const around = pdf.toString(
+      "latin1",
+      Math.max(0, dictionaryStart),
+      resume + 200,
+    );
     const subFilter = /\/SubFilter\s*\/([A-Za-z0-9.#]+)/.exec(around)?.[1];
 
     found.push({
       byteRange: range,
       contents: withoutPadding(
-        Buffer.from(text.slice(length + 1, resume - 1), "hex"),
+        Buffer.from(pdf.toString("latin1", length + 1, resume - 1), "hex"),
       ),
       subFilter: subFilter ?? null,
     });
@@ -415,7 +654,7 @@ function objectBody(value: PDFObject): Buffer {
 function streamBody(data: Uint8Array): Buffer {
   return Buffer.concat([
     Buffer.from(`<<\n/Length ${String(data.length)}\n>>\nstream\n`, "latin1"),
-    Buffer.from(data),
+    bufferView(data),
     Buffer.from("\nendstream", "latin1"),
   ]);
 }
@@ -664,8 +903,8 @@ export async function appendDocumentTimestamp(
   declarePadesExtension(document, catalog);
   objects.push({ body: objectBody(catalog), ref: trailer.root });
 
-  return appendSignedUpdate(bytes, objects, async (content) =>
-    timestamp(createHash("sha256").update(content).digest()),
+  return appendSignedUpdate(bytes, objects, async (ranges) =>
+    timestamp(digestOfRanges(ranges)),
   );
 }
 

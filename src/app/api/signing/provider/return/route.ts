@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { getAuthSessionFromHeaders } from "@/lib/auth/server";
 import { getDb } from "@/lib/db/connection";
 import {
   ProviderSigningError,
@@ -8,7 +9,7 @@ import {
 import { readCookie, verifiedMethodsFromCookies } from "@/lib/signer-checks";
 import { logRouteError } from "@/lib/security/logging";
 import {
-  applyRateLimit,
+  applyPublicLinkRateLimit,
   buildRateLimitKey,
 } from "@/lib/security/route-controls";
 import {
@@ -52,7 +53,7 @@ export async function GET(request: Request) {
     return endedPage();
   }
 
-  const rateLimitResponse = await applyRateLimit({
+  const rateLimitResponse = await applyPublicLinkRateLimit({
     category: "signing_submit",
     key: buildRateLimitKey([
       "signing-provider-return",
@@ -68,6 +69,10 @@ export async function GET(request: Request) {
   }
 
   const cookieHeader = request.headers.get("cookie");
+  // Only for keeping a signature: signing itself never needs an account.
+  const signedIn = await getAuthSessionFromHeaders(request.headers).catch(
+    () => null,
+  );
 
   try {
     const next = await resumeProviderSigning(state, url.searchParams, {
@@ -76,6 +81,7 @@ export async function GET(request: Request) {
         ipAddress: getClientIpAddress(request.headers),
         userAgent: getRequestUserAgent(request.headers),
       },
+      signedInAccount: signedIn?.user ?? null,
       verifiedMethodsFor: (token) =>
         verifiedMethodsFromCookies(token, (name) =>
           readCookie(cookieHeader, name),

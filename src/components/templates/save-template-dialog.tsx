@@ -13,13 +13,19 @@ import {
 import { MAX_TEMPLATE_ROLE_NAME_LENGTH } from "@/lib/schemas/template";
 
 type SaveTemplateDialogProps = {
+  /** Whether the sender is on a team, so they can share the template. */
+  canShare?: boolean;
   envelopeId: string;
   /** What the template is called unless the sender changes it. */
   initialName: string;
   onCancel: () => void;
   onSaved: (templateName: string) => void;
   /** In signing order. The names only say whose place is being named. */
-  signers: readonly { id: string; name: string }[];
+  signers: readonly {
+    id: string;
+    name: string;
+    role?: "approver" | "signer";
+  }[];
 };
 
 const genericError = "Something went wrong. Please try again.";
@@ -29,6 +35,7 @@ const genericError = "Something went wrong. Please try again.";
  * saves the envelope as a template.
  */
 export function SaveTemplateDialog({
+  canShare = false,
   envelopeId,
   initialName,
   onCancel,
@@ -40,6 +47,7 @@ export function SaveTemplateDialog({
   const [roleNames, setRoleNames] = useState(() =>
     signers.map((_, index) => `Signer ${String(index + 1)}`),
   );
+  const [sharedWithTeams, setSharedWithTeams] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -64,7 +72,11 @@ export function SaveTemplateDialog({
 
     try {
       const response = await fetch(`/api/envelopes/${envelopeId}/template`, {
-        body: JSON.stringify({ name, roleNames: trimmedRoleNames }),
+        body: JSON.stringify({
+          name,
+          roleNames: trimmedRoleNames,
+          sharedWithTeams,
+        }),
         headers: { "content-type": "application/json" },
         method: "POST",
       });
@@ -162,6 +174,11 @@ export function SaveTemplateDialog({
                   type="text"
                   value={roleNames[index] ?? ""}
                 />
+                {signer.role === "approver" ? (
+                  <span className="text-xs text-(--tertiary)">
+                    Approves or rejects, with no fields.
+                  </span>
+                ) : null}
               </label>
             ))}
             {hasRepeatedRoleName ? (
@@ -170,6 +187,27 @@ export function SaveTemplateDialog({
               </p>
             ) : null}
           </fieldset>
+
+          {canShare ? (
+            <label className="flex items-start gap-2 text-sm leading-6 text-(--fg)">
+              <input
+                checked={sharedWithTeams}
+                className="mt-1"
+                disabled={isSaving}
+                name="template-shared-with-teams"
+                onChange={(event) => setSharedWithTeams(event.target.checked)}
+                type="checkbox"
+              />
+              <span>
+                Share with my teams
+                <span className="block text-xs text-(--tertiary)">
+                  People on your teams can use it, and administrators can see
+                  it. Only you can change its sharing; you and administrators
+                  can delete it.
+                </span>
+              </span>
+            </label>
+          ) : null}
 
           {errorMessage ? (
             <div className="notice notice-danger" role="alert">
